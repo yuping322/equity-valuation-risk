@@ -1,0 +1,154 @@
+{
+  "meta": {
+    "company": "Example A-Share Co",
+    "valuation_date": "2026-03-24",
+    "currency": "CNY",
+    "unit_scale": "millions",
+    "listing_market": "A"
+  },
+  "basis": "LTM",
+  "market": {
+    "current_price": 28.5,
+    "price_date": "2026-03-24",
+    "listing_market": "A",
+    "accounting_standard": "PRC GAAP",
+    "trading_currency": "CNY"
+  },
+  "source_map": {
+    "financials.revenue": {
+      "provider": "lixinger",
+      "dataset": "cn.company.fs.non_financial",
+      "field": "y.ps.toi.t",
+      "period_end": "2024-12-31",
+      "unit": "CNY",
+      "transform": "/ 1000000"
+    },
+    "financials.operating_cash_flow": {
+      "provider": "akshare",
+      "dataset": "stock_financial_report_sina",
+      "field": "经营活动产生的现金流量净额",
+      "period_end": "2024-12-31",
+      "unit": "CNY",
+      "transform": "/ 1000000"
+    },
+    "market.current_price": {
+      "provider": "lixinger",
+      "dataset": "cn.company.fundamental.non_financial",
+      "field": "sp",
+      "period_end": "2026-03-24",
+      "unit": "CNY"
+    }
+  },
+  "source_notes": [
+    "利润表和资产负债表来自理杏仁，经营现金流来自 AkShare，口径已统一为合并报表、CNY、百万元。",
+    "股本按 mc / sp 估算。"
+  ],
+  "financials": {
+    "revenue": 17000,
+    "cost_of_revenue": 10300,
+    "ebitda": 4300,
+    "ebit": 3600,
+    "net_income": 2800,
+    "depreciation_amortization": 700,
+    "operating_cash_flow": 2360
+  },
+  "balance_sheet": {
+    "cash": 6200,
+    "debt": 2500,
+    "preferred": 0,
+    "minority_interest": 180,
+    "non_operating_assets": 350
+  },
+  "shares": {
+    "basic": 1260,
+    "diluted": 1268
+  },
+  "adjustments": {
+    "one_off_items": {
+      "ebit": 180,
+      "net_income": 140
+    },
+    "qoe": {
+      "ebit": {
+        "remove": {
+          "government_subsidies": 70,
+          "asset_disposal_gains": 35
+        },
+        "add_back": {
+          "inventory_write_downs": 45
+        }
+      },
+      "net_income": {
+        "remove": {
+          "fair_value_gains": 55,
+          "government_subsidies": 50
+        },
+        "add_back": {
+          "impairment_losses": 30
+        }
+      }
+    },
+    "restricted_cash": 200,
+    "lease_liabilities": 300,
+    "associate_investments": 250,
+    "maintenance_capex": 900,
+    "option_dilution": 6,
+    "rsu_dilution": 2,
+    "buyback_shares": 4
+  },
+  "assumptions": {
+    "projection_years": 5,
+    "tax_rate": 0.25,
+    "terminal_growth": 0.03,
+    "revenue_growth": [0.11, 0.09, 0.07, 0.05, 0.04],
+    "ebit_margin": [0.205, 0.208, 0.21, 0.212, 0.214],
+    "maintenance_capex_pct_revenue": 0.03,
+    "expansion_capex_pct_revenue": 0.015,
+    "dso": 18,
+    "dio": 52,
+    "dpo": 32,
+    "cost_of_capital": {
+      "risk_free_rate": 0.022,
+      "equity_risk_premium": 0.068,
+      "beta": 0.95,
+      "cost_of_debt": 0.032,
+      "target_debt_weight": 0.18
+    }
+  },
+  "comps": {
+    "peers": [
+      { "ticker": "000001.SZ", "listing_market": "A", "currency": "CNY" },
+      { "ticker": "000002.SZ", "listing_market": "A", "currency": "CNY" },
+      { "ticker": "000003.SZ", "listing_market": "A", "currency": "CNY" },
+      { "ticker": "000004.SZ", "listing_market": "A", "currency": "CNY" },
+      { "ticker": "000005.SZ", "listing_market": "A", "currency": "CNY" }
+    ],
+    "metrics": {
+      "ebitda": 4120,
+      "ebit": 3420,
+      "net_income": 2660,
+      "revenue": 17000
+    },
+    "multiples": {
+      "ev_ebitda": { "p25": 8.0, "median": 9.5, "p75": 11.0 },
+      "ev_ebit": { "p25": 9.5, "median": 11.5, "p75": 13.5 },
+      "pe": { "p25": 14.0, "median": 17.0, "p75": 20.0 }
+    }
+  },
+  "model_weights": {
+    "dcf": 0.65,
+    "comps": 0.35
+  },
+  "scenarios": {
+    "upside": {
+      "revenue_growth": [0.13, 0.11, 0.09, 0.06, 0.05],
+      "ebit_margin": [0.21, 0.214, 0.218, 0.221, 0.224],
+      "terminal_growth": 0.032
+    },
+    "downside": {
+      "revenue_growth": [0.07, 0.06, 0.05, 0.04, 0.03],
+      "ebit_margin": [0.19, 0.194, 0.198, 0.201, 0.204],
+      "terminal_growth": 0.025
+    }
+  }
+}

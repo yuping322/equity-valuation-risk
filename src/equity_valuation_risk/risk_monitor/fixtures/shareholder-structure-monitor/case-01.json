@@ -1,0 +1,14 @@
+{
+  "dimension": "shareholder-structure-monitor",
+  "input": {
+    "security_id": "000009.SZ",
+    "controller_stability_gap": 0.02,
+    "recent_event": "filing_update"
+  },
+  "expected_output_summary": {
+    "rule_id": "SHH_STRUCT_001",
+    "risk_type": "shareholder-structure-monitor",
+    "severity": "high",
+    "thesis": "第一与第二大股东持股差距过窄，控制权稳定性与治理博弈风险高"
+  }
+}

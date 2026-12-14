@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  verify:
+    name: Verify (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    env:
+      LIXINGER_TOKEN: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Gate 1 - Install package and verify CLI help
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[charts,dev]"
+          evr --help
+          evr valuation --help
+          evr risk --help
+          evr forensics --help
+
+      - name: Gate 2 - Repository isolation static audit
+        run: pytest -v tests/common/test_repo_isolation.py
+
+      - name: Gate 3 - Risk Monitor rule schema validation
+        run: evr risk validate-rules
+
+      - name: Gate 4 - Risk Monitor semantic, AST & feature registry lint
+        run: evr risk lint-rules
+
+      - name: Gate 5 - Full single-process test suite
+        run: pytest -v tests/
+
+      - name: Gate 6 - Offline end-to-end CLI smoke tests
+        run: |
+          python - <<'PY'
+          import json
+          import subprocess
+          import tempfile
+          from pathlib import Path
+          from equity_valuation_risk.common.paths import forensics_examples_dir, valuation_examples_dir
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+
+              # 1. Valuation offline smoke
+              val_out = root / "val"
+              subprocess.run(
+                  [
+                      "evr", "valuation", "run",
+                      "--input", str(valuation_examples_dir() / "sample_input.json"),
+                      "--outdir", str(val_out),
+                      "--no-charts",
+                  ],
+                  check=True,
+              )
+              val_summary = json.loads((val_out / "valuation_summary.json").read_text(encoding="utf-8"))
+              assert "qc_status" in val_summary
+
+              # 2. Risk Monitor offline smoke
+              risk_db = root / "alerts.sqlite"
+              res = subprocess.run(
+                  [
+                      "evr", "risk", "scan",
+                      "--watchlist", "600519",
+                      "--as-of-date", "2026-04-12",
+                      "--mode", "engine_only",
+                      "--state-db", str(risk_db),
+                      "--offline",
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              risk_payload = json.loads(res.stdout)
+              assert "alerts" in risk_payload
+
+              # 3. Forensics offline smoke
+              ff_out = root / "ff"
+              subprocess.run(
+                  [
+                      "evr", "forensics",
+                      "--input", str(forensics_examples_dir() / "sample_input.json"),
+                      "--output-dir", str(ff_out),
+                  ],
+                  check=True,
+              )
+              ff_gate = json.loads((ff_out / "forensics" / "forensics_gate.json").read_text(encoding="utf-8"))
+              assert ff_gate["gate_action"] in {"PASS", "WATCH", "REDUCE", "VETO"}
+
+          print("All 3 offline CLI smoke tests passed.")
+          PY

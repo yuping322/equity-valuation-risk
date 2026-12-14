@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FundamentalForensicsGateV2",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "as_of_date",
+    "symbol",
+    "market",
+    "sector_profile",
+    "preset",
+    "fragility_score",
+    "band",
+    "gate_action",
+    "veto_reasons",
+    "valuation_haircut_pct",
+    "subscores",
+    "combo_triggers",
+    "confidence"
+  ],
+  "properties": {
+    "schema_version": {"type": "string"},
+    "as_of_date": {"type": "string", "format": "date"},
+    "symbol": {"type": "string"},
+    "name": {"type": "string"},
+    "market": {"type": "string", "enum": ["CN", "HK", "US"]},
+    "industry_name": {"type": "string"},
+    "sector_profile": {"type": "string", "enum": ["STANDARD", "FINANCIAL", "CONTRACT_HEAVY", "DEFENSE_SEASONAL"]},
+    "preset": {"type": "string", "enum": ["standard", "strict_smallcap"]},
+    "fragility_score": {"type": "number", "minimum": 0, "maximum": 100},
+    "band": {"type": "string", "enum": ["Low", "Moderate", "Elevated", "High", "Critical"]},
+    "gate_action": {"type": "string", "enum": ["PASS", "WATCH", "REDUCE", "VETO"]},
+    "is_blacklisted": {"type": "boolean"},
+    "veto_reasons": {"type": "array", "items": {"type": "string"}},
+    "valuation_haircut_pct": {"type": "number", "minimum": 0, "maximum": 60},
+    "subscores": {
+      "type": "object",
+      "properties": {
+        "FQ": {"type": ["number", "null"]},
+        "BS": {"type": ["number", "null"]},
+        "GV": {"type": ["number", "null"]},
+        "TR": {"type": ["number", "null"]},
+        "NG": {"type": ["number", "null"]},
+        "EX": {"type": ["number", "null"]}
+      }
+    },
+    "combo_triggers": {"type": "array", "items": {"type": "string"}},
+    "top_drivers": {"type": "array", "items": {"type": "string"}},
+    "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+    "missing_dimensions": {"type": "array", "items": {"type": "string"}},
+    "data_source": {"type": "string"},
+    "report_period": {"type": "string"}
+  },
+  "additionalProperties": true
+}

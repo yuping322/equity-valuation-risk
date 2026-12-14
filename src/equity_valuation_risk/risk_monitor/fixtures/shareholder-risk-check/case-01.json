@@ -1,0 +1,15 @@
+{
+  "dimension": "shareholder-risk-check",
+  "input": {
+    "security_id": "000063.SZ",
+    "planned_reduction_ratio": 0.035,
+    "reduction_pressure_days": 22,
+    "recent_event": "reduction_plan"
+  },
+  "expected_output_summary": {
+    "rule_id": "SHH_RISK_001",
+    "risk_type": "shareholder-risk-check",
+    "severity": "high",
+    "thesis": "重要股东大比例计划减持且需较长成交周期消化，供给冲击压力大"
+  }
+}

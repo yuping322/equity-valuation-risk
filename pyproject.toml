@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "equity-valuation-risk"
+version = "0.1.0"
+description = "Self-contained fundamental forensics, risk monitoring, and equity valuation engines"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31,<3",
+    "jsonschema>=4.20,<5",
+    "numpy>=1.26,<3",
+    "pandas>=2.2,<3",
+]
+
+[project.optional-dependencies]
+charts = ["matplotlib>=3.8"]
+akshare = ["akshare>=1.18"]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+all = ["equity-valuation-risk[charts,akshare]"]
+
+[project.scripts]
+evr = "equity_valuation_risk.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"equity_valuation_risk.valuation" = ["examples/*.json"]
+"equity_valuation_risk.risk_monitor" = [
+    "rules/*.json",
+    "templates/*.json",
+    "templates/*.md",
+    "fixtures/**/*.json",
+    "legacy_skills/**/*",
+]
+"equity_valuation_risk.forensics" = [
+    "contracts/*.json",
+    "examples/*.json",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

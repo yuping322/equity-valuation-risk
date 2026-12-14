@@ -1,0 +1,620 @@
+#!/usr/bin/env python3
+"""
+Deterministic Valuation Data Builder (v2).
+Transforms raw Lixinger or AkShare bundles into a schema-validated valuation input JSON:
+- Exact LTM (trailing twelve months) calculation from annual + quarterly statements
+- Balance sheet EV-to-Equity bridge extraction (parent equity, cash, debt + current portion of LT debt, lease, minority, associates)
+- Smart 3-5Y historical baseline derivation with turnaround/cyclical mean-reversion guards
+- Industry-aware Beta & leverage-adjusted credit spread for WACC (`cost_of_capital`)
+- Automatic financials routing & Residual Income + P/B `industry_model` construction
+- Flat scenario overrides compatible with `core/engine.py:calc_scenarios`
+- Longitudinal 5Y historical valuation percentiles & peer comps assembly
+"""
+
+from __future__ import annotations
+
+import statistics
+from datetime import date
+from typing import Any, Dict, List, Optional, Tuple
+
+from .akshare_adapter import AkShareAdapter
+from .lixinger_adapter import LixingerAdapter
+
+SCALE = 1e6  # Convert raw CNY/HKD/USD to millions (unit_scale = "millions")
+
+
+def _nested_get(d: Dict[str, Any], dotted_key: str) -> Optional[float]:
+    """Read either flat key or nested dotted key (e.g. 'q.ps.oi.t' -> d['q']['ps']['oi']['t'])."""
+    if dotted_key in d and d[dotted_key] is not None:
+        try:
+            return float(d[dotted_key])
+        except (TypeError, ValueError):
+            return None
+    cur: Any = d
+    for part in dotted_key.split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        else:
+            return None
+    if cur is None:
+        return None
+    try:
+        return float(cur)
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_fs_row(row: Dict[str, Any], provider: str) -> Dict[str, Any]:
+    """Map provider-specific financial statement fields into canonical keys (in raw currency units)."""
+    dt = str(row.get("date", ""))[:10]
+    if provider == "akshare":
+        debt_parts = [
+            row.get("short_term_debt"),
+            row.get("noncurrent_liab_1year"),
+            row.get("long_term_debt"),
+            row.get("bonds_payable"),
+        ]
+        debt_vals = [float(x) for x in debt_parts if x is not None]
+        debt_sum = sum(debt_vals) if debt_vals else None
+        return {
+            "date": dt,
+            "revenue": row.get("revenue"),
+            "cost_of_revenue": row.get("cost_of_revenue"),
+            "ebit": row.get("ebit"),
+            "net_income": row.get("net_income"),
+            "income_tax": row.get("income_tax"),
+            "cash": row.get("cash"),
+            "debt": debt_sum,
+            "lease_liabilities": row.get("lease_liabilities"),
+            "minority_interest": row.get("minority_interest"),
+            "book_value": row.get("book_value"),
+            "receivables": row.get("receivables"),
+            "inventory": row.get("inventory"),
+            "payables": row.get("payables"),
+            "goodwill": row.get("goodwill"),
+            "associate_investments": row.get("associate_investments"),
+            "operating_cash_flow": row.get("operating_cash_flow"),
+            "capex": abs(row["capex"]) if row.get("capex") is not None else None,
+            "da": row.get("da"),
+        }
+
+    # Lixinger canonical mapping
+    st_b = _nested_get(row, "q.bs.st_b.t") or 0.0
+    ncl_1y = _nested_get(row, "q.bs.ncl_w1y.t") or 0.0
+    lt_b = _nested_get(row, "q.bs.lt_b.t") or 0.0
+    bp = _nested_get(row, "q.bs.bp.t") or 0.0
+    debt_total = st_b + ncl_1y + lt_b + bp
+    capex_raw = _nested_get(row, "q.cfs.cpfa_ia_and_ol_ta.t")
+    return {
+        "date": dt,
+        "revenue": _nested_get(row, "q.ps.oi.t"),
+        "cost_of_revenue": _nested_get(row, "q.ps.oc.t"),
+        "ebit": _nested_get(row, "q.ps.op.t"),
+        "net_income": _nested_get(row, "q.ps.npatoshopc.t") or _nested_get(row, "q.ps.np.t"),
+        "income_tax": _nested_get(row, "q.ps.it.t"),
+        "cash": _nested_get(row, "q.bs.c_and_ce.t"),
+        "debt": debt_total if debt_total > 0 else 0.0,
+        "lease_liabilities": _nested_get(row, "q.bs.ll.t") or 0.0,
+        "minority_interest": _nested_get(row, "q.bs.mi.t") or 0.0,
+        "book_value": _nested_get(row, "q.bs.teatoshopc.t") or _nested_get(row, "q.bs.te.t"),
+        "receivables": _nested_get(row, "q.bs.ar.t"),
+        "inventory": _nested_get(row, "q.bs.inv.t"),
+        "payables": _nested_get(row, "q.bs.ap.t"),
+        "goodwill": _nested_get(row, "q.bs.gw.t") or 0.0,
+        "associate_investments": _nested_get(row, "q.bs.lt_ei.t") or 0.0,
+        "operating_cash_flow": _nested_get(row, "q.cfs.ncffoa.t"),
+        "capex": abs(capex_raw) if capex_raw is not None else None,
+        "da": _nested_get(row, "q.cfs.da.t"),
+    }
+
+
+def compute_ltm_flow(rows: List[Dict[str, Any]], field: str) -> Tuple[Optional[float], str]:
+    """
+    Compute exact LTM for a cumulative flow statement metric (revenue, EBIT, net_income, OCF, Capex, D&A).
+    Formula: If latest report is Q1/Q2/Q3 of year Y, LTM = Y_Qk + (Y-1)_Q4 - (Y-1)_Qk.
+    If latest report is Q4 (12-31), LTM = Y_Q4.
+    """
+    valid = [r for r in rows if r.get("date") and r.get(field) is not None]
+    if not valid:
+        return None, "MISSING"
+    valid.sort(key=lambda r: r["date"])
+    latest = valid[-1]
+    dt = latest["date"]
+    mmdd = dt[5:10]
+    yr = int(dt[:4])
+
+    if mmdd == "12-31":
+        return float(latest[field]), f"FY{yr}"
+
+    by_date = {r["date"]: float(r[field]) for r in valid}
+    prev_fy = by_date.get(f"{yr - 1}-12-31")
+    prev_same_q = by_date.get(f"{yr - 1}-{mmdd}")
+    if prev_fy is not None and prev_same_q is not None:
+        return float(latest[field]) + prev_fy - prev_same_q, f"LTM ({dt})"
+
+    annuals = [r for r in valid if r["date"].endswith("12-31")]
+    if annuals:
+        return float(annuals[-1][field]), f"FY{annuals[-1]['date'][:4]}"
+    return float(latest[field]), f"YTD ({dt})"
+
+
+def _percentile_stats(series: List[float]) -> Optional[Dict[str, float]]:
+    clean = sorted(x for x in series if x is not None and x > 0)
+    if len(clean) < 10:
+        return None
+    current = series[-1]
+    n = len(clean)
+
+    def _q(p: float) -> float:
+        idx = min(n - 1, max(0, int(round((n - 1) * p))))
+        return round(clean[idx], 2)
+
+    pct = sum(1 for x in clean if x <= current) / n * 100.0 if (current is not None and current > 0) else None
+    return {
+        "current": round(current, 2) if current is not None else None,
+        "percentile": round(pct, 1) if pct is not None else None,
+        "p10": _q(0.10),
+        "p25": _q(0.25),
+        "p50": _q(0.50),
+        "p75": _q(0.75),
+        "p90": _q(0.90),
+    }
+
+
+def _infer_sector_beta(industry_name: str) -> float:
+    """Return a practical sector-level unlevered/equity beta anchor instead of flat 1.0."""
+    ind = (industry_name or "").lower()
+    if any(k in ind for k in ("电力", "水电", "核电", "公用", "铁路", "高速", "电信", "运营商")):
+        return 0.72
+    if any(k in ind for k in ("白酒", "饮料", "食品", "乳品", "调味", "家电", "中药")):
+        return 0.88
+    if any(k in ind for k in ("银行", "保险", "证券", "金融", "bank", "insurance")):
+        return 0.95
+    if any(k in ind for k in ("医药", "医疗", "器械", "生物", "制药")):
+        return 0.98
+    if any(k in ind for k in ("半导体", "芯片", "软件", "人工智能", "ai", "通信设备", "光伏", "锂", "新能源", "航空", "地产", "房地产")):
+        return 1.18
+    if any(k in ind for k in ("煤炭", "石油", "有色", "化工", "钢铁", "黄金", "航运", "养殖", "猪")):
+        return 1.10
+    return 1.0
+
+
+def _is_cyclical_industry(industry_name: str) -> bool:
+    ind = (industry_name or "").lower()
+    return any(
+        k in ind
+        for k in (
+            "煤炭", "有色", "石油", "黄金", "矿", "金属", "采掘", "化工", "钢铁",
+            "光伏", "锂", "航运", "海运", "航空", "养殖", "畜牧", "地产", "房地产", "水泥",
+        )
+    )
+
+
+def infer_industry_routing(industry_name: str) -> Tuple[Optional[str], Dict[str, float], List[str]]:
+    """
+    Map Shenwan / EastMoney / HK industry label to valuation model weights and practical notes.
+    Returns (industry_model_type, model_weights, routing_notes).
+    NOTE: Weight key for industry models is `"industry"` (matching core/engine.py).
+    """
+    ind = (industry_name or "").lower()
+    if any(k in ind for k in ("银行", "保险", "证券", "多元金融", "互联网金融", "非银行金融", "bank", "insurance", "broker")):
+        return "financials", {"industry": 0.65, "comps": 0.35}, [
+            f"检测到金融行业（{industry_name}），自动启用 P/B-ROE + Residual Income 金融估值模型并关闭传统 FCFF 权重。"
+        ]
+    if any(k in ind for k in ("reit", "不动产信托")):
+        return "reit", {"industry": 0.7, "comps": 0.3}, [
+            f"检测到 REITs（{industry_name}），切换为 P/FFO + NAV 估值权重。"
+        ]
+    if _is_cyclical_industry(industry_name):
+        return None, {"dcf": 0.5, "comps": 0.5}, [
+            f"检测到强周期/资源/地产行业（{industry_name}），启用利润率与增速周期均值回归约束。"
+        ]
+    if any(k in ind for k in ("saas", "软件", "云计算", "半导体", "人工智能")):
+        return None, {"dcf": 0.55, "comps": 0.45}, [
+            f"检测到科技/软件/半导体行业（{industry_name}），结合成长性改善与可比估值交叉验证。"
+        ]
+    return None, {"dcf": 0.6, "comps": 0.4}, []
+
+
+def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert a raw fetched company bundle into a complete, schema-valid valuation input JSON."""
+    provider = bundle.get("provider", "unknown")
+    symbol = bundle.get("symbol", "UNKNOWN")
+    market = bundle.get("market", "CN").upper()
+    profile = bundle.get("profile") or {}
+    company_name = profile.get("name") or symbol
+    industry_name = bundle.get("industry_name") or ""
+    latest_candle = bundle.get("latest_candle") or {}
+    fund_hist = bundle.get("fundamental_history") or []
+    fs_rows = [_normalize_fs_row(r, provider) for r in (bundle.get("fs_history") or [])]
+    fs_rows.sort(key=lambda r: r.get("date", ""))
+
+    # 1. Price & Shares
+    price = latest_candle.get("close")
+    price_date = str(latest_candle.get("date", date.today().isoformat()))[:10]
+    if price is None and fund_hist:
+        price = fund_hist[-1].get("sp")
+        price_date = str(fund_hist[-1].get("date", price_date))[:10]
+
+    latest_mc = fund_hist[-1].get("mc") if fund_hist else None
+    total_shares_raw = profile.get("total_shares")
+    if total_shares_raw is None and latest_mc and price and float(price) > 0:
+        total_shares_raw = float(latest_mc) / float(price)
+    shares_m = round(float(total_shares_raw) / SCALE, 4) if total_shares_raw else None
+    market_cap_m = (
+        (float(latest_mc) / SCALE)
+        if latest_mc
+        else ((float(price) * shares_m) if (price is not None and shares_m and float(price) > 0) else 0.0)
+    )
+
+    # 2. LTM Flow Statements (in millions)
+    rev_raw, rev_basis = compute_ltm_flow(fs_rows, "revenue")
+    cost_raw, _ = compute_ltm_flow(fs_rows, "cost_of_revenue")
+    ebit_raw, _ = compute_ltm_flow(fs_rows, "ebit")
+    ni_raw, _ = compute_ltm_flow(fs_rows, "net_income")
+    tax_raw, _ = compute_ltm_flow(fs_rows, "income_tax")
+    ocf_raw, _ = compute_ltm_flow(fs_rows, "operating_cash_flow")
+    capex_raw, _ = compute_ltm_flow(fs_rows, "capex")
+    da_raw, _ = compute_ltm_flow(fs_rows, "da")
+
+    def _to_m(v: Optional[float]) -> Optional[float]:
+        return round(float(v) / SCALE, 2) if v is not None else None
+
+    rev_m = _to_m(rev_raw)
+    ebit_m = _to_m(ebit_raw)
+    ni_m = _to_m(ni_raw)
+    da_m = _to_m(da_raw) or (round(rev_m * 0.04, 2) if rev_m else 0.0)
+    ebitda_m = round(ebit_m + da_m, 2) if ebit_m is not None else None
+
+    # 3. Latest Balance Sheet (in millions)
+    latest_bs = fs_rows[-1] if fs_rows else {}
+    cash_m = _to_m(latest_bs.get("cash")) or 0.0
+    debt_m = _to_m(latest_bs.get("debt")) or 0.0
+    lease_m = _to_m(latest_bs.get("lease_liabilities")) or 0.0
+    minority_m = _to_m(latest_bs.get("minority_interest")) or 0.0
+    assoc_m = _to_m(latest_bs.get("associate_investments")) or 0.0
+    bv_m = _to_m(latest_bs.get("book_value"))
+
+    # 4. Derive 3-5Y Historical Baseline Assumptions with Turnaround & Cyclical Mean-Reversion Guards
+    annuals = [r for r in fs_rows if r.get("date", "").endswith("12-31")]
+    hist_revs = [r["revenue"] for r in annuals if r.get("revenue") and r["revenue"] > 0]
+    hist_cagr = 0.06
+    if len(hist_revs) >= 2:
+        years_span = len(hist_revs) - 1
+        raw_cagr = (hist_revs[-1] / hist_revs[0]) ** (1.0 / years_span) - 1.0
+        hist_cagr = max(-0.05, min(0.22, raw_cagr))
+
+    # Recent YoY revenue momentum check (prevent extrapolating boom growth during severe downturn)
+    recent_rev_growth = None
+    if len(hist_revs) >= 2 and hist_revs[-2] > 0:
+        recent_rev_growth = (hist_revs[-1] / hist_revs[-2]) - 1.0
+
+    hist_margins = [
+        r["ebit"] / r["revenue"]
+        for r in annuals
+        if r.get("ebit") is not None and r.get("revenue") and r["revenue"] > 0
+    ]
+    ltm_margin = (ebit_m / rev_m) if (ebit_m is not None and rev_m and rev_m > 0) else None
+    hist_med_margin = statistics.median(hist_margins) if hist_margins else (ltm_margin if ltm_margin is not None else 0.12)
+    is_cyclical = _is_cyclical_industry(industry_name)
+    modeling_notes: List[str] = []
+
+    # Build 5-year margin trajectory (`m_schedule`) and growth (`g_schedule`)
+    tg = 0.025
+    if (not is_cyclical) and ltm_margin is not None and ltm_margin > 0.05 and hist_med_margin < ltm_margin - 0.08:
+        # Profitability breakout / turnaround (e.g., AI chips, innovative biotech crossing into profit)
+        yr1_margin = max(0.05, min(0.55, 0.70 * ltm_margin + 0.30 * max(0.05, hist_med_margin)))
+        yr5_margin = max(0.08, min(0.50, 0.80 * ltm_margin + 0.20 * max(0.08, hist_med_margin)))
+        m_schedule = [round(yr1_margin + (yr5_margin - yr1_margin) * (i / 4.0), 4) for i in range(5)]
+        modeling_notes.append(
+            f"检测到盈利拐点/扭亏高成长特征（LTM EBIT Margin {ltm_margin*100:.1f}% 显著高于历史中位数 {hist_med_margin*100:.1f}%），"
+            f"预测利润率锚定 LTM 水平（{yr1_margin*100:.1f}% -> {yr5_margin*100:.1f}%）而非历史早期亏损中位数。"
+        )
+    elif ltm_margin is not None and ltm_margin < 0.0:
+        # Currently loss-making (distressed / cyclical trough): do NOT extrapolate historical boom margin from Year 1!
+        yr1_margin = max(-0.06, ltm_margin * 0.45)
+        target_recovery = max(0.01, min(0.10, hist_med_margin * 0.55)) if hist_med_margin > 0.02 else 0.02
+        m_schedule = [round(yr1_margin + (target_recovery - yr1_margin) * (i / 4.0), 4) for i in range(5)]
+        # Also constrain revenue growth during active loss/downturn
+        hist_cagr = min(hist_cagr, 0.05)
+        modeling_notes.append(
+            f"检测到当前 LTM 经营亏损（EBIT Margin {ltm_margin*100:.1f}%），避免直接套用历史高点中位数（{hist_med_margin*100:.1f}%），"
+            f"采用渐进修复路径（{yr1_margin*100:.1f}% -> {target_recovery*100:.1f}%）并收紧增速上限。"
+        )
+    elif is_cyclical:
+        # Cyclical mean-reversion: fade cyclical peak LTM margin back down toward mid-cycle median (capped at 18%)
+        mid_cycle = max(0.03, min(0.18, hist_med_margin))
+        cur_m = ltm_margin if ltm_margin is not None else mid_cycle
+        yr1_margin = max(0.02, min(0.24, 0.45 * cur_m + 0.55 * mid_cycle))
+        m_schedule = [round(yr1_margin + (mid_cycle - yr1_margin) * (i / 4.0), 4) for i in range(5)]
+        hist_cagr = max(-0.03, min(0.10, hist_cagr))
+        modeling_notes.append(
+            f"强周期/航运/资源行业利润率均值回归（LTM {cur_m*100:.1f}% -> 稳态中枢 {mid_cycle*100:.1f}%）。"
+        )
+    else:
+        # Normal steady business: blend LTM (40%) and 5Y median (60%) for responsiveness without over-reacting
+        blended = (0.40 * ltm_margin + 0.60 * hist_med_margin) if ltm_margin is not None else hist_med_margin
+        base_margin = max(0.02, min(0.65, blended))
+        m_schedule = [round(base_margin, 4)] * 5
+
+    # Dampen historical CAGR if recent annual growth turned sharply negative
+    if recent_rev_growth is not None and recent_rev_growth < -0.08 and hist_cagr > 0.03:
+        hist_cagr = round(0.5 * hist_cagr + 0.5 * max(-0.05, recent_rev_growth), 4)
+
+    g_schedule = [round(hist_cagr * (1.0 - 0.12 * i) + tg * (0.12 * i), 4) for i in range(5)]
+
+    eff_tax = 0.20 if market == "CN" else 0.21
+    if tax_raw is not None and ebit_raw and ebit_raw > 0:
+        t_ratio = tax_raw / ebit_raw
+        if 0.05 <= t_ratio <= 0.35:
+            eff_tax = round(t_ratio, 4)
+
+    capex_pct = 0.05
+    if capex_raw is not None and rev_raw and rev_raw > 0:
+        capex_pct = max(0.01, min(0.25, capex_raw / rev_raw))
+
+    dso = round(latest_bs["receivables"] / rev_raw * 365, 1) if (latest_bs.get("receivables") and rev_raw and rev_raw > 0) else 45.0
+    dio = round(latest_bs["inventory"] / cost_raw * 365, 1) if (latest_bs.get("inventory") and cost_raw and cost_raw > 0) else 50.0
+    dpo = round(latest_bs["payables"] / cost_raw * 365, 1) if (latest_bs.get("payables") and cost_raw and cost_raw > 0) else 45.0
+
+    # 5. Historical Valuation Percentiles (5Y)
+    hist_val: Dict[str, Any] = {"window_years": 5}
+    if fund_hist:
+        for src_k, dst_k in [("pe_ttm", "pe_ttm"), ("pb", "pb"), ("ps_ttm", "ps_ttm")]:
+            vals = [r.get(src_k) for r in fund_hist if r.get(src_k) is not None]
+            st = _percentile_stats(vals)
+            if st:
+                hist_val[dst_k] = st
+        dy_vals = [r.get("dyr") for r in fund_hist if r.get("dyr") is not None]
+        if dy_vals:
+            hist_val["dividend_yield"] = {"current": round(dy_vals[-1], 4)}
+
+    # 6. Peer Comps
+    peers_list: List[Dict[str, Any]] = []
+    for pr in bundle.get("peers_raw") or []:
+        p_entry: Dict[str, Any] = {
+            "name": pr.get("name") or pr.get("stockCode", "PEER"),
+            "stockCode": pr.get("stockCode", ""),
+            "market": "A" if market == "CN" else market,
+        }
+        if pr.get("pe_ttm") and float(pr["pe_ttm"]) > 0:
+            p_entry["pe"] = round(float(pr["pe_ttm"]), 2)
+        if pr.get("pb") and float(pr["pb"]) > 0:
+            p_entry["pb"] = round(float(pr["pb"]), 2)
+        if pr.get("ps_ttm") and float(pr["ps_ttm"]) > 0:
+            p_entry["ps"] = round(float(pr["ps_ttm"]), 2)
+        if any(k in p_entry for k in ("pe", "pb", "ps")):
+            peers_list.append(p_entry)
+
+    is_fin_sector = any(k in (industry_name or "").lower() for k in ("银行", "保险", "证券", "券商", "金融", "bank", "insurance", "broker"))
+
+    def _peer_mult_stats(key: str) -> Optional[Dict[str, float]]:
+        cap_map = {"pe": 60.0, "pb": 8.0, "ps": 15.0} if is_fin_sector else {"pe": 120.0, "pb": 30.0, "ps": 30.0}
+        cap = cap_map.get(key, 120.0)
+        vals = sorted(float(x[key]) for x in peers_list if x.get(key) is not None and 0 < float(x[key]) <= cap)
+        if not vals:
+            return None
+        # IQR winsorize/trim extreme upper-tail outliers when sample >= 4
+        if len(vals) >= 4:
+            q1 = vals[len(vals) // 4]
+            q3 = vals[(3 * len(vals)) // 4]
+            iqr = max(q3 - q1, 1e-6)
+            hi_fence = q3 + 1.5 * iqr
+            lo_fence = max(0.0, q1 - 1.5 * iqr)
+            trimmed = [v for v in vals if lo_fence <= v <= hi_fence]
+            if len(trimmed) >= 2:
+                vals = trimmed
+        n = len(vals)
+
+        def _q(frac: float) -> float:
+            return round(vals[min(n - 1, max(0, int(round((n - 1) * frac))))], 2)
+
+        return {"p25": _q(0.25), "median": round(statistics.median(vals), 2), "p75": _q(0.75)}
+
+    comps_multiples: Dict[str, Any] = {}
+    for mk in ("pe", "pb", "ps"):
+        st = _peer_mult_stats(mk)
+        if st:
+            comps_multiples[mk] = st
+
+    # 7. Industry routing, WACC (`cost_of_capital`), and Industry Model assembly
+    industry_model_type, model_weights, routing_notes = infer_industry_routing(industry_name)
+    rf_spot = float(bundle.get("risk_free_rate", 0.022))
+    # Use a long-term normalized risk-free floor (2.2% for CN) in perpetual DCF discounting to avoid spot deflation distortion
+    rf = max(rf_spot, 0.022) if market == "CN" else max(rf_spot, 0.030)
+    erp = 0.060 if market == "CN" else 0.050
+    beta = _infer_sector_beta(industry_name)
+    total_debt_m = debt_m + lease_m
+    raw_debt_w = (total_debt_m / (total_debt_m + market_cap_m)) if (total_debt_m + market_cap_m) > 0 else 0.15
+    target_debt_weight = round(min(0.35, max(0.0, raw_debt_w)), 4)
+
+    # Dynamic credit spread: penalize high leverage & loss-making distressed companies
+    credit_spread = 0.015 + (0.025 * max(0.0, raw_debt_w - 0.30))
+    if ebit_m is not None and ebit_m <= 0:
+        credit_spread += 0.020
+    cost_of_debt = round(min(0.10, rf + credit_spread), 4)
+    cost_of_equity = round(rf + beta * erp, 4)
+
+    currency = "CNY" if market == "CN" else ("HKD" if market == "HK" else "USD")
+    acct_std = "PRC GAAP" if market == "CN" else ("HKFRS" if market == "HK" else "US GAAP")
+
+    # Build industry_model block when routed to financials
+    industry_model_payload: Optional[Dict[str, Any]] = None
+    if industry_model_type == "financials" and bv_m and bv_m > 0:
+        hist_roes = [
+            r["net_income"] / r["book_value"]
+            for r in annuals
+            if r.get("net_income") is not None and r.get("book_value") and r["book_value"] > 0
+        ]
+        ltm_roe = (ni_m / bv_m) if (ni_m is not None and bv_m > 0) else None
+        med_roe = statistics.median(hist_roes) if hist_roes else (ltm_roe or 0.10)
+        base_roe = (0.5 * ltm_roe + 0.5 * med_roe) if ltm_roe is not None else med_roe
+        base_roe = max(0.04, min(0.22, base_roe))
+        # Fade ROE gently toward long-term equilibrium (cost_of_equity * 1.05 or base_roe)
+        term_roe = max(0.05, min(base_roe, 0.7 * base_roe + 0.3 * cost_of_equity))
+        roe_series = [round(base_roe + (term_roe - base_roe) * (i / 4.0), 4) for i in range(5)]
+        pb_mult = comps_multiples.get("pb") or {"p25": 0.60, "median": 0.90, "p75": 1.30}
+        industry_model_payload = {
+            "type": "financials",
+            "inputs": {
+                "book_value": bv_m,
+                "net_income": ni_m,
+                "roe": roe_series,
+                "cost_of_equity": cost_of_equity,
+                "payout_ratio": 0.35,
+                "projection_years": 5,
+                "pb_multiple": pb_mult,
+                "method": "blend",
+                "method_weights": {"residual_income": 0.6, "pb": 0.4},
+            },
+        }
+        # For financials, avoid polluting comps with PS multiple
+        comps_multiples.pop("ps", None)
+
+    # For loss-making companies, drop PE from comps_multiples so negative NI isn't multiplied by positive PE
+    if ni_m is not None and ni_m <= 0:
+        comps_multiples.pop("pe", None)
+
+    payload: Dict[str, Any] = {
+        "meta": {
+            "company": f"{company_name} ({symbol})",
+            "symbol": symbol,
+            "industry": industry_name,
+            "valuation_date": date.today().isoformat(),
+            "currency": currency,
+            "unit_scale": "millions",
+            "listing_market": "A" if market == "CN" else market,
+        },
+        "basis": rev_basis,
+        "market": {
+            "current_price": round(float(price), 2) if price is not None else None,
+            "price_date": price_date,
+            "listing_market": "A" if market == "CN" else market,
+            "accounting_standard": acct_std,
+            "trading_currency": currency,
+        },
+        "source_map": {
+            "financials.revenue": f"{provider} fs ({rev_basis})",
+            "financials.operating_cash_flow": f"{provider} fs ({rev_basis})",
+            "market.current_price": f"{provider} quote ({price_date})",
+            "assumptions.cost_of_capital.risk_free_rate": f"{provider} 10Y Treasury ({rf*100:.2f}%)",
+        },
+        "source_notes": [
+            f"Auto-assembled by valuation DataBuilder v2 via {provider} on {date.today().isoformat()}.",
+            *routing_notes,
+            *modeling_notes,
+        ],
+        "financials": {
+            "revenue": rev_m,
+            "cost_of_revenue": _to_m(cost_raw),
+            "ebitda": ebitda_m,
+            "ebit": ebit_m,
+            "net_income": ni_m,
+            "depreciation_amortization": da_m,
+            "operating_cash_flow": _to_m(ocf_raw),
+        },
+        "balance_sheet": {
+            "cash": cash_m,
+            "debt": debt_m,
+            "preferred": 0.0,
+            "minority_interest": minority_m,
+            "non_operating_assets": 0.0,
+            "book_value": bv_m,
+        },
+        "shares": {
+            "basic": shares_m,
+            "diluted": shares_m,
+        },
+        "adjustments": {
+            "one_off_items": {},
+            "qoe": {},
+            "restricted_cash": 0.0,
+            "lease_liabilities": lease_m,
+            "associate_investments": assoc_m,
+            "maintenance_capex": round((_to_m(capex_raw) or 0.0) * 0.6, 2),
+        },
+        "assumptions": {
+            "projection_years": 5,
+            "tax_rate": eff_tax,
+            "terminal_growth": tg,
+            "revenue_growth": g_schedule,
+            "ebit_margin": m_schedule,
+            "da_pct_revenue": round(da_m / rev_m, 4) if (da_m and rev_m and rev_m > 0) else 0.04,
+            "maintenance_capex_pct_revenue": round(capex_pct * 0.6, 4),
+            "expansion_capex_pct_revenue": round(capex_pct * 0.4, 4),
+            "dso": dso,
+            "dio": dio,
+            "dpo": dpo,
+            "cost_of_capital": {
+                "risk_free_rate": round(rf, 4),
+                "equity_risk_premium": erp,
+                "beta": beta,
+                "cost_of_debt": cost_of_debt,
+                "target_debt_weight": target_debt_weight,
+            },
+        },
+        "comps": {
+            "peers": peers_list,
+            "metrics": {
+                "net_income": ni_m,
+                "book_value": bv_m,
+                "revenue": rev_m,
+            },
+            "multiples": comps_multiples,
+        },
+        "historical_valuation": hist_val,
+        "model_weights": model_weights,
+        "scenarios": {
+            "upside": {
+                "revenue_growth": [round(g + 0.03, 4) for g in g_schedule],
+                "ebit_margin": [round(min(0.75, m + 0.02), 4) for m in m_schedule],
+            },
+            "downside": {
+                "revenue_growth": [round(g - 0.03, 4) for g in g_schedule],
+                "ebit_margin": [round(max(0.01, m - 0.02), 4) for m in m_schedule],
+            },
+        },
+    }
+    if industry_model_payload:
+        payload["industry_model"] = industry_model_payload
+    return payload
+
+
+class DataBuilder:
+    """High-level entry point: tries Lixinger first, falls back to AkShare."""
+
+    def __init__(self, lixinger_token: Optional[str] = None):
+        self.lixinger = LixingerAdapter(token=lixinger_token)
+        self.akshare = AkShareAdapter()
+
+    def fetch_and_build(
+        self,
+        symbol: str,
+        market: str = "CN",
+        lookback_years: int = 5,
+        auto_peers: bool = True,
+        include_history: bool = True,
+    ) -> Dict[str, Any]:
+        errors: List[str] = []
+        if self.lixinger.is_configured:
+            try:
+                bundle = self.lixinger.fetch_company_bundle(symbol, market=market, lookback_years=lookback_years)
+                return build_valuation_input(bundle)
+            except Exception as exc:
+                errors.append(f"Lixinger failed: {exc}")
+
+        if self.akshare.is_available and market.upper() == "CN":
+            try:
+                bundle = self.akshare.fetch_company_bundle(
+                    symbol,
+                    market=market,
+                    lookback_years=lookback_years,
+                    auto_peers=auto_peers,
+                    include_history=include_history,
+                )
+                return build_valuation_input(bundle)
+            except Exception as exc:
+                errors.append(f"AkShare failed: {exc}")
+
+        hint = "Set LIXINGER_TOKEN (or create token.cfg) or install akshare (`pip install akshare`)."
+        raise RuntimeError(f"Unable to fetch data for {symbol} ({market}). {hint} Details: {'; '.join(errors)}")

@@ -1,0 +1,15 @@
+{
+  "dimension": "limit-up-limit-down-risk-checker",
+  "input": {
+    "security_id": "000002.SZ",
+    "down_limit_streak": 3,
+    "turnover_ratio": 0.008,
+    "recent_event": "limit_up_down_chain"
+  },
+  "expected_output_summary": {
+    "rule_id": "LIMIT_001",
+    "risk_type": "limit-up-limit-down-risk-checker",
+    "severity": "critical",
+    "thesis": "连续无量跌停，流动性冻结与退出踩踏风险极高"
+  }
+}

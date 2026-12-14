@@ -1,0 +1,128 @@
+"""Standardized downstream `forensics_gate` generator for strategy pre-rebalance filtering."""
+
+from __future__ import annotations
+
+from datetime import date
+from typing import Any, Dict, List
+
+from .scoring import band
+
+
+PRESETS: Dict[str, Dict[str, float]] = {
+    "standard": {
+        "veto_score": 70.0,
+        "reduce_score": 55.0,
+        "watch_score": 40.0,
+        "single_point_watch": 75.0,
+        "single_point_min_score": 20.0,
+    },
+    "strict_smallcap": {
+        "veto_score": 60.0,
+        "reduce_score": 45.0,
+        "watch_score": 32.0,
+        "single_point_watch": 65.0,
+        "single_point_min_score": 15.0,
+    },
+}
+
+
+
+def is_cash_fortress(signals: Dict[str, Any]) -> bool:
+    """Return True when balance-sheet liquidity & leverage are indisputably fortress-grade."""
+    if not signals:
+        return False
+    csd = signals.get("cash_to_short_debt")
+    debt = signals.get("debt_to_assets_pct")
+    gw = signals.get("goodwill_to_equity_pct")
+    oth = signals.get("other_receivables_to_assets_pct")
+    if csd is None or debt is None:
+        return False
+    return (
+        float(csd) >= 5.0
+        and float(debt) < 35.0
+        and (gw is None or float(gw) < 25.0)
+        and (oth is None or float(oth) < 3.0)
+    )
+
+
+def build_forensics_gate(
+    payload: Dict[str, Any],
+    score: float,
+    details: Dict[str, Any],
+    preset: str = "standard",
+) -> Dict[str, Any]:
+    """Translate fragility score & combo triggers into an actionable downstream gate contract."""
+    cfg = PRESETS.get(preset, PRESETS["standard"])
+    preset_name = preset if preset in PRESETS else "standard"
+
+    as_of = payload.get("as_of_date") or date.today().isoformat()
+    points = details["point_scores"]
+    combos: List[str] = list(details["combo_triggers"])
+    veto_reasons: List[str] = []
+
+    st_score = float(points.get("st_risk", 0.0))
+    if st_score >= 70.0:
+        veto_reasons.append(f"st_delist_redline (st_risk={st_score})")
+    if score >= cfg["veto_score"]:
+        veto_reasons.append(f"fragility_score >= {cfg['veto_score']} ({band(score)})")
+    if len(combos) >= 2:
+        veto_reasons.append(f"multi_combo_resonance ({', '.join(combos)})")
+    signals_raw = payload.get("signals") or {}
+    spread_v = signals_raw.get("interest_yield_spread_pct")
+    if "cash_debt_paradox_combo" in combos and (
+        score >= cfg["reduce_score"]
+        or (spread_v is not None and float(spread_v) >= 2.0)
+        or float(points.get("ocf_ni_risk", 0.0)) >= 65.0
+    ):
+        veto_reasons.append("combo: cash_debt_paradox_combo")
+
+    max_point = max(points.values()) if points else 0.0
+
+    signals = payload.get("signals") or {}
+    wc_only_fortress = (
+        combos == ["working_capital_deterioration_combo"]
+        and is_cash_fortress(signals)
+        and score < cfg["reduce_score"]
+    )
+
+    if veto_reasons:
+        action = "VETO"
+        haircut = 40.0 if (score >= 85.0 or st_score >= 80.0 or len(combos) >= 3) else 25.0
+    elif score >= cfg["reduce_score"] or (len(combos) >= 1 and not wc_only_fortress):
+        action = "REDUCE"
+        haircut = 15.0 if score >= cfg["reduce_score"] else 10.0
+    elif score >= cfg["watch_score"] or (
+        max_point >= cfg["single_point_watch"] and score >= cfg["single_point_min_score"]
+    ):
+        action = "WATCH"
+        haircut = 5.0
+    else:
+        action = "PASS"
+        haircut = 0.0
+
+    point_sorted = sorted(points.items(), key=lambda x: x[1], reverse=True)
+    top_drivers = [name for name, val in point_sorted[:3] if val > 0]
+
+    return {
+        "schema_version": "2.0.0",
+        "as_of_date": as_of,
+        "symbol": payload.get("symbol", "UNKNOWN"),
+        "name": payload.get("name", ""),
+        "market": payload.get("market", "CN"),
+        "industry_name": payload.get("industry_name", ""),
+        "sector_profile": details["sector_profile"],
+        "preset": preset_name,
+        "fragility_score": score,
+        "band": band(score),
+        "gate_action": action,
+        "is_blacklisted": action == "VETO",
+        "veto_reasons": veto_reasons,
+        "valuation_haircut_pct": haircut,
+        "subscores": details["subscores"],
+        "combo_triggers": combos,
+        "top_drivers": top_drivers,
+        "confidence": details["confidence"],
+        "missing_dimensions": details["missing_dimensions"],
+        "data_source": payload.get("data_source", "manual_json"),
+        "report_period": payload.get("report_period", ""),
+    }

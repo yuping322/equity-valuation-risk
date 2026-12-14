@@ -1,0 +1,84 @@
+{
+  "rule_id": "ST_001",
+  "version": "0.1.0",
+  "status": "active",
+  "rule_type": "single_dimension",
+  "risk_dimensions": [
+    "st-delist-risk-scanner"
+  ],
+  "scope": {
+    "market": "CN-A",
+    "universe": "all_watchlist",
+    "position_stage": "post_position"
+  },
+  "inputs_required": [
+    {
+      "name": "st_flag",
+      "type": "boolean",
+      "source": "exchange",
+      "required": true
+    }
+  ],
+  "logic": {
+    "expression": "st_flag == true",
+    "thresholds": {
+      "st_flag": "true"
+    },
+    "lookback_window": "5d",
+    "trigger_mode": "event",
+    "explain_template": "触发ST相关标签，交易限制与估值折价风险显著抬升。"
+  },
+  "severity": {
+    "mapping": [
+      {
+        "condition": "true",
+        "level": "critical"
+      }
+    ],
+    "default_level": "critical"
+  },
+  "confidence": {
+    "method": "fixed",
+    "base_score": 0.9
+  },
+  "event_triggers": [
+    {
+      "source": "announcement",
+      "event_type": "st_or_delist_notice",
+      "action": "escalate"
+    }
+  ],
+  "invalidation_conditions": [
+    "st_flag_removed_by_exchange_notice"
+  ],
+  "output_contract": {
+    "must_include_fields": [
+      "alert_id",
+      "security_id",
+      "as_of_date",
+      "risk_type",
+      "severity",
+      "thesis",
+      "evidence_refs",
+      "trigger_logic",
+      "confidence",
+      "expected_window",
+      "invalidation_conditions",
+      "monitor_next"
+    ]
+  },
+  "ownership": {
+    "owner": "risk-team",
+    "reviewer": "compliance",
+    "created_at": "2026-03-26",
+    "last_validated_at": "2026-04-12"
+  },
+  "legacy_parity_refs": [
+    {
+      "capability_id": "CAP-005",
+      "risk_dimension": "st-delist-risk-scanner",
+      "legacy_skill_path": ".claude/plugins/risk-monitor/skills/legacy/st-delist-risk-scanner",
+      "legacy_capability_unit": "ST/退市触发条件扫描"
+    }
+  ]
+}

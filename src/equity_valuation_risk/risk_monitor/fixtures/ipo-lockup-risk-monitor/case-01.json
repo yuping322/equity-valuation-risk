@@ -1,0 +1,15 @@
+{
+  "dimension": "ipo-lockup-risk-monitor",
+  "input": {
+    "security_id": "688001.SH",
+    "days_to_unlock": 18,
+    "unlock_value_to_adv20": 12.5,
+    "recent_event": "unlock_notice"
+  },
+  "expected_output_summary": {
+    "rule_id": "LOCKUP_001",
+    "risk_type": "ipo-lockup-risk-monitor",
+    "severity": "critical",
+    "thesis": "临近大规模限售解禁，解禁市值远超20日均成交承接能力"
+  }
+}

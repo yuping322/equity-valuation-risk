@@ -1,0 +1,14 @@
+{
+  "dimension": "st-delist-risk-scanner",
+  "input": {
+    "security_id": "000005.SZ",
+    "st_flag": true,
+    "recent_event": "regulatory_action"
+  },
+  "expected_output_summary": {
+    "rule_id": "ST_001",
+    "risk_type": "st-delist-risk-scanner",
+    "severity": "critical",
+    "thesis": "标的已处于ST/*ST风险警示状态，存在退市与流动性折价风险"
+  }
+}

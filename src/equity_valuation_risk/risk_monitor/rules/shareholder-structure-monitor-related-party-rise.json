@@ -1,0 +1,96 @@
+{
+  "rule_id": "SHH_STRUCT_003",
+  "version": "0.1.0",
+  "status": "active",
+  "rule_type": "event_only",
+  "risk_dimensions": [
+    "shareholder-structure-monitor"
+  ],
+  "scope": {
+    "market": "CN-A",
+    "universe": "all_watchlist",
+    "position_stage": "post_position"
+  },
+  "inputs_required": [
+    {
+      "name": "related_party_holding_increase",
+      "type": "number",
+      "source": "filing_update",
+      "required": true
+    },
+    {
+      "name": "independent_director_resign",
+      "type": "boolean",
+      "source": "announcement",
+      "required": true
+    }
+  ],
+  "logic": {
+    "expression": "related_party_holding_increase > 0.05 && independent_director_resign == true",
+    "thresholds": {
+      "related_party_holding_increase": 0.05
+    },
+    "lookback_window": "2q",
+    "trigger_mode": "event",
+    "explain_template": "关联方持股上升且独立董事离任，治理制衡可能弱化。"
+  },
+  "severity": {
+    "mapping": [
+      {
+        "condition": "related_party_holding_increase > 0.1",
+        "level": "high"
+      }
+    ],
+    "default_level": "medium"
+  },
+  "confidence": {
+    "method": "heuristic",
+    "base_score": 0.69
+  },
+  "event_triggers": [
+    {
+      "source": "announcement",
+      "event_type": "independent_director_resign",
+      "action": "open_watch"
+    },
+    {
+      "source": "filing_update",
+      "event_type": "related_party_transaction_update",
+      "action": "recompute"
+    }
+  ],
+  "invalidation_conditions": [
+    "related_party_holding_increase < 0.02",
+    "independent_director_resign == false"
+  ],
+  "output_contract": {
+    "must_include_fields": [
+      "alert_id",
+      "security_id",
+      "as_of_date",
+      "risk_type",
+      "severity",
+      "thesis",
+      "evidence_refs",
+      "trigger_logic",
+      "confidence",
+      "expected_window",
+      "invalidation_conditions",
+      "monitor_next"
+    ]
+  },
+  "ownership": {
+    "owner": "risk-team",
+    "reviewer": "governance-risk",
+    "created_at": "2026-03-26",
+    "last_validated_at": "2026-04-12"
+  },
+  "legacy_parity_refs": [
+    {
+      "capability_id": "CAP-003",
+      "risk_dimension": "shareholder-structure-monitor",
+      "legacy_skill_path": ".claude/plugins/risk-monitor/skills/legacy/shareholder-structure-monitor",
+      "legacy_capability_unit": "股东结构稳定性与筹码集中度监控"
+    }
+  ]
+}

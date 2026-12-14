@@ -1,0 +1,15 @@
+{
+  "dimension": "margin-risk-monitor",
+  "input": {
+    "security_id": "600000.SH",
+    "financing_balance_change_20d": 0.4,
+    "price_return_20d": -0.09,
+    "recent_event": "market_anomaly"
+  },
+  "expected_output_summary": {
+    "rule_id": "MARGIN_001",
+    "risk_type": "margin-risk-monitor",
+    "severity": "high",
+    "thesis": "融资余额大幅扩张而股价逆势下跌，杠杆踩踏风险显著上升"
+  }
+}

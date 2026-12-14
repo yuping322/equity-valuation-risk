@@ -1,0 +1,586 @@
+{
+  "version": "1.0.0",
+  "description": "Risk Monitor 统一特征词典（Single Source of Truth），定义标准特征名、别名映射、数据分层、主备数据源、缓存TTL与计算口径。",
+  "features": {
+    "pledge_ratio_controller": {
+      "aliases": ["pledge_ratio_controlling_shareholder", "controller_pledge_ratio"],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/pledge",
+      "fallback_source": "akshare:stock_gpzy_pledge_ratio_detail_em",
+      "ttl_seconds": 43200,
+      "description": "控股股东及其一致行动人累计质押股数占其持股比例"
+    },
+    "distance_to_margin_call": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "derived:candlestick+pledge",
+      "fallback_source": "announcement",
+      "ttl_seconds": 3600,
+      "description": "当前股价距离估算质押平仓线的安全垫比例：(现价-估算平仓价)/现价"
+    },
+    "pledge_warning_announcement": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/announcement",
+      "fallback_source": "akshare:stock_notice_report",
+      "ttl_seconds": 1800,
+      "description": "近窗口内是否存在补充质押、平仓预警、违约处置或被动减持公告"
+    },
+    "top1_holder_share_pct": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/majority-shareholders",
+      "fallback_source": "akshare:stock_gdfx_top_10_em",
+      "ttl_seconds": 86400,
+      "description": "第一大股东持股比例"
+    },
+    "goodwill_to_equity": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/fs/non_financial",
+      "fallback_source": "akshare:stock_sy_em",
+      "ttl_seconds": 86400,
+      "description": "商誉占归母净资产比例（严格按披露日PIT）"
+    },
+    "profit_growth_yoy": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/fs/non_financial",
+      "fallback_source": "akshare:stock_financial_analysis_indicator_em",
+      "ttl_seconds": 86400,
+      "description": "归母净利润同比增速（最新已披露报告期）"
+    },
+    "acquired_subsidiary_revenue_decline_yoy": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/fs/non_financial",
+      "fallback_source": "announcement",
+      "ttl_seconds": 86400,
+      "description": "并购标的/主营分部营收同比降幅（无分部明细时以整体营收同比代理并标记estimated）"
+    },
+    "cashflow_to_netprofit_ttm": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/fs/non_financial",
+      "fallback_source": "akshare:stock_financial_analysis_indicator_em",
+      "ttl_seconds": 86400,
+      "description": "经营活动现金流净额(TTM) / 归母净利润(TTM)"
+    },
+    "auditor_changed": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/announcement",
+      "fallback_source": "akshare:stock_notice_report",
+      "ttl_seconds": 86400,
+      "description": "近12个月是否公告变更会计师事务所"
+    },
+    "impairment_test_disclosure_delay": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/announcement",
+      "fallback_source": "lixinger:cn/company/inquiry",
+      "ttl_seconds": 86400,
+      "description": "是否存在商誉减值测试延期披露或监管问询未按期回复"
+    },
+    "days_to_unlock": {
+      "aliases": [],
+      "type": "number",
+      "unit": "days",
+      "tier": 3,
+      "primary_source": "akshare:stock_restricted_release_detail_em",
+      "fallback_source": "lixinger:cn/company/announcement",
+      "ttl_seconds": 43200,
+      "description": "距离下一批限售股解禁的自然日数"
+    },
+    "unlock_ratio_90d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 3,
+      "primary_source": "akshare:stock_restricted_release_detail_em",
+      "fallback_source": "lixinger:cn/company/equity-change",
+      "ttl_seconds": 43200,
+      "description": "未来90日累计解禁股数占当前流通股本比例"
+    },
+    "unlock_value_to_adv20": {
+      "aliases": [],
+      "type": "number",
+      "unit": "days",
+      "tier": 2,
+      "primary_source": "derived:unlock+candlestick",
+      "fallback_source": null,
+      "ttl_seconds": 43200,
+      "description": "近期解禁市值 / 过去20个交易日日均成交额"
+    },
+    "pre_ipo_pe_unlocking": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 3,
+      "primary_source": "akshare:stock_restricted_release_detail_em",
+      "fallback_source": "lixinger:cn/company/announcement",
+      "ttl_seconds": 43200,
+      "description": "近期解禁股份是否包含首发前创投/PE/战略配售等财务投资者"
+    },
+    "block_trade_discount": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/block-deal",
+      "fallback_source": "akshare:stock_dzjy_mrmx",
+      "ttl_seconds": 14400,
+      "description": "近20日大宗交易加权平均折溢价率（负值表示折价）"
+    },
+    "current_float_mktcap": {
+      "aliases": [],
+      "type": "number",
+      "unit": "CNY",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/fundamental/non_financial",
+      "fallback_source": "akshare:stock_individual_info_em",
+      "ttl_seconds": 14400,
+      "description": "当前自由流通市值（人民币元）"
+    },
+    "adv20": {
+      "aliases": ["avg_turnover_value_20d"],
+      "type": "number",
+      "unit": "CNY",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 14400,
+      "description": "过去20个交易日日均成交额（人民币元）"
+    },
+    "avg_daily_turnover_20d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 14400,
+      "description": "过去20个交易日日均换手率（小数，如 0.02 = 2%）"
+    },
+    "turnover_ratio": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 3600,
+      "description": "最新交易日换手率（小数）"
+    },
+    "turnover_ratio_5d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 3600,
+      "description": "过去5个交易日日均换手率（小数）"
+    },
+    "volatility_20d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 14400,
+      "description": "过去20个交易日年化收益率波动率"
+    },
+    "price_return_5d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 3600,
+      "description": "过去5个交易日累计涨跌幅（复权）"
+    },
+    "price_return_20d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 14400,
+      "description": "过去20个交易日累计涨跌幅（复权）"
+    },
+    "intraday_max_drawdown_5d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 3600,
+      "description": "过去5个交易日内从最高价到收盘/最低价的最大回撤（负值）"
+    },
+    "consecutive_limit_down_days": {
+      "aliases": ["down_limit_streak"],
+      "type": "integer",
+      "unit": "days",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zt_pool_dtgc_em",
+      "ttl_seconds": 3600,
+      "description": "连续跌停交易日数（按证券所属板块动态涨跌停幅度判定：主板10%/双创20%/北交所30%/ST5%）"
+    },
+    "limit_up_open_board_count_5d": {
+      "aliases": [],
+      "type": "integer",
+      "unit": "count",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zt_pool_zbgc_em",
+      "ttl_seconds": 3600,
+      "description": "近5个交易日触及涨停但收盘未封板的炸板次数（分板块动态阈值）"
+    },
+    "upper_shadow_ratio_5d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 3600,
+      "description": "近5日最大单日上影线比例：(high - max(open, close)) / prev_close"
+    },
+    "open_auction_gap": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/candlestick",
+      "fallback_source": "akshare:stock_zh_a_hist",
+      "ttl_seconds": 1800,
+      "description": "最新交易日开盘跳空幅度：(open - prev_close) / prev_close"
+    },
+    "open_auction_turnover_ratio": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 4,
+      "primary_source": "akshare:stock_zh_a_spot_em",
+      "fallback_source": "derived:candlestick",
+      "ttl_seconds": 1800,
+      "description": "集合竞价成交额占前一日/20日均成交额比例"
+    },
+    "top5_depth_amount": {
+      "aliases": [],
+      "type": "number",
+      "unit": "CNY",
+      "tier": 4,
+      "primary_source": "akshare:stock_bid_ask_em",
+      "fallback_source": null,
+      "ttl_seconds": 300,
+      "description": "盘口买五档委买总额（人民币元）"
+    },
+    "estimated_slippage_1pct_notional": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 4,
+      "primary_source": "derived:orderbook+volatility",
+      "fallback_source": null,
+      "ttl_seconds": 3600,
+      "description": "按1%组合名义本金冲击下单的估算滑点比例（结合盘口深度与平方根冲击模型）"
+    },
+    "order_book_depth_drop_10d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 4,
+      "primary_source": "derived:orderbook_history",
+      "fallback_source": "derived:candlestick_liquidity",
+      "ttl_seconds": 3600,
+      "description": "近10日盘口深度/流动性承载力变化率（负值表示深度萎缩）"
+    },
+    "order_value": {
+      "aliases": [],
+      "type": "number",
+      "unit": "CNY",
+      "tier": 4,
+      "primary_source": "portfolio",
+      "fallback_source": null,
+      "ttl_seconds": 0,
+      "description": "拟交易/持仓调整的单票名义金额（由--portfolio注入）"
+    },
+    "size_to_adv": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 4,
+      "primary_source": "derived:portfolio+adv20",
+      "fallback_source": null,
+      "ttl_seconds": 0,
+      "description": "单票持仓/订单金额占20日均成交额比例（order_value / adv20）"
+    },
+    "margin_balance_to_float_mktcap": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/margin-trading-and-securities-lending",
+      "fallback_source": "akshare:stock_margin_detail_sse",
+      "ttl_seconds": 14400,
+      "description": "融资余额占流通市值比例"
+    },
+    "margin_balance_change_3d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/margin-trading-and-securities-lending",
+      "fallback_source": "akshare:stock_margin_detail_sse",
+      "ttl_seconds": 14400,
+      "description": "近3个交易日融资余额变化率"
+    },
+    "financing_balance_change_10d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/margin-trading-and-securities-lending",
+      "fallback_source": "akshare:stock_margin_detail_sse",
+      "ttl_seconds": 14400,
+      "description": "近10个交易日融资余额变化率"
+    },
+    "financing_balance_change_20d": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 2,
+      "primary_source": "lixinger:cn/company/margin-trading-and-securities-lending",
+      "fallback_source": "akshare:stock_margin_detail_sse",
+      "ttl_seconds": 14400,
+      "description": "近20个交易日融资余额变化率"
+    },
+    "planned_reduction_ratio": {
+      "aliases": ["major_holder_reduction_plan_ratio"],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/major-shareholders-shares-change",
+      "fallback_source": "lixinger:cn/company/announcement",
+      "ttl_seconds": 14400,
+      "description": "重要股东已公告尚未完成的计划减持占总股本比例"
+    },
+    "reduction_pressure_days": {
+      "aliases": [],
+      "type": "number",
+      "unit": "days",
+      "tier": 2,
+      "primary_source": "derived:reduction+adv20",
+      "fallback_source": null,
+      "ttl_seconds": 14400,
+      "description": "计划减持市值 / 20日均成交额（需消化交易日数）"
+    },
+    "free_float_ratio": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/fundamental/non_financial",
+      "fallback_source": "akshare:stock_zh_a_gbjg_em",
+      "ttl_seconds": 86400,
+      "description": "自由流通股本占总股本比例"
+    },
+    "controlling_holder_equity_frozen_ratio": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/announcement",
+      "fallback_source": "akshare:stock_notice_report",
+      "ttl_seconds": 14400,
+      "description": "控股股东司法冻结股份占其持股比例"
+    },
+    "legal_dispute_count_12m": {
+      "aliases": [],
+      "type": "integer",
+      "unit": "count",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/announcement",
+      "fallback_source": "akshare:stock_cg_lawsuit_cninfo",
+      "ttl_seconds": 43200,
+      "description": "近12个月重大诉讼/仲裁/查封公告次数"
+    },
+    "top10_holder_turnover_4q": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/majority-shareholders",
+      "fallback_source": "akshare:stock_gdfx_top_10_em",
+      "ttl_seconds": 86400,
+      "description": "近4个季度前十大股东更替率"
+    },
+    "institutional_holder_ratio_change_4q": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/fund-collection-shareholders",
+      "fallback_source": "akshare:stock_institute_hold",
+      "ttl_seconds": 86400,
+      "description": "近4个季度机构/公募持股比例变动（负值表示撤离）"
+    },
+    "controller_stability_gap": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/majority-shareholders",
+      "fallback_source": "akshare:stock_gdfx_top_10_em",
+      "ttl_seconds": 86400,
+      "description": "第一大股东与第二大股东持股比例差值"
+    },
+    "related_party_holding_increase": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/majority-shareholders",
+      "fallback_source": "lixinger:cn/company/announcement",
+      "ttl_seconds": 86400,
+      "description": "近1年关联方/一致行动人持股比例增幅"
+    },
+    "independent_director_resign": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/announcement",
+      "fallback_source": "akshare:stock_notice_report",
+      "ttl_seconds": 43200,
+      "description": "近6个月是否存在独立董事非正常辞职或投反对/弃权票公告"
+    },
+    "st_flag": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company",
+      "fallback_source": "akshare:stock_zh_a_st_em",
+      "ttl_seconds": 43200,
+      "description": "当前是否处于ST/*ST风险警示状态"
+    },
+    "net_profit_negative_years": {
+      "aliases": [],
+      "type": "integer",
+      "unit": "years",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/fs/non_financial",
+      "fallback_source": "akshare:stock_profit_sheet_by_yearly_em",
+      "ttl_seconds": 86400,
+      "description": "连续扣非前后净利润孰低为负的完整会计年度数"
+    },
+    "operating_revenue_below_threshold": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/fs/non_financial",
+      "fallback_source": "akshare:stock_profit_sheet_by_yearly_em",
+      "ttl_seconds": 86400,
+      "description": "最新年报营业收入是否低于现行退市红线（主板3亿元/双创1亿元）"
+    },
+    "net_assets_negative": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 1,
+      "primary_source": "lixinger:cn/company/fs/non_financial",
+      "fallback_source": "akshare:stock_balance_sheet_by_yearly_em",
+      "ttl_seconds": 86400,
+      "description": "最新已披露报告期归母净资产是否为负"
+    },
+    "audit_opinion_adverse": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/announcement",
+      "fallback_source": "akshare:stock_notice_report",
+      "ttl_seconds": 86400,
+      "description": "最新年报是否被出具无法表示意见或否定意见的审计报告"
+    },
+    "exchange_inquiry_unresolved_days": {
+      "aliases": [],
+      "type": "integer",
+      "unit": "days",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/inquiry",
+      "fallback_source": "lixinger:cn/company/announcement",
+      "ttl_seconds": 14400,
+      "description": "交易所问询函/监管函逾期未回复天数"
+    },
+    "major_violation_case": {
+      "aliases": [],
+      "type": "boolean",
+      "unit": "flag",
+      "tier": 3,
+      "primary_source": "lixinger:cn/company/measures",
+      "fallback_source": "lixinger:cn/company/announcement",
+      "ttl_seconds": 14400,
+      "description": "近12个月是否存在证监会立案调查、行政处罚或重大违法违规"
+    },
+    "portfolio_exposure_to_high_margin_names": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 4,
+      "primary_source": "portfolio_agg",
+      "fallback_source": null,
+      "ttl_seconds": 0,
+      "description": "组合中高融资占比/两融拥挤标的的合计权重"
+    },
+    "portfolio_liquidity_days_to_exit": {
+      "aliases": [],
+      "type": "number",
+      "unit": "days",
+      "tier": 4,
+      "primary_source": "portfolio_agg",
+      "fallback_source": null,
+      "ttl_seconds": 0,
+      "description": "组合按10% ADV参与率估算的加权清仓所需交易日数"
+    },
+    "portfolio_limit_down_name_ratio": {
+      "aliases": [],
+      "type": "number",
+      "unit": "ratio",
+      "tier": 4,
+      "primary_source": "portfolio_agg",
+      "fallback_source": null,
+      "ttl_seconds": 0,
+      "description": "组合中处于跌停或连续跌停标的的数量/权重占比"
+    }
+  }
+}

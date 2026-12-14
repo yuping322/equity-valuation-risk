@@ -1,0 +1,74 @@
+# equity-valuation-risk
+
+独立、自包含的基本面财务取证（`forensics`）、事件驱动风险监控（`risk_monitor`）与多模型内在价值评估（`valuation`）Python 引擎包。
+
+## 核心模块
+
+| 模块 | 包路径 | 核心能力 |
+|---|---|---|
+| **Valuation** | `equity_valuation_risk.valuation` | DCF、Comps、行业模型（金融/资源/项目融资/REIT/SaaS/VC）、Reverse DCF、二维敏感性矩阵、历史估值锚点、批量安全边际与快照 diff |
+| **Risk Monitor** | `equity_valuation_risk.risk_monitor` | 9 维度 31 条风控规则引擎、公告/新闻/异动事件驱动重算、告警生命周期状态机、PIT 回放、组合风险聚合与 MCP 工具 |
+| **Forensics** | `equity_valuation_risk.forensics` | 内生财务取证（OCF/NI 四象限、存贷双高、Sloan 应计、应收/存货剪刀差）、行业路由、同行截面标准化、因果红旗图与 `forensics_gate`（`PASS / WATCH / REDUCE / VETO`） |
+| **Common** | `equity_valuation_risk.common` | 独立 Lixinger OpenAPI HTTP 客户端与 Token 解析、统一资源定位及可配置缓存/状态路径 |
+
+## 安装
+
+要求 Python >= 3.11。
+
+```bash
+# 基础安装（核心引擎 + CLI）
+pip install -e .
+
+# 含图表与开发测试依赖
+pip install -e ".[charts,dev]"
+
+# 含 AkShare 免费兜底数据源
+pip install -e ".[all]"
+```
+
+## 快速开始（`evr` CLI）
+
+### 1. 配置 Token（在线抓取时可选）
+
+优先级：`--token` 参数 > 环境变量 `LIXINGER_TOKEN` > 当前/上级目录 `token.cfg` > `~/.config/equity-valuation-risk/token.cfg`。
+
+可选环境变量：
+- `EVR_CACHE_DIR`：自定义缓存目录（默认 `~/.cache/equity-valuation-risk`）
+- `EVR_STATE_DIR`：自定义风控状态数据库目录（默认 `~/.local/state/equity-valuation-risk`）
+
+### 2. 常用命令
+
+```bash
+# 估值引擎：离线样例运行 / 在线单股估值 / 批量估值 / 快照对比
+evr valuation run --input src/equity_valuation_risk/valuation/examples/sample_input.json --outdir ./val_out --no-charts
+evr valuation fetch 600519 --market CN --out ./600519_input.json
+evr valuation batch --targets ./targets.csv --outdir ./batch_out
+evr valuation diff 600519 --cases-root ./cases
+
+# 风险监控引擎：离线/在线扫描、事件更新与规则门禁
+evr risk scan --watchlist 600519,000858 --as-of-date 2026-04-12 --mode engine_only --offline
+evr risk event-update --watchlist 600519 --event-window 3d --mode engine_only --offline
+evr risk validate-rules
+evr risk lint-rules
+
+# 财务取证引擎：样例 JSON / 在线单股 / 批量黑名单
+evr forensics --input src/equity_valuation_risk/forensics/examples/sample_input.json --output-dir ./ff_out
+evr forensics --symbol 600519.SH --output-dir ./ff_out
+```
+
+## 验证与 CI 门禁
+
+```bash
+# 规则 Schema 校验与语义/AST Lint
+evr risk validate-rules
+evr risk lint-rules
+
+# 单进程运行全量测试（含独立性静态审计 + 三模块单元测试与集成测试）
+LIXINGER_TOKEN="" pytest -v tests/
+```
+
+GitHub Actions 工作流见 [`.github/workflows/ci.yml`](.github/workflows/ci.yml)，在 Python 3.11 / 3.12 上自动执行 6 道门禁。
+
+## 来源与架构说明
+
+本项目从 `yuping322/lixinger-openapi`（commit `f630277`）迁出并完全解耦，详细溯源与目录映射见 [`docs/MIGRATION_PROVENANCE.md`](docs/MIGRATION_PROVENANCE.md)。

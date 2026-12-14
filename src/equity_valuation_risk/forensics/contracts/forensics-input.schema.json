@@ -1,0 +1,75 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "FundamentalForensicsInputV2",
+  "type": "object",
+  "required": ["symbol", "market", "signals"],
+  "properties": {
+    "schema_version": {"type": "string", "default": "2.0.0"},
+    "as_of_date": {"type": "string", "format": "date"},
+    "symbol": {"type": "string"},
+    "name": {"type": "string"},
+    "market": {"type": "string", "enum": ["CN", "HK", "US"]},
+    "industry_name": {"type": "string"},
+    "sector_profile": {
+      "type": "string",
+      "enum": ["STANDARD", "FINANCIAL", "CONTRACT_HEAVY", "DEFENSE_SEASONAL"]
+    },
+    "report_period": {"type": "string"},
+    "data_source": {"type": "string"},
+    "signals": {
+      "type": "object",
+      "properties": {
+        "receivables_to_revenue_pct": {"type": ["number", "null"]},
+        "ar_rev_scissors_pct": {"type": ["number", "null"]},
+        "ocf_to_net_income": {"type": ["number", "null"]},
+        "ocf_ltm": {"type": ["number", "null"]},
+        "net_income_ltm": {"type": ["number", "null"]},
+        "sloan_accrual_ratio_pct": {"type": ["number", "null"]},
+        "inventory_growth_yoy_pct": {"type": ["number", "null"]},
+        "inv_rev_scissors_pct": {"type": ["number", "null"]},
+        "goodwill_to_equity_pct": {"type": ["number", "null"]},
+        "other_receivables_to_assets_pct": {"type": ["number", "null"]},
+        "cash_to_short_debt": {"type": ["number", "null"]},
+        "cash_to_assets_pct": {"type": ["number", "null"]},
+        "interest_debt_to_assets_pct": {"type": ["number", "null"]},
+        "interest_yield_spread_pct": {"type": ["number", "null"]},
+        "debt_to_assets_pct": {"type": ["number", "null"]},
+        "equity_pledge_ratio_pct": {"type": ["number", "null"]},
+        "insider_net_sell_intensity": {"type": ["number", "null"]},
+        "hype_fundamental_gap": {"type": ["number", "null"]},
+        "st_delist_risk_score": {"type": ["number", "null"]}
+      },
+      "additionalProperties": true
+    },
+    "trend": {
+      "type": "object",
+      "properties": {
+        "delta_30d": {"type": "number"},
+        "delta_90d": {"type": "number"},
+        "fragility_trend": {"type": "string"}
+      },
+      "additionalProperties": true
+    },
+    "mitigants": {
+      "type": "object",
+      "properties": {
+        "credit": {"type": "number"},
+        "notes": {"type": "array", "items": {"type": "string"}}
+      },
+      "additionalProperties": true
+    },
+    "data_quality": {
+      "type": "object",
+      "properties": {
+        "missing_ratio": {"type": "number"},
+        "uncertainty_penalty": {"type": "number"}
+      },
+      "additionalProperties": true
+    },
+    "invalidators": {
+      "type": "array",
+      "items": {"type": "string"}
+    }
+  },
+  "additionalProperties": true
+}

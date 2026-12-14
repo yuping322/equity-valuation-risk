@@ -1,0 +1,15 @@
+{
+  "dimension": "goodwill-risk-monitor",
+  "input": {
+    "security_id": "300001.SZ",
+    "goodwill_to_equity": 0.55,
+    "profit_growth_yoy": -0.22,
+    "recent_event": "financial_report"
+  },
+  "expected_output_summary": {
+    "rule_id": "GOODWILL_001",
+    "risk_type": "goodwill-risk-monitor",
+    "severity": "high",
+    "thesis": "商誉占比高且盈利增速转负，减值风险进入高敏感区"
+  }
+}

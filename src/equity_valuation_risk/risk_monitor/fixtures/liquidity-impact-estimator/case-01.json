@@ -1,0 +1,15 @@
+{
+  "dimension": "liquidity-impact-estimator",
+  "input": {
+    "security_id": "002001.SZ",
+    "order_value": 12000000,
+    "adv20": 20000000,
+    "recent_event": "volume_spike"
+  },
+  "expected_output_summary": {
+    "rule_id": "LIQ_001",
+    "risk_type": "liquidity-impact-estimator",
+    "severity": "high",
+    "thesis": "单票持仓/下单金额超过20日均成交额50%，退出冲击成本极高"
+  }
+}
