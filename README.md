@@ -2,6 +2,10 @@
 
 独立、自包含的基本面财务取证（`forensics`）、事件驱动风险监控（`risk_monitor`）与多模型内在价值评估（`valuation`）Python 引擎包。
 
+## 开发指南
+
+[企业基本面研究引擎 · 总体技术与设计文档](docs/FUNDAMENTAL_RESEARCH_DESIGN.md) 说明面向主观研究的产品边界、现有实现、财务数据口径、经营预测、估值归因与财报事件更新方案。后续开发可从[分阶段任务](docs/FUNDAMENTAL_RESEARCH_DESIGN.md#roadmap)和[验收用例](docs/FUNDAMENTAL_RESEARCH_DESIGN.md#tests)开始。
+
 ## 核心模块
 
 | 模块 | 包路径 | 核心能力 |
