@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "equity-valuation-risk"
-version = "0.1.0"
+version = "1.0.0"
 description = "Self-contained fundamental forensics, risk monitoring, and equity valuation engines"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -28,13 +28,16 @@ evr = "equity_valuation_risk.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
+"equity_valuation_risk" = [
+    "core/**/*.json",
+    "benchmarks/*.json",
+]
 "equity_valuation_risk.valuation" = ["examples/*.json"]
 "equity_valuation_risk.risk_monitor" = [
     "rules/*.json",
     "templates/*.json",
     "templates/*.md",
     "fixtures/**/*.json",
-    "legacy_skills/**/*",
 ]
 "equity_valuation_risk.forensics" = [
     "contracts/*.json",
@@ -42,5 +45,6 @@ where = ["src"]
 ]
 
 [tool.pytest.ini_options]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 addopts = "-ra"

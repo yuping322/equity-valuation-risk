@@ -201,15 +201,11 @@ def infer_industry_routing(industry_name: str) -> Tuple[Optional[str], Dict[str,
         return "financials", {"industry": 0.65, "comps": 0.35}, [
             f"检测到金融行业（{industry_name}），自动启用 P/B-ROE + Residual Income 金融估值模型并关闭传统 FCFF 权重。"
         ]
-    if any(k in ind for k in ("reit", "不动产信托")):
-        return "reit", {"industry": 0.7, "comps": 0.3}, [
-            f"检测到 REITs（{industry_name}），切换为 P/FFO + NAV 估值权重。"
-        ]
     if _is_cyclical_industry(industry_name):
         return None, {"dcf": 0.5, "comps": 0.5}, [
             f"检测到强周期/资源/地产行业（{industry_name}），启用利润率与增速周期均值回归约束。"
         ]
-    if any(k in ind for k in ("saas", "软件", "云计算", "半导体", "人工智能")):
+    if any(k in ind for k in ("软件", "云计算", "半导体", "人工智能")):
         return None, {"dcf": 0.55, "comps": 0.45}, [
             f"检测到科技/软件/半导体行业（{industry_name}），结合成长性改善与可比估值交叉验证。"
         ]

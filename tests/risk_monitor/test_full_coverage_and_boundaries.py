@@ -475,7 +475,7 @@ def test_runner_cli_error_paths_and_modes(capsys: pytest.CaptureFixture[str]) ->
     assert rc == 0
     out_legacy = json.loads(capsys.readouterr().out)
     assert out_legacy["status"] == "completed"
-    assert len(out_legacy["legacy_reference"]["skills_loaded"]) >= 1
+    assert out_legacy["legacy_reference"]["skills_loaded"] == []
 
     # replay CLI end-to-end with temp cases file
     cases_payload = [

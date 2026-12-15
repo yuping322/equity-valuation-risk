@@ -1,0 +1,418 @@
+"""Factor-Portfolio-Engine (FPE) TradingRestrictions exporter.
+
+Transforms one or more ``FundamentalVerdict`` payloads (or their ``.to_dict()``
+representations) into the ``fpe_trading_restrictions/1.0`` contract, JSON files,
+and Parquet/CSV tables. Completely decoupled from ``core/`` internals.
+"""
+
+from __future__ import annotations
+
+import csv
+import dataclasses
+import hashlib
+import importlib.util
+import json
+import math
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = "fpe_trading_restrictions/1.0"
+
+_BLACKLIST_ACTIONS = frozenset(
+    {"VETO", "HARD_VETO", "BLACKLIST", "REJECT", "BLOCK", "EXCLUDE"}
+)
+
+_TABLE_COLUMNS = [
+    "instrument_id",
+    "symbol",
+    "as_of",
+    "gate_action",
+    "quant_only_action",
+    "max_weight_cap",
+    "is_blacklisted",
+    "valuation_haircut_pct",
+    "regime_label",
+    "veto_reasons",
+    "verdict_hash",
+    "export_deterministic_hash",
+]
+
+
+def _to_mapping(obj: dict[str, Any] | Any) -> dict[str, Any]:
+    if isinstance(obj, dict):
+        return obj
+    to_dict = getattr(obj, "to_dict", None)
+    if callable(to_dict):
+        result = to_dict()
+        if isinstance(result, dict):
+            return result
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return dataclasses.asdict(obj)
+    raise TypeError(
+        f"Expected a dict, dataclass, or object with .to_dict(); got {type(obj).__name__}"
+    )
+
+
+def _as_dict_or_empty(val: Any) -> dict[str, Any]:
+    if val is None:
+        return {}
+    if isinstance(val, dict):
+        return val
+    try:
+        return _to_mapping(val)
+    except TypeError:
+        return {}
+
+
+def _first_present(
+    sources: list[dict[str, Any]], keys: tuple[str, ...], default: Any = None
+) -> Any:
+    for src in sources:
+        if not isinstance(src, dict):
+            continue
+        for key in keys:
+            if key in src and src[key] is not None:
+                return src[key]
+    return default
+
+
+def _as_str_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        return [val] if val.strip() else []
+    if isinstance(val, (list, tuple, set)):
+        return [str(item) for item in val if item is not None and str(item).strip()]
+    return [str(val)]
+
+
+_ACTION_SEVERITY: dict[str, int] = {
+    "PASS": 0,
+    "WATCH": 1,
+    "REDUCE": 2,
+    "VETO": 3,
+    "HARD_VETO": 3,
+    "BLACKLIST": 3,
+    "REJECT": 3,
+    "BLOCK": 3,
+    "EXCLUDE": 3,
+}
+
+
+def _stricter_action(a: str, b: str) -> str:
+    return a if _ACTION_SEVERITY.get(a, 0) >= _ACTION_SEVERITY.get(b, 0) else b
+
+
+def _safe_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+        return num if math.isfinite(num) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _compute_deterministic_hash(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _infer_as_of(verdict_dicts: list[dict[str, Any]], explicit_as_of: str | None) -> str:
+    if explicit_as_of is not None and str(explicit_as_of).strip():
+        return str(explicit_as_of).strip()
+    candidates = [
+        str(val).strip()
+        for d in verdict_dicts
+        if (val := _first_present([d], ("as_of", "as_of_date"))) is not None
+        and str(val).strip()
+    ]
+    if candidates:
+        return max(candidates)
+    return datetime.now(UTC).strftime("%Y-%m-%d")
+
+
+def _extract_haircut_pct(
+    data: dict[str, Any],
+    gate_sec: dict[str, Any],
+    val_sec: dict[str, Any],
+    is_blacklisted: bool,
+) -> float:
+    explicit = _safe_float(
+        _first_present(
+            [data, val_sec, gate_sec],
+            ("valuation_haircut_pct", "haircut_pct", "valuation_haircut"),
+        )
+    )
+    if explicit is not None:
+        return round(max(0.0, min(100.0, explicit)), 4)
+
+    if is_blacklisted:
+        return 100.0
+
+    current_price = _safe_float(
+        _first_present([val_sec, data], ("current_price", "price", "market_price"))
+    )
+    epv_floor = _safe_float(
+        _first_present(
+            [val_sec, data],
+            ("clean_epv_per_share", "clean_epv_floor", "epv_floor", "epv_mid"),
+        )
+    )
+    if (
+        current_price is not None
+        and current_price > 0
+        and epv_floor is not None
+        and current_price > epv_floor
+    ):
+        gap_pct = ((current_price - epv_floor) / current_price) * 100.0
+        return round(max(0.0, min(100.0, gap_pct)), 2)
+    return 0.0
+
+
+def export_fpe_trading_restrictions(
+    verdicts: list[dict[str, Any] | Any],
+    as_of: str | None = None,
+) -> dict[str, Any]:
+    """Export FundamentalVerdict records into the FPE ``TradingRestrictions`` contract.
+
+    The returned ``deterministic_hash`` is computed over the canonical sorted
+    representation of ``schema_version``, ``as_of``, ``blacklist``,
+    ``max_weight_caps``, ``valuation_haircuts_pct``, and ``restrictions``
+    (excluding ``generated_at`` so repeated exports of identical inputs yield
+    identical hashes).
+    """
+    verdict_dicts = [_to_mapping(v) for v in verdicts]
+    resolved_as_of = _infer_as_of(verdict_dicts, as_of)
+    generated_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    haircuts_by_id: dict[str, float] = {}
+
+    for data in verdict_dicts:
+        gate_sec = _as_dict_or_empty(
+            _first_present([data], ("gate", "survival_gate", "governance_gate", "gates"))
+        )
+        aug_gate_obj = data.get("augmented_gate")
+        quant_gate_obj = data.get("quant_only_gate")
+        aug_gate_sec = _as_dict_or_empty(aug_gate_obj) if isinstance(aug_gate_obj, dict) else {}
+        quant_gate_sec = _as_dict_or_empty(quant_gate_obj) if isinstance(quant_gate_obj, dict) else {}
+
+        val_sec = _as_dict_or_empty(
+            _first_present(
+                [data],
+                ("expectations", "valuation", "floor_valuation", "expectations_valuation"),
+            )
+        )
+        gate_sources = [aug_gate_sec, gate_sec, quant_gate_sec, data]
+        val_sources = [val_sec, data]
+
+        symbol = str(_first_present([data], ("symbol", "ticker"), default="UNKNOWN"))
+        instrument_id = str(
+            _first_present([data], ("instrument_id", "security_id"), default=symbol)
+        )
+
+        raw_aug_action = (
+            aug_gate_sec.get("action")
+            if aug_gate_sec
+            else _first_present(
+                [gate_sec, data],
+                ("augmented_gate", "gate_action", "final_gate", "action"),
+                default="PASS",
+            )
+        )
+        gate_action = str(raw_aug_action if not isinstance(raw_aug_action, dict) else raw_aug_action.get("action", "PASS")).upper()
+
+        raw_quant_action = (
+            quant_gate_sec.get("action")
+            if quant_gate_sec
+            else _first_present(
+                [gate_sec, data],
+                ("quant_only_gate", "quant_only_action"),
+                default=gate_action,
+            )
+        )
+        quant_only_action = str(raw_quant_action if not isinstance(raw_quant_action, dict) else raw_quant_action.get("action", gate_action)).upper()
+
+        raw_cap = _safe_float(_first_present(gate_sources, ("max_weight_cap",)))
+        explicit_blacklisted = _first_present(gate_sources, ("is_blacklisted",))
+        if explicit_blacklisted is not None:
+            is_blacklisted = bool(explicit_blacklisted)
+        else:
+            is_blacklisted = (gate_action in _BLACKLIST_ACTIONS) or (
+                raw_cap is not None and raw_cap <= 0.0
+            )
+
+        if raw_cap is None:
+            max_weight_cap = 0.0 if is_blacklisted else 1.0
+        else:
+            max_weight_cap = round(max(0.0, raw_cap), 6)
+
+        if is_blacklisted:
+            max_weight_cap = 0.0
+
+        regime_label = str(
+            _first_present(
+                val_sources, ("regime_label", "valuation_regime"), default="UNKNOWN"
+            )
+        )
+        veto_reasons = _as_str_list(_first_present(gate_sources, ("veto_reasons",)))
+        verdict_hash = str(
+            _first_present([data], ("deterministic_hash", "verdict_hash"), default="")
+        )
+
+        haircut_pct = _extract_haircut_pct(data, gate_sec, val_sec, is_blacklisted)
+
+        existing = rows_by_id.get(instrument_id)
+        if existing is None:
+            haircuts_by_id[instrument_id] = haircut_pct
+            rows_by_id[instrument_id] = {
+                "instrument_id": instrument_id,
+                "symbol": symbol,
+                "gate_action": gate_action,
+                "quant_only_action": quant_only_action,
+                "max_weight_cap": max_weight_cap,
+                "is_blacklisted": is_blacklisted,
+                "regime_label": regime_label,
+                "veto_reasons": veto_reasons,
+                "verdict_hash": verdict_hash,
+            }
+        else:
+            merged_blacklisted = existing["is_blacklisted"] or is_blacklisted
+            merged_cap = 0.0 if merged_blacklisted else min(existing["max_weight_cap"], max_weight_cap)
+            merged_reasons = list(dict.fromkeys([*existing["veto_reasons"], *veto_reasons]))
+            haircuts_by_id[instrument_id] = max(haircuts_by_id[instrument_id], haircut_pct)
+            rows_by_id[instrument_id] = {
+                "instrument_id": instrument_id,
+                "symbol": existing["symbol"] if existing["symbol"] != "UNKNOWN" else symbol,
+                "gate_action": _stricter_action(existing["gate_action"], gate_action),
+                "quant_only_action": _stricter_action(existing["quant_only_action"], quant_only_action),
+                "max_weight_cap": merged_cap,
+                "is_blacklisted": merged_blacklisted,
+                "regime_label": regime_label if existing["regime_label"] == "UNKNOWN" else existing["regime_label"],
+                "veto_reasons": merged_reasons,
+                "verdict_hash": verdict_hash or existing["verdict_hash"],
+            }
+
+    restriction_rows = sorted(
+        rows_by_id.values(), key=lambda r: (r["instrument_id"], r["symbol"])
+    )
+
+    blacklist = sorted(
+        {r["instrument_id"] for r in restriction_rows if r["is_blacklisted"]}
+    )
+    max_weight_caps = {
+        r["instrument_id"]: r["max_weight_cap"] for r in restriction_rows
+    }
+    valuation_haircuts_pct = {
+        r["instrument_id"]: haircuts_by_id[r["instrument_id"]] for r in restriction_rows
+    }
+
+    deterministic_core = {
+        "schema_version": SCHEMA_VERSION,
+        "as_of": resolved_as_of,
+        "blacklist": blacklist,
+        "max_weight_caps": max_weight_caps,
+        "valuation_haircuts_pct": valuation_haircuts_pct,
+        "restrictions": restriction_rows,
+    }
+    det_hash = _compute_deterministic_hash(deterministic_core)
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "as_of": resolved_as_of,
+        "generated_at": generated_at,
+        "blacklist": blacklist,
+        "max_weight_caps": max_weight_caps,
+        "valuation_haircuts_pct": valuation_haircuts_pct,
+        "restrictions": restriction_rows,
+        "deterministic_hash": det_hash,
+    }
+
+
+def write_fpe_restrictions_json(
+    verdicts: list[dict[str, Any] | Any],
+    output_path: Path | str,
+    as_of: str | None = None,
+) -> Path:
+    """Write the FPE ``TradingRestrictions`` contract to a JSON file."""
+    payload = export_fpe_trading_restrictions(verdicts, as_of=as_of)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return out
+
+
+def _has_parquet_engine() -> bool:
+    return (
+        importlib.util.find_spec("pyarrow") is not None
+        or importlib.util.find_spec("fastparquet") is not None
+    )
+
+
+def _write_rows_csv(rows: list[dict[str, Any]], out: Path) -> Path:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with out.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=_TABLE_COLUMNS)
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    return out
+
+
+def write_fpe_restrictions_table(
+    verdicts: list[dict[str, Any] | Any],
+    output_path: Path | str,
+    as_of: str | None = None,
+) -> Path:
+    """Write FPE trading restrictions to a Parquet or CSV table.
+
+    - If ``output_path`` has a ``.csv`` suffix, writes CSV directly.
+    - Otherwise, writes Parquet if ``pyarrow`` or ``fastparquet`` is installed.
+    - If Parquet is requested without an available parquet engine, falls back
+      cleanly to writing a ``.csv`` file alongside the requested path and
+      returns the written CSV path.
+    """
+    payload = export_fpe_trading_restrictions(verdicts, as_of=as_of)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    haircuts = payload["valuation_haircuts_pct"]
+    rows: list[dict[str, Any]] = []
+    for item in payload["restrictions"]:
+        inst_id = item["instrument_id"]
+        rows.append(
+            {
+                "instrument_id": inst_id,
+                "symbol": item["symbol"],
+                "as_of": payload["as_of"],
+                "gate_action": item["gate_action"],
+                "quant_only_action": item["quant_only_action"],
+                "max_weight_cap": item["max_weight_cap"],
+                "is_blacklisted": item["is_blacklisted"],
+                "valuation_haircut_pct": haircuts.get(inst_id, 0.0),
+                "regime_label": item["regime_label"],
+                "veto_reasons": "; ".join(item["veto_reasons"]),
+                "verdict_hash": item["verdict_hash"],
+                "export_deterministic_hash": payload["deterministic_hash"],
+            }
+        )
+
+    if out.suffix.lower() == ".csv":
+        return _write_rows_csv(rows, out)
+
+    if _has_parquet_engine():
+        import pandas as pd
+
+        df = pd.DataFrame(rows, columns=_TABLE_COLUMNS)
+        df.to_parquet(out, index=False)
+        return out
+
+    fallback_csv = out.with_suffix(".csv")
+    return _write_rows_csv(rows, fallback_csv)

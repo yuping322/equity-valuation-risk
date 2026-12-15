@@ -1,0 +1,654 @@
+from __future__ import annotations
+
+import math
+import statistics
+from typing import Any
+
+from equity_valuation_risk.core.ledger import (
+    AccountingArchetype,
+    CanonicalFinancialLedger,
+    FinancialPeriod,
+    is_pit_available,
+)
+from equity_valuation_risk.core.verdict import (
+    AdjustmentAuditEntry,
+    NormalizedFinancials,
+)
+
+# Threshold constants for deterministic forensic heuristics
+_LOW_YIELD_THRESHOLD = 0.012
+_HEALTHY_YIELD_THRESHOLD = 0.015
+_ELEVATED_ST_DEBT_TO_CASH = 0.30
+_ELEVATED_ST_DEBT_TO_ASSETS = 0.15
+_LOW_ST_DEBT_TO_CASH = 0.20
+
+_AR_TO_REVENUE_THRESHOLD = 0.35
+_AR_GROWTH_EXCESS_THRESHOLD = 0.15
+_AR_BAD_DEBT_PROVISION_RATE = 0.25
+
+_CASH_RESTRICTION_FACT_TYPES = frozenset({
+    "related_party_pledged_deposit",
+    "restricted_cash_confirmed",
+    "restricted_cash",
+})
+_OFF_BALANCE_DEBT_FACT_TYPES = frozenset({
+    "overdue_guarantee",
+    "off_balance_debt",
+})
+_ASSET_HAIRCUT_FACT_TYPES = frozenset({
+    "excess_aging_ar",
+    "excess_ar_aging",
+    "inventory_impairment_confirmed",
+    "ar_inventory_haircut",
+})
+
+
+def _is_official_filing(fact: dict[str, Any]) -> bool:
+    """Return True if the qualitative fact is backed by an official filing."""
+    for key in ("source_type", "source_tier", "evidence_tier", "source"):
+        val = fact.get(key)
+        if isinstance(val, str) and val.strip().lower().startswith("official_filing"):
+            return True
+    return False
+
+
+def _fact_known_at(fact: dict[str, Any]) -> str:
+    for key in ("known_at", "published_date", "date"):
+        val = fact.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _fact_type(fact: dict[str, Any]) -> str:
+    for key in ("fact_type", "type", "category"):
+        val = fact.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    return ""
+
+
+def _fact_amount(fact: dict[str, Any]) -> float:
+    for key in ("amount", "amount_cny", "value"):
+        val = fact.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            num = float(val)
+            if math.isfinite(num):
+                return max(0.0, num)
+    return 0.0
+
+
+def _fact_rationale(fact: dict[str, Any]) -> str:
+    for key in ("rationale", "evidence_quote", "description", "note", "summary"):
+        val = fact.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_official_facts(
+    qualitative_facts: dict[str, Any] | None,
+    allowed_types: frozenset[str],
+    effective_as_of: str | None,
+) -> list[dict[str, Any]]:
+    """Extract PIT-eligible official_filing facts matching allowed_types."""
+    if not qualitative_facts or not isinstance(qualitative_facts, dict):
+        return []
+
+    raw_items: list[dict[str, Any]] = []
+    for container_key in ("facts", "accounting_facts", "items"):
+        container = qualitative_facts.get(container_key)
+        if isinstance(container, list):
+            raw_items.extend(item for item in container if isinstance(item, dict))
+
+    # Also support direct dict keyed by fact_type or a single fact dict
+    if _fact_type(qualitative_facts) in allowed_types:
+        raw_items.append(qualitative_facts)
+    else:
+        for key, val in qualitative_facts.items():
+            if key.strip().lower() in allowed_types:
+                if isinstance(val, dict):
+                    merged = dict(val)
+                    merged.setdefault("type", key)
+                    raw_items.append(merged)
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, dict):
+                            merged = dict(item)
+                            merged.setdefault("type", key)
+                            raw_items.append(merged)
+
+    eligible: list[dict[str, Any]] = []
+    for fact in raw_items:
+        if _fact_type(fact) not in allowed_types:
+            continue
+        if not _is_official_filing(fact):
+            continue
+        known_at = _fact_known_at(fact)
+        if effective_as_of and known_at and not is_pit_available(known_at, effective_as_of):
+            continue
+        eligible.append(fact)
+    return eligible
+
+
+def _compute_ar_bad_debt_shortfall(
+    prev: FinancialPeriod | None,
+    curr: FinancialPeriod,
+) -> float:
+    """Compute receivable deterioration bad-debt shortfall proxy for one period."""
+    if prev is None or curr.revenue <= 0.0:
+        return 0.0
+    ar_to_rev = curr.accounts_receivable / curr.revenue
+    if ar_to_rev <= _AR_TO_REVENUE_THRESHOLD:
+        return 0.0
+    if curr.accounts_receivable <= prev.accounts_receivable:
+        return 0.0
+
+    if prev.accounts_receivable > 0.0:
+        ar_growth = (curr.accounts_receivable - prev.accounts_receivable) / prev.accounts_receivable
+    else:
+        ar_growth = 1.0
+
+    if prev.revenue > 0.0:
+        rev_growth = (curr.revenue - prev.revenue) / prev.revenue
+    else:
+        rev_growth = 0.0
+
+    if (ar_growth - rev_growth) <= _AR_GROWTH_EXCESS_THRESHOLD:
+        return 0.0
+
+    expected_ar = prev.accounts_receivable * (1.0 + max(0.0, rev_growth))
+    excess_ar = max(0.0, curr.accounts_receivable - expected_ar)
+    return excess_ar * _AR_BAD_DEBT_PROVISION_RATE
+
+
+def normalize_ledger(
+    ledger: CanonicalFinancialLedger,
+    qualitative_facts: dict[str, Any] | None = None,
+    decision_at: str | None = None,
+    industry_rd_cap_median_ratio: float = 0.15,
+    tax_rate: float = 0.25,
+) -> NormalizedFinancials:
+    """Normalize a CanonicalFinancialLedger with a line-by-line audit trail.
+
+    Enforces PIT filtering via ``decision_at`` (falling back to ``ledger.as_of``),
+    archetype routing for financial institutions, and the Override-Not-Stack rule
+    for official-filing qualitative facts.
+    """
+    effective_as_of = decision_at if decision_at is not None else (ledger.as_of or None)
+    if effective_as_of:
+        periods = ledger.pit_periods(effective_as_of)
+    else:
+        periods = sorted(ledger.periods, key=lambda p: p.report_period)
+
+    # Archetype routing: financial institutions skip industrial net-debt/FCF normalization
+    if ledger.archetype == AccountingArchetype.FINANCIAL:
+        adjustments: list[AdjustmentAuditEntry] = []
+        clean_tangible_equity = 0.0
+        if periods:
+            latest = periods[-1]
+            goodwill = max(0.0, latest.goodwill)
+            clean_tangible_equity = latest.parent_equity - goodwill
+            adjustments.append(
+                AdjustmentAuditEntry(
+                    slot="tangible_equity_goodwill",
+                    line_item="Clean Tangible Equity",
+                    raw_value=latest.parent_equity,
+                    adjustment_amount=-goodwill,
+                    clean_value=clean_tangible_equity,
+                    source="ledger",
+                    rationale="Deducted goodwill from parent equity for financial institution tangible equity.",
+                    overridden_heuristic=False,
+                )
+            )
+        return NormalizedFinancials(
+            clean_unrestricted_cash=0.0,
+            clean_debt=0.0,
+            clean_net_debt=0.0,
+            clean_nopat=0.0,
+            clean_fcf=0.0,
+            clean_invested_capital=0.0,
+            clean_roic=0.0,
+            clean_tangible_equity=clean_tangible_equity,
+            maintenance_capex=0.0,
+            adjustments=adjustments,
+            archetype_supported=False,
+            notes=[
+                "Financial institution archetype: industrial net-debt/FCF normalization skipped"
+            ],
+        )
+
+    if not periods:
+        return NormalizedFinancials(
+            clean_unrestricted_cash=0.0,
+            clean_debt=0.0,
+            clean_net_debt=0.0,
+            clean_nopat=0.0,
+            clean_fcf=0.0,
+            clean_invested_capital=1.0,
+            clean_roic=0.0,
+            clean_tangible_equity=0.0,
+            maintenance_capex=0.0,
+            adjustments=[],
+            archetype_supported=True,
+            notes=["No PIT financial periods available for normalization"],
+        )
+
+    latest = periods[-1]
+    window = periods[-5:]
+    adjustments = []
+    notes: list[str] = []
+
+    # ------------------------------------------------------------------
+    # 1. Clean Unrestricted Cash (slot: "cash_restriction")
+    # ------------------------------------------------------------------
+    raw_cash = max(0.0, latest.monetary_funds)
+    cash_equiv = max(0.0, latest.cash_and_equivalents_end)
+    if len(periods) >= 2:
+        avg_monetary_funds = (max(0.0, periods[-2].monetary_funds) + raw_cash) / 2.0
+    else:
+        avg_monetary_funds = raw_cash
+    implied_yield = (
+        latest.interest_income / avg_monetary_funds if avg_monetary_funds > 0.0 else 0.0
+    )
+    st_debt = max(0.0, latest.short_term_debt) + max(0.0, latest.noncurrent_liab_1y)
+    st_debt_to_cash = (st_debt / raw_cash) if raw_cash > 0.0 else 0.0
+    st_debt_to_assets = (
+        (st_debt / latest.total_assets) if latest.total_assets > 0.0 else 0.0
+    )
+
+    st_debt_elevated = (
+        st_debt_to_cash >= _ELEVATED_ST_DEBT_TO_CASH
+        or st_debt_to_assets >= _ELEVATED_ST_DEBT_TO_ASSETS
+    )
+    st_debt_low = st_debt_to_cash < _LOW_ST_DEBT_TO_CASH
+
+    # Determine heuristic cash penalty first
+    if implied_yield < _LOW_YIELD_THRESHOLD and st_debt_elevated:
+        heuristic_clean_cash = min(raw_cash, cash_equiv)
+        heuristic_cash_penalty = raw_cash - heuristic_clean_cash
+        heuristic_cash_rationale = (
+            f"Cash-debt paradox detected (implied yield {implied_yield:.2%} < 1.2%, "
+            f"ST debt/cash {st_debt_to_cash:.1%}); capped unrestricted cash at "
+            f"min(monetary_funds, cash_and_equivalents_end)."
+        )
+    elif implied_yield >= _HEALTHY_YIELD_THRESHOLD and st_debt_low:
+        heuristic_clean_cash = raw_cash
+        heuristic_cash_penalty = 0.0
+        heuristic_cash_rationale = (
+            f"Healthy implied cash yield ({implied_yield:.2%} >= 1.5%) with low ST debt "
+            f"({st_debt_to_cash:.1%} of cash); retained full monetary_funds (time-deposit cash cow)."
+        )
+    elif implied_yield >= _HEALTHY_YIELD_THRESHOLD:
+        heuristic_clean_cash = raw_cash
+        heuristic_cash_penalty = 0.0
+        heuristic_cash_rationale = (
+            f"Healthy implied cash yield ({implied_yield:.2%} >= 1.5%); "
+            f"retained monetary_funds without heuristic restriction penalty."
+        )
+    else:
+        gap = max(0.0, raw_cash - cash_equiv) if cash_equiv > 0.0 else 0.0
+        heuristic_cash_penalty = gap * 0.5
+        heuristic_clean_cash = raw_cash - heuristic_cash_penalty
+        heuristic_cash_rationale = (
+            f"Moderate implied cash yield ({implied_yield:.2%}) without severe ST debt stress; "
+            f"applied conservative 50% haircut to monetary_funds vs cash_and_equivalents gap."
+        )
+
+    # OVERRIDE-NOT-STACK RULE for official_filing cash restriction facts
+    official_cash_facts = _extract_official_facts(
+        qualitative_facts, _CASH_RESTRICTION_FACT_TYPES, effective_as_of
+    )
+    if official_cash_facts:
+        official_restricted = min(
+            raw_cash, sum(_fact_amount(f) for f in official_cash_facts)
+        )
+        clean_unrestricted_cash = max(0.0, raw_cash - official_restricted)
+        fact_notes = "; ".join(
+            _fact_rationale(f) or _fact_type(f) for f in official_cash_facts
+        )
+        adjustments.append(
+            AdjustmentAuditEntry(
+                slot="cash_restriction",
+                line_item="Clean Unrestricted Cash",
+                raw_value=raw_cash,
+                adjustment_amount=-official_restricted,
+                clean_value=clean_unrestricted_cash,
+                source="official_filing",
+                rationale=(
+                    f"Official filing override (replaced heuristic penalty of "
+                    f"{heuristic_cash_penalty:.2f}): {fact_notes}."
+                ),
+                overridden_heuristic=True,
+            )
+        )
+    else:
+        clean_unrestricted_cash = heuristic_clean_cash
+        adjustments.append(
+            AdjustmentAuditEntry(
+                slot="cash_restriction",
+                line_item="Clean Unrestricted Cash",
+                raw_value=raw_cash,
+                adjustment_amount=-heuristic_cash_penalty,
+                clean_value=clean_unrestricted_cash,
+                source="heuristic",
+                rationale=heuristic_cash_rationale,
+                overridden_heuristic=False,
+            )
+        )
+
+    # ------------------------------------------------------------------
+    # 2. Clean Debt & Clean Net Debt
+    # ------------------------------------------------------------------
+    reported_debt = (
+        max(0.0, latest.short_term_debt)
+        + max(0.0, latest.noncurrent_liab_1y)
+        + max(0.0, latest.long_term_debt)
+        + max(0.0, latest.bonds_payable)
+    )
+    lease_liabilities = max(0.0, latest.lease_liabilities)
+    perpetual_bonds = max(0.0, latest.perpetual_bonds)
+
+    official_debt_facts = _extract_official_facts(
+        qualitative_facts, _OFF_BALANCE_DEBT_FACT_TYPES, effective_as_of
+    )
+    verified_off_balance_guarantees = sum(_fact_amount(f) for f in official_debt_facts)
+
+    debt_after_lease = reported_debt + lease_liabilities
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="debt_lease_liabilities",
+            line_item="Clean Debt",
+            raw_value=reported_debt,
+            adjustment_amount=lease_liabilities,
+            clean_value=debt_after_lease,
+            source="ledger",
+            rationale="Added lease liabilities to interest-bearing debt.",
+            overridden_heuristic=False,
+        )
+    )
+
+    debt_after_perpetual = debt_after_lease + perpetual_bonds
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="debt_perpetual_bonds",
+            line_item="Clean Debt",
+            raw_value=debt_after_lease,
+            adjustment_amount=perpetual_bonds,
+            clean_value=debt_after_perpetual,
+            source="ledger",
+            rationale="Reclassified perpetual bonds as debt-like obligations.",
+            overridden_heuristic=False,
+        )
+    )
+
+    clean_debt = debt_after_perpetual + verified_off_balance_guarantees
+    off_balance_rationale = (
+        "Added verified off-balance guarantees/debt from official filings: "
+        + "; ".join(_fact_rationale(f) or _fact_type(f) for f in official_debt_facts)
+        if official_debt_facts
+        else "No verified official-filing off-balance guarantees or debt."
+    )
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="debt_off_balance_guarantees",
+            line_item="Clean Debt",
+            raw_value=debt_after_perpetual,
+            adjustment_amount=verified_off_balance_guarantees,
+            clean_value=clean_debt,
+            source="official_filing" if official_debt_facts else "ledger",
+            rationale=off_balance_rationale,
+            overridden_heuristic=False,
+        )
+    )
+
+    clean_net_debt = clean_debt - clean_unrestricted_cash
+
+    # ------------------------------------------------------------------
+    # 3. Clean Operating Profit, Clean NOPAT, Maintenance Capex, Clean FCF
+    # ------------------------------------------------------------------
+    fv_strips: list[float] = []
+    nr_strips: list[float] = []
+    excess_rds: list[float] = []
+    ar_shortfalls: list[float] = []
+
+    for idx, period in enumerate(window):
+        fv_strips.append(max(0.0, period.fair_value_change_gain))
+        nr_strips.append(max(0.0, period.non_recurring_gain))
+        excess_rd = max(
+            0.0, period.capitalized_rd - period.total_rd * industry_rd_cap_median_ratio
+        )
+        excess_rds.append(excess_rd)
+        prev_period = window[idx - 1] if idx > 0 else None
+        ar_shortfalls.append(_compute_ar_bad_debt_shortfall(prev_period, period))
+
+    n_win = len(window)
+    raw_op_avg = sum(p.operating_profit for p in window) / n_win
+    fv_strip_avg = sum(fv_strips) / n_win
+    nr_strip_avg = sum(nr_strips) / n_win
+    excess_rd_avg = sum(excess_rds) / n_win
+    ar_shortfall_avg = sum(ar_shortfalls) / n_win
+
+    op_after_fv = raw_op_avg - fv_strip_avg
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="op_fair_value_strip",
+            line_item="Clean Operating Profit",
+            raw_value=raw_op_avg,
+            adjustment_amount=-fv_strip_avg,
+            clean_value=op_after_fv,
+            source="ledger",
+            rationale=(
+                f"Stripped positive fair value change gains across {n_win} PIT period(s) as non-core."
+            ),
+            overridden_heuristic=False,
+        )
+    )
+
+    op_after_nr = op_after_fv - nr_strip_avg
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="op_non_recurring_strip",
+            line_item="Clean Operating Profit",
+            raw_value=op_after_fv,
+            adjustment_amount=-nr_strip_avg,
+            clean_value=op_after_nr,
+            source="ledger",
+            rationale=(
+                f"Stripped non-recurring gains (subsidies/disposals) across {n_win} PIT period(s)."
+            ),
+            overridden_heuristic=False,
+        )
+    )
+
+    op_after_rd = op_after_nr - excess_rd_avg
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="op_excess_rd_cap",
+            line_item="Clean Operating Profit",
+            raw_value=op_after_nr,
+            adjustment_amount=-excess_rd_avg,
+            clean_value=op_after_rd,
+            source="heuristic",
+            rationale=(
+                f"Expensed excess R&D capitalization above industry median ratio "
+                f"({industry_rd_cap_median_ratio:.1%})."
+            ),
+            overridden_heuristic=False,
+        )
+    )
+
+    clean_operating_profit = op_after_rd - ar_shortfall_avg
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="op_ar_bad_debt_proxy",
+            line_item="Clean Operating Profit",
+            raw_value=op_after_rd,
+            adjustment_amount=-ar_shortfall_avg,
+            clean_value=clean_operating_profit,
+            source="heuristic",
+            rationale=(
+                "Deducted bad-debt shortfall proxy where AR/Revenue > 35% and AR growth "
+                "materially outpaced revenue growth."
+                if ar_shortfall_avg > 0.0
+                else "No abnormal receivable deterioration bad-debt shortfall triggered."
+            ),
+            overridden_heuristic=False,
+        )
+    )
+
+    clean_nopat = clean_operating_profit * (1.0 - tax_rate)
+
+    # Maintenance Capex
+    da_norm = statistics.median([max(0.0, p.da) for p in window])
+    capex_values = [abs(p.capex) for p in window if p.capex != 0.0]
+    if capex_values:
+        median_capex = statistics.median(capex_values)
+        maintenance_capex = min(median_capex, max(da_norm, median_capex * 0.7))
+        adjustments.append(
+            AdjustmentAuditEntry(
+                slot="maintenance_capex",
+                line_item="Maintenance Capex",
+                raw_value=median_capex,
+                adjustment_amount=maintenance_capex - median_capex,
+                clean_value=maintenance_capex,
+                source="heuristic",
+                rationale=(
+                    f"Deterministic maintenance capex = min(median_capex={median_capex:.2f}, "
+                    f"max(da={da_norm:.2f}, 0.7*median_capex={median_capex * 0.7:.2f}))."
+                ),
+                overridden_heuristic=False,
+            )
+        )
+    else:
+        maintenance_capex = da_norm
+        adjustments.append(
+            AdjustmentAuditEntry(
+                slot="maintenance_capex",
+                line_item="Maintenance Capex",
+                raw_value=0.0,
+                adjustment_amount=maintenance_capex,
+                clean_value=maintenance_capex,
+                source="heuristic",
+                rationale=(
+                    f"Capex missing across window; defaulted maintenance capex to D&A ({da_norm:.2f})."
+                ),
+                overridden_heuristic=False,
+            )
+        )
+
+    # Normalized Working Capital Drain (conservative: only positive expansion drains FCF)
+    if len(window) >= 2:
+        wc_levels = [
+            p.accounts_receivable + p.contract_assets + p.inventory + p.prepayments
+            for p in window
+        ]
+        wc_deltas = [
+            wc_levels[i] - wc_levels[i - 1] for i in range(1, len(wc_levels))
+        ]
+        normalized_wc_drain = max(0.0, statistics.median(wc_deltas))
+    else:
+        normalized_wc_drain = 0.0
+
+    fcf_before_wc = clean_nopat + da_norm - maintenance_capex
+    clean_fcf = fcf_before_wc - normalized_wc_drain
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="working_capital_drain",
+            line_item="Clean FCF",
+            raw_value=fcf_before_wc,
+            adjustment_amount=-normalized_wc_drain,
+            clean_value=clean_fcf,
+            source="heuristic",
+            rationale=(
+                "Deducted conservative median positive working capital expansion."
+                if normalized_wc_drain > 0.0
+                else "No recurring working capital cash drain detected."
+            ),
+            overridden_heuristic=False,
+        )
+    )
+
+    # ------------------------------------------------------------------
+    # 4. Clean Tangible Equity, Clean Invested Capital, Clean ROIC
+    # ------------------------------------------------------------------
+    raw_equity = latest.parent_equity
+    goodwill = max(0.0, latest.goodwill)
+    tangible_after_goodwill = raw_equity - goodwill
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="tangible_equity_goodwill",
+            line_item="Clean Tangible Equity",
+            raw_value=raw_equity,
+            adjustment_amount=-goodwill,
+            clean_value=tangible_after_goodwill,
+            source="ledger",
+            rationale="Deducted goodwill from parent equity.",
+            overridden_heuristic=False,
+        )
+    )
+
+    official_asset_facts = _extract_official_facts(
+        qualitative_facts, _ASSET_HAIRCUT_FACT_TYPES, effective_as_of
+    )
+    latest_ar_shortfall = ar_shortfalls[-1]
+    if official_asset_facts:
+        asset_haircut = sum(_fact_amount(f) for f in official_asset_facts)
+        asset_source = "official_filing"
+        asset_override = True
+        asset_rationale = (
+            "Official filing AR/inventory haircut (replaced heuristic): "
+            + "; ".join(_fact_rationale(f) or _fact_type(f) for f in official_asset_facts)
+        )
+    elif latest_ar_shortfall > 0.0:
+        asset_haircut = latest_ar_shortfall
+        asset_source = "heuristic"
+        asset_override = False
+        asset_rationale = (
+            "Applied heuristic excess aging AR haircut to tangible equity."
+        )
+    else:
+        asset_haircut = 0.0
+        asset_source = "heuristic"
+        asset_override = False
+        asset_rationale = "No excess aging AR or inventory haircut required."
+
+    clean_tangible_equity = tangible_after_goodwill - asset_haircut
+    adjustments.append(
+        AdjustmentAuditEntry(
+            slot="tangible_equity_asset_haircut",
+            line_item="Clean Tangible Equity",
+            raw_value=tangible_after_goodwill,
+            adjustment_amount=-asset_haircut,
+            clean_value=clean_tangible_equity,
+            source=asset_source,
+            rationale=asset_rationale,
+            overridden_heuristic=asset_override,
+        )
+    )
+
+    raw_invested_capital = clean_tangible_equity + clean_net_debt
+    if raw_invested_capital < 1.0:
+        clean_invested_capital = 1.0
+        notes.append(
+            f"Clean invested capital floored at 1.0 (raw value {raw_invested_capital:.2f})."
+        )
+    else:
+        clean_invested_capital = raw_invested_capital
+
+    clean_roic = clean_nopat / clean_invested_capital
+
+    return NormalizedFinancials(
+        clean_unrestricted_cash=clean_unrestricted_cash,
+        clean_debt=clean_debt,
+        clean_net_debt=clean_net_debt,
+        clean_nopat=clean_nopat,
+        clean_fcf=clean_fcf,
+        clean_invested_capital=clean_invested_capital,
+        clean_roic=clean_roic,
+        clean_tangible_equity=clean_tangible_equity,
+        maintenance_capex=maintenance_capex,
+        adjustments=adjustments,
+        archetype_supported=True,
+        notes=notes,
+    )

@@ -4,10 +4,8 @@
 from __future__ import annotations
 
 import math
-import sys
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 from equity_valuation_risk.risk_monitor.engine.registry import FeatureRegistry, FeatureValue
@@ -302,34 +300,38 @@ class FeatureBuilder:
     ) -> None:
         if not fs_rows:
             return
-        latest = fs_rows[-1]
-
-        def _stmt_view(row: dict[str, Any], *names: str) -> dict[str, Any]:
-            q_node = row.get("q") if isinstance(row.get("q"), dict) else {}
-            for name in names:
-                if isinstance(q_node.get(name), dict):
-                    return q_node[name]
-                if isinstance(row.get(name), dict):
-                    return row[name]
+        def _section(row: dict[str, Any], *sec_names: str) -> dict[str, Any]:
+            q_node = row.get("q")
+            if isinstance(q_node, dict):
+                for sec in sec_names:
+                    sub = q_node.get(sec)
+                    if isinstance(sub, dict):
+                        return sub
+            for sec in sec_names:
+                sub = row.get(sec)
+                if isinstance(sub, dict):
+                    return sub
             return row
 
-        def _extract(d: dict[str, Any], *keys: str) -> float | None:
-            for k in keys:
-                val = d.get(k)
-                if isinstance(val, dict):
-                    val = val.get("t")
-                if val is not None:
-                    return float(val)
+        def _extract(row: dict[str, Any], sec_dict: dict[str, Any], *keys: str) -> float | None:
+            for d in (sec_dict, row):
+                for k in keys:
+                    val = d.get(k)
+                    if isinstance(val, dict):
+                        val = val.get("t")
+                    if val is not None:
+                        return float(val)
             return None
 
-        bs = _stmt_view(latest, "bs")
-        ps = _stmt_view(latest, "ps")
-        cf = _stmt_view(latest, "cfs", "cf")
+        latest = fs_rows[-1]
+        bs = _section(latest, "bs")
+        ps = _section(latest, "ps")
+        cf = _section(latest, "cfs", "cf")
 
-        gw = _extract(bs, "gw", "g", "q.bs.gw.t", "q.bs.g.t", "bs.gw.t")
-        eq = _extract(bs, "teatoshopc", "te", "tse", "eq_att_p", "q.bs.teatoshopc.t", "bs.eq_att_p.t")
-        np_val = _extract(ps, "npatoshopc", "np", "np_att_p", "q.ps.npatoshopc.t", "ps.np_att_p.t")
-        ocf = _extract(cf, "ncffoa", "oncf", "ncf_from_oa", "q.cfs.ncffoa.t", "cf.ncf_from_oa.t")
+        gw = _extract(latest, bs, "gw", "g", "q.bs.gw.t", "q.bs.g.t", "bs.gw.t")
+        eq = _extract(latest, bs, "teatoshopc", "te", "tse", "q.bs.teatoshopc.t", "eq_att_p", "bs.eq_att_p.t")
+        np_val = _extract(latest, ps, "npatoshopc", "np", "q.ps.npatoshopc.t", "np_att_p", "ps.np_att_p.t")
+        ocf = _extract(latest, cf, "ncffoa", "oncf", "q.cfs.ncffoa.t", "ncf_from_oa", "cf.ncf_from_oa.t")
 
         if gw is not None and eq is not None and eq > 0:
             bundle.features["goodwill_to_equity"] = FeatureValue(
@@ -348,9 +350,18 @@ class FeatureBuilder:
         annuals = [r for r in fs_rows if str(r.get("date", ""))[5:10] == "12-31"] or fs_rows
         neg_years = 0
         for row in reversed(annuals):
-            rps = _stmt_view(row, "ps")
-            r_np = _extract(rps, "npatoshopc", "np", "np_att_p", "q.ps.npatoshopc.t", "ps.np_att_p.t")
-            r_ded = _extract(rps, "npadnrpatoshaopc", "np_att_p_deduct", "q.ps.npadnrpatoshaopc.t", "ps.np_att_p_deduct.t")
+            rps = _section(row, "ps")
+            r_np = _extract(row, rps, "npatoshopc", "np", "q.ps.npatoshopc.t", "np_att_p", "ps.np_att_p.t")
+            r_ded = _extract(
+                row,
+                rps,
+                "npadnrpatoshaopc",
+                "q.ps.npadnrpatoshaopc.t",
+                "npatoshopc_nrgal",
+                "q.ps.npatoshopc_nrgal.t",
+                "np_att_p_deduct",
+                "ps.np_att_p_deduct.t",
+            )
             candidates = [x for x in (r_np, r_ded) if x is not None]
             if candidates and min(candidates) < 0:
                 neg_years += 1
@@ -366,8 +377,8 @@ class FeatureBuilder:
             latest if not str(latest.get("date", "")) else None
         )
         if rev_source_row is not None:
-            rev_ps = _stmt_view(rev_source_row, "ps")
-            annual_rev = _extract(rev_ps, "oi", "toi", "or", "q.ps.oi.t", "ps.or.t")
+            rev_ps = _section(rev_source_row, "ps")
+            annual_rev = _extract(rev_source_row, rev_ps, "oi", "toi", "q.ps.oi.t", "or", "ps.or.t")
             if annual_rev is not None:
                 floor = bundle.security.revenue_delist_floor_cny
                 bundle.features["operating_revenue_below_threshold"] = FeatureValue(
@@ -379,10 +390,10 @@ class FeatureBuilder:
 
         # YoY profit growth from last 2 comparable periods
         if len(annuals) >= 2:
-            prev_ps = _stmt_view(annuals[-2], "ps")
-            prev_np = _extract(prev_ps, "npatoshopc", "np", "np_att_p", "q.ps.npatoshopc.t", "ps.np_att_p.t")
-            curr_ps = _stmt_view(annuals[-1], "ps")
-            curr_np = _extract(curr_ps, "npatoshopc", "np", "np_att_p", "q.ps.npatoshopc.t", "ps.np_att_p.t")
+            prev_ps = _section(annuals[-2], "ps")
+            prev_np = _extract(annuals[-2], prev_ps, "npatoshopc", "np", "q.ps.npatoshopc.t", "np_att_p", "ps.np_att_p.t")
+            curr_ps = _section(annuals[-1], "ps")
+            curr_np = _extract(annuals[-1], curr_ps, "npatoshopc", "np", "q.ps.npatoshopc.t", "np_att_p", "ps.np_att_p.t")
             if prev_np is not None and curr_np is not None and prev_np != 0:
                 bundle.features["profit_growth_yoy"] = FeatureValue(
                     value=round((curr_np - prev_np) / abs(prev_np), 4),

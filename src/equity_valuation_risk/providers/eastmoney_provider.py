@@ -1,0 +1,483 @@
+"""Free EastMoney fallback provider with companyType routing, PIT filtering, restricted release & ST support."""
+
+from __future__ import annotations
+
+import math
+import re
+import time
+from collections.abc import Callable
+from datetime import datetime, timedelta
+from typing import Any
+
+import requests
+
+from equity_valuation_risk.core.ledger import is_pit_available
+
+from .cache import RateLimiter, TTLCache
+from .lixinger_provider import next_trading_day_open
+from .protocol import (
+    format_report_period,
+    infer_archetype,
+    normalize_audit_opinion,
+    normalize_cn_symbol,
+)
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (compatible; Google-Agent; "
+    "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+)
+
+DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
+EMWEB_SURVEY_URL = "https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax"
+EMWEB_FINANCE_BASE = "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis"
+
+# EastMoney emweb companyType codes -> canonical fs_type
+COMPANY_TYPE_TO_FS_TYPE: dict[str, str] = {
+    "3": "bank",
+    "2": "insurance",
+    "1": "securities",
+    "4": "non_financial",
+}
+
+_CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
+
+
+def _to_float(val: Any) -> float | None:
+    if val is None or val == "" or val == "--":
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _f0(val: float | None) -> float:
+    return float(val) if val is not None else 0.0
+
+
+def _is_st_name(name: str) -> bool:
+    raw = str(name or "").strip()
+    compact = raw.upper().replace(" ", "")
+    return bool(_CN_ST_NAME_RE.search(raw)) or "*ST" in compact or "退" in compact
+
+
+class EastMoneyProvider:
+    """Free EastMoney fallback provider implementing ``DataProvider``.
+
+    Returns canonical ledger dicts compatible with ``CanonicalFinancialLedger.from_dict``.
+    """
+
+    def __init__(
+        self,
+        *,
+        cache: TTLCache | None = None,
+        rate_limiter: RateLimiter | None = None,
+        get_json_fn: Callable[[str, dict[str, Any] | None], Any] | None = None,
+        strict_next_day_pit: bool = False,
+        timeout: float = 12.0,
+        retries: int = 3,
+        user_agent: str = DEFAULT_USER_AGENT,
+    ) -> None:
+        self.cache = cache or TTLCache(":memory:")
+        self.rate_limiter = rate_limiter or RateLimiter(calls_per_second=3.0)
+        self.strict_next_day_pit = strict_next_day_pit
+        self.timeout = timeout
+        self.retries = max(1, int(retries))
+        self.user_agent = user_agent
+        self._custom_get_json_fn = get_json_fn
+
+    @property
+    def is_available(self) -> bool:
+        return True
+
+    def _http_get_json(self, url: str, params: dict[str, Any] | None = None) -> Any:
+        if self._custom_get_json_fn is not None:
+            return self._custom_get_json_fn(url, params)
+
+        last_err: Exception | None = None
+        headers = {"User-Agent": self.user_agent}
+        with requests.Session() as sess:
+            sess.headers.update(headers)
+            for attempt in range(self.retries):
+                try:
+                    resp = sess.get(url, params=params, timeout=self.timeout)
+                    resp.raise_for_status()
+                    return resp.json()
+                except Exception as exc:
+                    last_err = exc
+                    if attempt < self.retries - 1:
+                        time.sleep(0.4 * (attempt + 1))
+        raise RuntimeError(f"EastMoney GET {url} failed after {self.retries} retries: {last_err}")
+
+    def _get_cached_json(
+        self,
+        url: str,
+        params: dict[str, Any] | None,
+        *,
+        ttl_seconds: int = 14400,
+    ) -> Any:
+        cache_key = TTLCache.make_key(f"eastmoney:{url}", params or {})
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+        self.rate_limiter.wait()
+        data = self._http_get_json(url, params)
+        self.cache.set(cache_key, data, ttl_seconds)
+        return data
+
+    def _fetch_company_survey(self, em_code: str, warnings: list[str]) -> dict[str, Any]:
+        try:
+            res = self._get_cached_json(EMWEB_SURVEY_URL, {"code": em_code}, ttl_seconds=43200)
+            jbzl = (res.get("jbzl") or [{}])[0] if isinstance(res, dict) else {}
+            return jbzl if isinstance(jbzl, dict) else {}
+        except Exception as exc:
+            warnings.append(f"eastmoney:CompanySurvey failed: {exc}")
+            return {}
+
+    def _fetch_datacenter_report(
+        self,
+        report_name: str,
+        secucode: str,
+        page_size: int,
+        warnings: list[str],
+    ) -> list[dict[str, Any]]:
+        try:
+            res = self._get_cached_json(
+                DATACENTER_URL,
+                {
+                    "reportName": report_name,
+                    "columns": "ALL",
+                    "filter": f'(SECUCODE="{secucode}")',
+                    "pageNumber": 1,
+                    "pageSize": page_size,
+                    "sortTypes": -1,
+                    "sortColumns": "REPORT_DATE",
+                },
+                ttl_seconds=43200,
+            )
+            data = (res.get("result") or {}).get("data") if isinstance(res, dict) else None
+            return data if isinstance(data, list) else []
+        except Exception as exc:
+            warnings.append(f"eastmoney:{report_name} failed: {exc}")
+            return []
+
+    def _fetch_emweb_by_company_type(
+        self,
+        em_code: str,
+        lookback_quarters: int,
+        preferred_types: tuple[str, ...],
+        warnings: list[str],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], str | None]:
+        for ct in preferred_types:
+            try:
+                rd = self._get_cached_json(
+                    f"{EMWEB_FINANCE_BASE}/zcfzbDateAjaxNew",
+                    {"companyType": ct, "reportDateType": "0", "code": em_code},
+                    ttl_seconds=43200,
+                )
+                raw_dates = rd.get("data") if isinstance(rd, dict) else None
+                dlist = [
+                    str(x["REPORT_DATE"])[:10]
+                    for x in (raw_dates or [])[:lookback_quarters]
+                    if x.get("REPORT_DATE")
+                ]
+                if not dlist:
+                    continue
+                bs_rows: list[dict[str, Any]] = []
+                cf_rows: list[dict[str, Any]] = []
+                inc_rows: list[dict[str, Any]] = []
+                for idx in range(0, len(dlist), 5):
+                    chunk = ",".join(dlist[idx : idx + 5])
+                    common_params = {
+                        "companyType": ct,
+                        "reportDateType": "0",
+                        "reportType": "1",
+                        "dates": chunk,
+                        "code": em_code,
+                    }
+                    rb = self._get_cached_json(f"{EMWEB_FINANCE_BASE}/zcfzbAjaxNew", common_params, ttl_seconds=43200)
+                    rc = self._get_cached_json(f"{EMWEB_FINANCE_BASE}/xjllbAjaxNew", common_params, ttl_seconds=43200)
+                    ri = self._get_cached_json(f"{EMWEB_FINANCE_BASE}/lrbAjaxNew", common_params, ttl_seconds=43200)
+                    if isinstance(rb, dict) and isinstance(rb.get("data"), list):
+                        bs_rows.extend(rb["data"])
+                    if isinstance(rc, dict) and isinstance(rc.get("data"), list):
+                        cf_rows.extend(rc["data"])
+                    if isinstance(ri, dict) and isinstance(ri.get("data"), list):
+                        inc_rows.extend(ri["data"])
+                if bs_rows or inc_rows or cf_rows:
+                    return inc_rows, bs_rows, cf_rows, ct
+            except Exception as exc:
+                warnings.append(f"eastmoney:emweb(companyType={ct}) failed: {exc}")
+                continue
+        return [], [], [], None
+
+    def _fetch_restricted_releases(
+        self,
+        code: str,
+        as_of_date: str,
+        warnings: list[str],
+        horizon_days: int = 90,
+    ) -> list[dict[str, Any]]:
+        """Fetch upcoming restricted share unlock events within [as_of_date, as_of_date + horizon_days]."""
+        end_dt = (datetime.strptime(as_of_date, "%Y-%m-%d") + timedelta(days=horizon_days)).strftime("%Y-%m-%d")
+        try:
+            res = self._get_cached_json(
+                DATACENTER_URL,
+                {
+                    "reportName": "RPT_LIFT_STAGE",
+                    "columns": "ALL",
+                    "filter": f'(SECURITY_CODE="{code}")(FREE_DATE>=\'{as_of_date}\')(FREE_DATE<=\'{end_dt}\')',
+                    "pageNumber": 1,
+                    "pageSize": 50,
+                    "sortTypes": 1,
+                    "sortColumns": "FREE_DATE",
+                },
+                ttl_seconds=43200,
+            )
+            data = (res.get("result") or {}).get("data") if isinstance(res, dict) else None
+            if not isinstance(data, list):
+                return []
+            out: list[dict[str, Any]] = []
+            for r in data:
+                if not isinstance(r, dict):
+                    continue
+                free_date = str(r.get("FREE_DATE") or "")[:10]
+                if free_date and as_of_date <= free_date <= end_dt:
+                    out.append(
+                        {
+                            "free_date": free_date,
+                            "free_shares": _to_float(r.get("FREE_SHARES")),
+                            "free_market_cap": _to_float(r.get("FREE_MARKET_CAP")),
+                            "free_ratio": _to_float(r.get("FREE_RATIO")),
+                            "share_type": str(r.get("FREE_SHARES_TYPE") or "").strip(),
+                        }
+                    )
+            return out
+        except Exception as exc:
+            warnings.append(f"eastmoney:RPT_LIFT_STAGE failed: {exc}")
+            return []
+
+    @staticmethod
+    def _preferred_company_types(industry_name: str, name: str) -> tuple[str, ...]:
+        text = f"{industry_name} {name}"
+        if "银行" in text:
+            return ("3", "2", "1", "4")
+        if "保险" in text:
+            return ("2", "3", "1", "4")
+        if "证券" in text or "券商" in text:
+            return ("1", "3", "2", "4")
+        return ("3", "2", "1", "4")
+
+    def _keep_pit(self, notice_date: str, period_end: str, as_of: str) -> bool:
+        """Strictly prioritize NOTICE_DATE over REPORT_DATE for PIT cutoff."""
+        pit_dt = notice_date or period_end
+        if not pit_dt:
+            return True
+        if self.strict_next_day_pit:
+            return is_pit_available(next_trading_day_open(pit_dt), str(as_of).strip())
+        return is_pit_available(pit_dt, str(as_of).strip())
+
+    def _parse_merged_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        period_end = str(row.get("REPORT_DATE") or "")[:10]
+        notice_date = str(row.get("NOTICE_DATE") or "")[:10]
+        published_date = notice_date or period_end
+        known_at = next_trading_day_open(published_date) if len(published_date) == 10 else ""
+
+        def _g(*cols: str) -> float | None:
+            for c in cols:
+                v = _to_float(row.get(c))
+                if v is not None:
+                    return v
+            return None
+
+        monetary_funds = _g("MONETARYFUNDS")
+        cash_and_equivalents_end = _g("END_CCE", "CCE_END", "END_CASH")
+        restricted_cash_gap = (
+            round(monetary_funds - cash_and_equivalents_end, 4)
+            if (monetary_funds is not None and cash_and_equivalents_end is not None)
+            else None
+        )
+        restricted_cash_ratio = (
+            round(restricted_cash_gap / monetary_funds, 6)
+            if (restricted_cash_gap is not None and monetary_funds is not None and monetary_funds > 0)
+            else None
+        )
+
+        raw_opinion = row.get("OPINION_TYPE") or row.get("AUDIT_OPINION")
+        audit_opinion = normalize_audit_opinion(raw_opinion)
+        rd_exp = _g("RESEARCH_EXPENSE")
+        cap_rd = _g("DEVELOP_EXPENSE")
+
+        return {
+            # CanonicalFinancialLedger / FinancialPeriod fields
+            "report_period": period_end,
+            "published_date": published_date,
+            "known_at": known_at,
+            "revenue": _f0(_g("TOTAL_OPERATE_INCOME", "OPERATE_INCOME")),
+            "operating_profit": _f0(_g("OPERATE_PROFIT")),
+            "net_profit_parent": _f0(_g("PARENT_NETPROFIT", "NETPROFIT")),
+            "deducted_net_profit": _f0(_g("DEDUCT_PARENT_NETPROFIT")),
+            "ocf": _f0(_g("NETCASH_OPERATE")),
+            "capex": _f0(_g("CONSTRUCT_LONG_ASSET")),
+            "da": _f0(_g("FA_IR_DEPR")),
+            "monetary_funds": _f0(monetary_funds),
+            "cash_and_equivalents_end": _f0(cash_and_equivalents_end),
+            "interest_income": _f0(_g("FE_INTEREST_INCOME")),
+            "interest_expense": _f0(_g("FE_INTEREST_EXPENSE")),
+            "short_term_debt": _f0(_g("SHORT_LOAN")),
+            "noncurrent_liab_1y": _f0(_g("NONCURRENT_LIAB_1YEAR")),
+            "long_term_debt": _f0(_g("LONG_LOAN")),
+            "bonds_payable": _f0(_g("BOND_PAYABLE")),
+            "lease_liabilities": _f0(_g("LEASE_LIAB")),
+            "perpetual_bonds": _f0(_g("OTHER_EQUITY_TOOL_PB", "PERPETUAL_BOND")),
+            "accounts_receivable": _f0(_g("ACCOUNTS_RECE", "NOTE_ACCOUNTS_RECE")),
+            "other_receivables": _f0(_g("TOTAL_OTHER_RECE", "OTHER_RECE")),
+            "inventory": _f0(_g("INVENTORY")),
+            "goodwill": _f0(_g("GOODWILL")),
+            "total_assets": _f0(_g("TOTAL_ASSETS")),
+            "total_liabilities": _f0(_g("TOTAL_LIABILITIES")),
+            "parent_equity": _f0(_g("TOTAL_PARENT_EQUITY", "TOTAL_EQUITY")),
+            "capitalized_rd": _f0(cap_rd),
+            "total_rd": _f0(rd_exp) + _f0(cap_rd),
+            "audit_opinion": audit_opinion,
+            "restatement_net_profit_diff": 0.0,
+            "restatement_equity_diff": 0.0,
+            "restatement_reason": "",
+            # Extended diagnostic metadata
+            "period_end": period_end,
+            "report_period_label": format_report_period(period_end),
+            "raw_audit_opinion": str(raw_opinion).strip() if raw_opinion else None,
+            "cost_of_revenue": _g("OPERATE_COST", "TOTAL_OPERATE_COST"),
+            "net_income": _g("NETPROFIT"),
+            "income_tax": _g("INCOME_TAX"),
+            "total_equity": _g("TOTAL_EQUITY"),
+            "minority_interest": _g("MINORITY_EQUITY"),
+            "accounts_payable": _g("ACCOUNTS_PAYABLE", "NOTE_ACCOUNTS_PAYABLE"),
+            "long_term_equity_investment": _g("LONG_EQUITY_INVEST"),
+            "restricted_cash_gap": restricted_cash_gap,
+            "restricted_cash_ratio": restricted_cash_ratio,
+        }
+
+    def fetch_ledger(
+        self,
+        symbol: str,
+        as_of: str,
+        lookback_years: int = 5,
+    ) -> dict[str, Any]:
+        """Fetch a PIT-safe canonical financial ledger from EastMoney free endpoints."""
+        code, secucode, em_code = normalize_cn_symbol(symbol)
+        as_of_date = str(as_of).strip()[:10]
+        as_of_dt = datetime.strptime(as_of_date, "%Y-%m-%d")
+        lookback_quarters = max(8, min(32, lookback_years * 4 + 4))
+        warnings: list[str] = []
+
+        # 1. Company survey (name, industry, ST status)
+        survey = self._fetch_company_survey(em_code, warnings)
+        name = str(survey.get("SECURITY_NAME_ABBR") or "").strip()
+        industry_name = str(survey.get("EM2016") or survey.get("INDUSTRYCSRC1") or "").strip()
+
+        # 2. Financial statements: datacenter-web first, then emweb companyType routing
+        inc_list = self._fetch_datacenter_report("RPT_F10_FINANCE_GINCOME", secucode, lookback_quarters, warnings)
+        bs_list = self._fetch_datacenter_report("RPT_F10_FINANCE_GBALANCE", secucode, lookback_quarters, warnings)
+        cf_list = self._fetch_datacenter_report("RPT_F10_FINANCE_GCASHFLOW", secucode, lookback_quarters, warnings)
+
+        fs_type = "non_financial"
+        routed_company_type: str | None = None
+        if not bs_list or not cf_list:
+            pref = self._preferred_company_types(industry_name, name)
+            em_inc, em_bs, em_cf, ct = self._fetch_emweb_by_company_type(
+                em_code, lookback_quarters, pref, warnings
+            )
+            if em_bs or em_cf or em_inc:
+                bs_list = em_bs or bs_list
+                cf_list = em_cf or cf_list
+                if not inc_list and em_inc:
+                    inc_list = em_inc
+                routed_company_type = ct
+                if ct in COMPANY_TYPE_TO_FS_TYPE:
+                    fs_type = COMPANY_TYPE_TO_FS_TYPE[ct]
+
+        # Merge statements by REPORT_DATE
+        by_dt: dict[str, dict[str, Any]] = {}
+        for src in (inc_list, bs_list, cf_list):
+            for row in src:
+                if not isinstance(row, dict):
+                    continue
+                dt = str(row.get("REPORT_DATE") or "")[:10]
+                if len(dt) < 10:
+                    continue
+                if not name and row.get("SECURITY_NAME_ABBR"):
+                    name = str(row["SECURITY_NAME_ABBR"]).strip()
+                merged = by_dt.setdefault(dt, {"REPORT_DATE": dt})
+                for k, v in row.items():
+                    if v is not None and (k not in merged or merged[k] is None):
+                        merged[k] = v
+
+        # Strict PIT filtering prioritizing NOTICE_DATE over REPORT_DATE
+        periods: list[dict[str, Any]] = []
+        for dt in sorted(by_dt.keys()):
+            merged = by_dt[dt]
+            notice_date = str(merged.get("NOTICE_DATE") or "")[:10]
+            if not self._keep_pit(notice_date, dt, str(as_of).strip()):
+                continue
+            periods.append(self._parse_merged_row(merged))
+
+        # 3. Restricted releases & ST status
+        restricted_releases = self._fetch_restricted_releases(code, as_of_date, warnings)
+        is_st = _is_st_name(name) or bool(survey.get("IS_ST"))
+        archetype = infer_archetype(fs_type, industry_name, name)
+
+        unlock_30d_pct = 0.0
+        unlock_90d_pct = 0.0
+        for rel in restricted_releases:
+            ratio = _to_float(rel.get("free_ratio")) or 0.0
+            pct = ratio * 100.0 if ratio <= 1.0 else ratio
+            days_until = (datetime.strptime(rel["free_date"], "%Y-%m-%d") - as_of_dt).days
+            if 0 <= days_until <= 90:
+                unlock_90d_pct += pct
+            if 0 <= days_until <= 30:
+                unlock_30d_pct += pct
+
+        governance = {
+            "lockup_unlock_30d_pct": round(unlock_30d_pct, 4),
+            "lockup_unlock_90d_pct": round(unlock_90d_pct, 4),
+            "is_st": is_st,
+            "delist_risk_flags": ["ST_DESIGNATED"] if is_st else [],
+        }
+
+        market_data = {
+            "as_of": as_of_date,
+            "price": 0.0,
+            "shares_outstanding": 0.0,
+            "market_cap": 0.0,
+            "sw_l3_industry": industry_name,
+        }
+
+        return {
+            # CanonicalFinancialLedger.from_dict top-level contract
+            "instrument_id": f"CN:{code}",
+            "symbol": secucode,
+            "name": name or code,
+            "market": "CN",
+            "as_of": as_of_date,
+            "archetype": archetype,
+            "periods": periods,
+            "governance": governance,
+            "market_data": market_data,
+            "data_sources": ["eastmoney"],
+            # Extended provider metadata
+            "code": code,
+            "provider": "eastmoney",
+            "fs_type": fs_type,
+            "profile": survey,
+            "restricted_releases": restricted_releases,
+            "provenance": {
+                "provider": "eastmoney",
+                "company_type": routed_company_type,
+                "as_of": as_of_date,
+                "pit_enforced": True,
+                "strict_next_day_pit": self.strict_next_day_pit,
+                "warnings": warnings,
+            },
+        }

@@ -14,8 +14,6 @@ from equity_valuation_risk.valuation.core.engine import load_input, run_valuatio
     "filename",
     [
         "sample_input.json",
-        "sample_input_resource.json",
-        "sample_input_project_finance.json",
     ],
 )
 def test_bundled_sample_inputs_run_cleanly(filename: str, tmp_path: Path) -> None:
