@@ -11,9 +11,8 @@ Reuses the verified Valuation v4 dual-source pattern:
 
 from __future__ import annotations
 
-import configparser
 import json
-import os
+import re
 import time
 from datetime import date, timedelta
 from pathlib import Path
@@ -29,6 +28,8 @@ DEFAULT_USER_AGENT = (
     "+https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
 )
 LIXINGER_API_BASE = "https://open.lixinger.com/api"
+_ALLOWED_FS_TYPES = {"non_financial", "bank", "insurance", "securities", "other_financial"}
+_CN_ST_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
 
 
 def _to_float(v: Any) -> Optional[float]:
@@ -50,7 +51,7 @@ def normalize_cn_symbol(raw: str) -> Tuple[str, str, str]:
         code = s[2:].zfill(6)
     else:
         code = s.zfill(6)
-    prefix = "SH" if code.startswith(("6", "9")) else ("BJ" if code.startswith(("4", "8")) else "SZ")
+    prefix = "BJ" if code.startswith(("4", "8", "920")) else ("SH" if code.startswith(("6", "9")) else "SZ")
     return code, f"{code}.{prefix}", f"{prefix}{code}"
 
 
@@ -112,20 +113,22 @@ class ForensicsFinancialFetcher:
         try:
             prof = _post("cn/company", {"stockCodes": [code]})
             name = (prof[0].get("name") if prof else "") or code
+            raw_fs_type = str((prof[0].get("fsType") if prof else "") or "non_financial").strip().lower()
+            fs_type = raw_fs_type if raw_fs_type in _ALLOWED_FS_TYPES else "non_financial"
             ind_rows = _post("cn/company/industries", {"stockCode": code})
             sw3 = [r for r in ind_rows if r.get("source") == "sw_2021" and r.get("level") == "three"]
             industry_name = (sw3[0].get("name") if sw3 else (ind_rows[0].get("name") if ind_rows else "")) or ""
 
             fs_metrics = [
                 "q.ps.oi.t", "q.ps.oc.t", "q.ps.np.t", "q.ps.npatoshopc.t",
-                "q.ps.fe_ie.t", "q.ps.fe_ii.t",
+                "q.ps.ieife.t", "q.ps.iiife.t",
                 "q.bs.c_and_ce.t", "q.bs.st_b.t", "q.bs.ncl_w1y.t", "q.bs.lt_b.t", "q.bs.bp.t",
                 "q.bs.ta.t", "q.bs.tl.t", "q.bs.te.t", "q.bs.teatoshopc.t",
                 "q.bs.ar.t", "q.bs.o_r.t", "q.bs.inv.t", "q.bs.gw.t",
                 "q.cfs.ncffoa.t",
             ]
             raw_rows = _post(
-                "cn/company/fs/non_financial",
+                f"cn/company/fs/{fs_type}",
                 {"stockCodes": [code], "startDate": start_s, "endDate": end_s, "metricsList": fs_metrics},
             )
             fs_rows: List[Dict[str, Any]] = []
@@ -145,8 +148,8 @@ class ForensicsFinancialFetcher:
                     "revenue": _t(ps, "oi"),
                     "cost_of_revenue": _t(ps, "oc"),
                     "net_income": _t(ps, "npatoshopc") or _t(ps, "np"),
-                    "interest_expense": _t(ps, "fe_ie"),
-                    "interest_income": _t(ps, "fe_ii"),
+                    "interest_expense": _t(ps, "ieife") or _t(ps, "fe_ie"),
+                    "interest_income": _t(ps, "iiife") or _t(ps, "fe_ii"),
                     "cash": _t(bs, "c_and_ce"),
                     "short_loan": _t(bs, "st_b"),
                     "noncurrent_liab_1year": _t(bs, "ncl_w1y"),
@@ -452,11 +455,23 @@ def assemble_forensics_input(
     cash = latest.get("cash")
     ta = latest.get("total_assets")
     tl = latest.get("total_liabilities")
-    eq = latest.get("total_parent_equity")
+    eq = (
+        latest.get("total_parent_equity")
+        if latest.get("total_parent_equity") is not None
+        else latest.get("book_value")
+    )
 
-    st_loan = latest.get("short_loan")
+    st_loan = (
+        latest.get("short_loan")
+        if latest.get("short_loan") is not None
+        else latest.get("short_term_debt")
+    )
     ncl_1y = latest.get("noncurrent_liab_1year")
-    lt_loan = latest.get("long_loan")
+    lt_loan = (
+        latest.get("long_loan")
+        if latest.get("long_loan") is not None
+        else latest.get("long_term_debt")
+    )
     bonds = latest.get("bonds_payable")
 
     has_st_debt_field = (st_loan is not None) or (ncl_1y is not None)
@@ -529,8 +544,8 @@ def assemble_forensics_input(
     }
 
     # Automatic ST / negative-equity delisting redline detection
-    upper_name = name.upper().replace(" ", "")
-    if (not blind_name) and ("*ST" in upper_name or upper_name.startswith("ST") or "退" in upper_name):
+    clean_name = name.strip()
+    if (not blind_name) and (bool(_CN_ST_RE.search(clean_name)) or "退" in clean_name):
         signals["st_delist_risk_score"] = 90.0
     elif eq is not None and eq <= 0:
         signals["st_delist_risk_score"] = 85.0
@@ -571,7 +586,7 @@ def assemble_forensics_input(
         payload = merge_risk_monitor_signals(payload, risk_monitor_payload)
 
     if compute_trend and len(fs_rows) >= 5:
-        from engine.scoring import compute_fragility_score as _cfs
+        from equity_valuation_risk.forensics.engine.scoring import compute_fragility_score as _cfs
 
         _, cur_sc, _ = _cfs(payload)
         prev_q_dt = str(fs_rows[-2].get("date", ""))[:10]
@@ -607,8 +622,8 @@ def compute_historical_trajectory(
     preset: str = "standard",
 ) -> List[Dict[str, Any]]:
     """Replay forensics engine point-in-time across every reporting period in `bundle`."""
-    from engine.gate import build_forensics_gate
-    from engine.scoring import compute_fragility_score
+    from equity_valuation_risk.forensics.engine.gate import build_forensics_gate
+    from equity_valuation_risk.forensics.engine.scoring import compute_fragility_score
 
     rows = sorted(bundle.get("fs_rows") or [], key=lambda r: str(r.get("date", "")))
     dates = [str(r.get("date", ""))[:10] for r in rows if r.get("date")]

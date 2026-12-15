@@ -375,7 +375,8 @@ def calc_historical_valuation_anchor(
 
     net_income = model_financials.get("net_income")
     ebitda = model_financials.get("ebitda")
-    book_value = data.get("balance_sheet", {}).get("book_value") or data.get("balance_sheet", {}).get("shareholders_equity")
+    raw_bs = data.get("balance_sheet") or {}
+    book_value = raw_bs.get("book_value") or raw_bs.get("shareholders_equity") or model_balance_sheet.get("book_value")
     cash = float(model_balance_sheet.get("cash") or 0.0)
     debt = float(model_balance_sheet.get("debt") or 0.0)
     preferred = float(model_balance_sheet.get("preferred") or 0.0)
@@ -425,17 +426,32 @@ def calc_historical_valuation_anchor(
             if px is not None and px > 0:
                 entry[f"implied_price_{q}"] = round(px, 2)
 
-        if entry["implied_price_p25"]:
-            all_lows.append(entry["implied_price_p25"])
-        if entry["implied_price_p50"]:
-            all_mids.append(entry["implied_price_p50"])
-        if entry["implied_price_p75"]:
-            all_highs.append(entry["implied_price_p75"])
         return entry
 
     for key in ("pe_ttm", "pb", "ev_ebitda"):
         if isinstance(hist.get(key), dict):
             anchors[key] = _band_price_from_metric(key, hist[key])
+
+    # Fix v8: Exclude distorted pe_ttm (e.g. thin-margin trader p50 > 50 or p90 > 80) from composite anchor when another valid anchor exists
+    anchor_keys = [k for k in ("pe_ttm", "pb", "ev_ebitda") if isinstance(anchors.get(k), dict) and anchors[k].get("implied_price_p50")]
+    clean_keys = []
+    for k in anchor_keys:
+        if k == "pe_ttm":
+            h_pe = hist.get("pe_ttm") or {}
+            pe_p50 = h_pe.get("p50")
+            pe_p90 = h_pe.get("p90")
+            if (pe_p50 is not None and float(pe_p50) > 50.0) or (pe_p90 is not None and float(pe_p90) > 80.0):
+                continue
+        clean_keys.append(k)
+    use_keys = clean_keys if clean_keys else anchor_keys
+    for k in use_keys:
+        a = anchors[k]
+        if a.get("implied_price_p25"):
+            all_lows.append(a["implied_price_p25"])
+        if a.get("implied_price_p50"):
+            all_mids.append(a["implied_price_p50"])
+        if a.get("implied_price_p75"):
+            all_highs.append(a["implied_price_p75"])
 
     if isinstance(hist.get("dividend_yield"), dict):
         anchors["dividend_yield"] = hist["dividend_yield"]
@@ -453,7 +469,13 @@ def calc_historical_valuation_anchor(
             regime = "历史高估 (>P75)"
 
     cross_check_warning = None
-    p90_prices = [a["implied_price_p90"] for a in anchors.values() if isinstance(a, dict) and a.get("implied_price_p90")]
+    raw_p90 = [
+        (k, a["implied_price_p90"], (hist.get(k) or {}).get("p90"))
+        for k, a in anchors.items()
+        if isinstance(a, dict) and a.get("implied_price_p90")
+    ]
+    filtered_p90 = [px for k, px, m_p90 in raw_p90 if not (k == "pe_ttm" and m_p90 is not None and float(m_p90) > 60.0)]
+    p90_prices = filtered_p90 if filtered_p90 else [px for _, px, _ in raw_p90]
     if dcf_target_price is not None and p90_prices:
         max_p90 = max(p90_prices)
         if dcf_target_price > max_p90 * 1.25:

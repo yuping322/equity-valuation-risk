@@ -12,11 +12,29 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
+
+_CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
+
+
+def _is_st_company(meta: Optional[Dict[str, Any]], market: Optional[Dict[str, Any]] = None) -> bool:
+    """Detect A-share ST/*ST risk warning names without false-matching English names like Starbucks."""
+    listing_mkt = ""
+    if isinstance(market, dict) and market.get("listing_market"):
+        listing_mkt = str(market.get("listing_market")).upper()
+    elif isinstance(meta, dict) and meta.get("listing_market"):
+        listing_mkt = str(meta.get("listing_market")).upper()
+    if listing_mkt and listing_mkt not in ("A", "CN", "SH", "SZ", "BJ"):
+        return False
+    comp_name = str((meta or {}).get("company") or "").strip()
+    if not comp_name:
+        return False
+    return bool(_CN_ST_NAME_RE.search(comp_name))
 
 
 @dataclass
@@ -478,8 +496,9 @@ def run_additional_qc(
     issues: Issues,
 ) -> None:
     peers = raw_comps.get("peers", []) if isinstance(raw_comps, dict) else []
-    if isinstance(peers, list) and peers and len(peers) < 5:
-        issues.add_warning("Peer set has fewer than 5 names; explain comparability limits.")
+    min_peer_th = int(raw_comps.get("min_peer_threshold", 5)) if isinstance(raw_comps, dict) else 5
+    if isinstance(peers, list) and peers and len(peers) < min_peer_th:
+        issues.add_warning(f"Peer set has fewer than {min_peer_th} names; explain comparability limits.")
 
     base_equity = (scenarios.get("base") or {}).get("equity_value")
     upside_equity = (scenarios.get("upside") or {}).get("equity_value")
@@ -543,7 +562,16 @@ def ev_to_equity(
     preferred = safe_float(balance_sheet.get("preferred"))
     minority = safe_float(balance_sheet.get("minority_interest"))
     non_op = safe_float(balance_sheet.get("non_operating_assets"))
-    return enterprise_value + cash + non_op - debt - preferred - minority
+    bv_raw = balance_sheet.get("book_value")
+    bv = safe_float(bv_raw) if bv_raw is not None else None
+    if bv is not None and bv <= 0.0 and minority < 0.0:
+        minority = 0.0
+    total_consolidated_eq = enterprise_value + cash + non_op - debt - preferred
+    if bv is not None and bv > 0.0 and minority > 0.0 and (minority / bv) >= 0.25:
+        total_bv = bv + minority
+        if total_consolidated_eq > total_bv:
+            minority = max(minority, total_consolidated_eq * (minority / total_bv))
+    return total_consolidated_eq - minority
 
 
 def build_projections(
@@ -793,9 +821,17 @@ def calc_comps(
                 return ev_to_equity(value, balance_sheet)
             return value
 
-        ev_p25 = p25 * metric_value
-        ev_p50 = p50 * metric_value
-        ev_p75 = p75 * metric_value
+        pb_adj = 1.0
+        if multiple_key.lower().replace("/", "_") in ("pb", "p_b"):
+            bv_chk = safe_float(balance_sheet.get("book_value")) or metric_value
+            ni_chk = safe_float(financials.get("net_income"))
+            if bv_chk > 0.0:
+                roe_chk = ni_chk / bv_chk
+                if roe_chk < 0.04:
+                    pb_adj = max(0.30, roe_chk / 0.08)
+        ev_p25 = p25 * pb_adj * metric_value
+        ev_p50 = p50 * pb_adj * metric_value
+        ev_p75 = p75 * pb_adj * metric_value
         eq_p25 = to_equity(ev_p25)
         eq_p50 = to_equity(ev_p50)
         eq_p75 = to_equity(ev_p75)
@@ -1652,6 +1688,8 @@ def main() -> int:
         "DCF Value / Diluted Share": safe_ratio(safe_float(dcf.get("equity_value")), diluted_shares) if diluted_shares else None,
     }
 
+    if _is_st_company(meta, market):
+        issues.add_warning("Target carries ST/*ST risk warning; standalone valuation assumes going-concern and must be gated by Forensics.")
     qc_status = determine_qc_status(issues)
     summary = {
         "meta": meta,
@@ -1800,9 +1838,14 @@ def run_valuation(
     dcf_equity_raw = dcf.get("equity_value")
     dcf_target_px = safe_ratio(safe_float(dcf_equity_raw), diluted_shares) if (diluted_shares and dcf_equity_raw is not None) else None
 
+    is_financials_model = bool(industry_output and industry_output.get("type") == "financials")
+    raw_mw = data.get("model_weights")
+    dcf_disabled_by_weights = isinstance(raw_mw, dict) and bool(raw_mw) and ("dcf" not in raw_mw)
+    dcf_px_for_cross_check = None if (is_financials_model or dcf_disabled_by_weights) else dcf_target_px
+
     # Compute historical anchor BEFORE blended target so non-positive DCF can degrade cleanly to Comps + Historical P50
     historical_anchor = calc_historical_valuation_anchor(
-        data, model_financials, model_balance_sheet, diluted_shares, dcf_target_price=dcf_target_px
+        data, model_financials, model_balance_sheet, diluted_shares, dcf_target_price=dcf_px_for_cross_check
     )
     if historical_anchor.get("cross_check_warning"):
         issues.warnings.append(historical_anchor["cross_check_warning"])
@@ -1843,8 +1886,22 @@ def run_valuation(
                 {"dcf": None, "comps": pos_comps, "industry": pos_industry},
             )
         elif pos_comps is not None and pos_hist is not None:
-            model_weights = {"comps": 0.6, "historical": 0.4}
-            weighted_equity = 0.6 * pos_comps + 0.4 * pos_hist
+            ni_check = safe_float(model_financials.get("net_income"))
+            comps_items_list = comps_output.get("items") or []
+            is_pb_only_comps = bool(comps_items_list) and all(
+                str(it.get("multiple", "")).lower() == "pb" for it in comps_items_list
+            )
+            bs_bv = safe_float(model_balance_sheet.get("book_value"))
+            bs_net_debt = safe_float(model_balance_sheet.get("debt")) - safe_float(model_balance_sheet.get("cash"))
+            is_heavy_leverage_distress = bool(bs_bv > 0.0 and bs_net_debt > bs_bv and pos_comps > 2.0 * pos_hist)
+            if (ni_check <= 0.0 and is_pb_only_comps) or is_heavy_leverage_distress:
+                model_weights = {"comps": 0.25, "historical": 0.75}
+                weighted_equity = 0.25 * pos_comps + 0.75 * pos_hist
+                reason = "Loss-making PB-only" if (ni_check <= 0.0 and is_pb_only_comps) else "Heavy-leverage negative-DCF"
+                issues.add_warning(f"{reason} fallback: shifted blend weights to 25% Comps / 75% Historical.")
+            else:
+                model_weights = {"comps": 0.6, "historical": 0.4}
+                weighted_equity = 0.6 * pos_comps + 0.4 * pos_hist
         elif pos_comps is not None:
             model_weights = {"comps": 1.0}
             weighted_equity = pos_comps
@@ -1870,8 +1927,43 @@ def run_valuation(
                 scenario_output[sk]["raw_equity_value"] = raw_eq
                 scenario_output[sk]["equity_value"] = max(0.0, safe_float(raw_eq)) if raw_eq is not None else 0.0
 
-    check_comps_markets(comps, market.get("listing_market") if isinstance(market, dict) else None, issues)
+    # Fix v8: Insolvent (negative book value) loss-making firms with no comps/historical/industry anchor must not emit positive DCF targets
+    raw_bv_val = model_balance_sheet.get("book_value")
+    if (
+        raw_bv_val is not None
+        and safe_float(raw_bv_val) <= 0.0
+        and pos_comps is None
+        and pos_hist is None
+        and pos_industry is None
+        and (safe_float(model_financials.get("net_income")) <= 0.0 or safe_float(model_financials.get("ebit")) <= 0.0)
+    ):
+        weighted_equity = 0.0
+        issues.add_error("Insolvent balance sheet (negative book value) with operating loss; equity value floored to 0.")
+
+    # Fix v9: ST loss-making distressed cap when DCF <= 0 (prevents penny-ST historical PB value traps)
+    is_st_target = _is_st_company(meta, market)
+    if (
+        is_st_target
+        and dcf_is_non_positive
+        and (safe_float(model_financials.get("net_income")) <= 0.0 or safe_float(model_financials.get("ebit")) <= 0.0)
+        and current_price is not None
+        and float(current_price) > 0.0
+        and diluted_shares > 0.0
+        and weighted_equity is not None
+    ):
+        cap_mult = 0.50 if float(current_price) < 1.5 else 0.85
+        max_distressed_eq = float(current_price) * diluted_shares * cap_mult
+        if float(weighted_equity) > max_distressed_eq:
+            weighted_equity = max_distressed_eq
+            issues.add_warning("ST loss-making distressed cap applied to prevent historical PB value-trap distortion.")
+
+    listing_market = market.get("listing_market") if isinstance(market, dict) else None
+    check_comps_markets(comps, listing_market, issues)
     market_outputs = compute_market_outputs(meta, model_shares, market, weighted_equity, issues)
+    if market_outputs.get("target_price") is None or (
+        market_outputs.get("current_price") is None and listing_market in ("A", "HK", "US")
+    ):
+        issues.add_error("Missing current market price or computed target price; valuation incomplete.")
 
     bridge = {
         "Enterprise Value": dcf.get("enterprise_value"),
@@ -1888,7 +1980,6 @@ def run_valuation(
     }
 
     # Fix 5 (v4): Skip FCFF Reverse DCF for financials (use dedicated NOT_APPLICABLE_FINANCIALS marker)
-    is_financials_model = bool(industry_output and industry_output.get("type") == "financials")
     if is_financials_model:
         reverse_dcf = {
             "status": "NOT_APPLICABLE_FINANCIALS",
@@ -1904,6 +1995,8 @@ def run_valuation(
         model_financials, model_balance_sheet, assumptions, diluted_shares, current_price, dcf, calc_dcf, Issues
     )
 
+    if is_st_target:
+        issues.add_warning("Target carries ST/*ST risk warning; standalone valuation assumes going-concern and must be gated by Forensics.")
     qc_status = determine_qc_status(issues)
     summary = {
         "meta": meta,

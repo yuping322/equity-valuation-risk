@@ -69,7 +69,7 @@ def build_forensics_gate(
         veto_reasons.append(f"multi_combo_resonance ({', '.join(combos)})")
     signals_raw = payload.get("signals") or {}
     spread_v = signals_raw.get("interest_yield_spread_pct")
-    if "cash_debt_paradox_combo" in combos and (
+    if "cash_debt_paradox_combo" in combos and score >= cfg["watch_score"] and (
         score >= cfg["reduce_score"]
         or (spread_v is not None and float(spread_v) >= 2.0)
         or float(points.get("ocf_ni_risk", 0.0)) >= 65.0
@@ -125,4 +125,5 @@ def build_forensics_gate(
         "missing_dimensions": details["missing_dimensions"],
         "data_source": payload.get("data_source", "manual_json"),
         "report_period": payload.get("report_period", ""),
+        "forensics_scope": "FINANCIAL_LIMITED" if details.get("sector_profile") == "FINANCIAL" else "FULL_INDUSTRIAL",
     }

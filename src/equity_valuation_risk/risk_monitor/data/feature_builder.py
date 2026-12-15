@@ -303,9 +303,15 @@ class FeatureBuilder:
         if not fs_rows:
             return
         latest = fs_rows[-1]
-        bs = latest.get("bs", {}) if isinstance(latest.get("bs"), dict) else latest
-        ps = latest.get("ps", {}) if isinstance(latest.get("ps"), dict) else latest
-        cf = latest.get("cf", {}) if isinstance(latest.get("cf"), dict) else latest
+
+        def _stmt_view(row: dict[str, Any], *names: str) -> dict[str, Any]:
+            q_node = row.get("q") if isinstance(row.get("q"), dict) else {}
+            for name in names:
+                if isinstance(q_node.get(name), dict):
+                    return q_node[name]
+                if isinstance(row.get(name), dict):
+                    return row[name]
+            return row
 
         def _extract(d: dict[str, Any], *keys: str) -> float | None:
             for k in keys:
@@ -316,12 +322,14 @@ class FeatureBuilder:
                     return float(val)
             return None
 
-        gw = _extract(bs, "gw", "bs.gw.t")
-        eq = _extract(bs, "eq_att_p", "bs.eq_att_p.t")
-        np_val = _extract(ps, "np_att_p", "ps.np_att_p.t")
-        np_ded = _extract(ps, "np_att_p_deduct", "ps.np_att_p_deduct.t")
-        rev = _extract(ps, "or", "ps.or.t")
-        ocf = _extract(cf, "ncf_from_oa", "cf.ncf_from_oa.t")
+        bs = _stmt_view(latest, "bs")
+        ps = _stmt_view(latest, "ps")
+        cf = _stmt_view(latest, "cfs", "cf")
+
+        gw = _extract(bs, "gw", "g", "q.bs.gw.t", "q.bs.g.t", "bs.gw.t")
+        eq = _extract(bs, "teatoshopc", "te", "tse", "eq_att_p", "q.bs.teatoshopc.t", "bs.eq_att_p.t")
+        np_val = _extract(ps, "npatoshopc", "np", "np_att_p", "q.ps.npatoshopc.t", "ps.np_att_p.t")
+        ocf = _extract(cf, "ncffoa", "oncf", "ncf_from_oa", "q.cfs.ncffoa.t", "cf.ncf_from_oa.t")
 
         if gw is not None and eq is not None and eq > 0:
             bundle.features["goodwill_to_equity"] = FeatureValue(
@@ -340,9 +348,9 @@ class FeatureBuilder:
         annuals = [r for r in fs_rows if str(r.get("date", ""))[5:10] == "12-31"] or fs_rows
         neg_years = 0
         for row in reversed(annuals):
-            rps = row.get("ps", {}) if isinstance(row.get("ps"), dict) else row
-            r_np = _extract(rps, "np_att_p", "ps.np_att_p.t")
-            r_ded = _extract(rps, "np_att_p_deduct", "ps.np_att_p_deduct.t")
+            rps = _stmt_view(row, "ps")
+            r_np = _extract(rps, "npatoshopc", "np", "np_att_p", "q.ps.npatoshopc.t", "ps.np_att_p.t")
+            r_ded = _extract(rps, "npadnrpatoshaopc", "np_att_p_deduct", "q.ps.npadnrpatoshaopc.t", "ps.np_att_p_deduct.t")
             candidates = [x for x in (r_np, r_ded) if x is not None]
             if candidates and min(candidates) < 0:
                 neg_years += 1
@@ -358,8 +366,8 @@ class FeatureBuilder:
             latest if not str(latest.get("date", "")) else None
         )
         if rev_source_row is not None:
-            rev_ps = rev_source_row.get("ps", {}) if isinstance(rev_source_row.get("ps"), dict) else rev_source_row
-            annual_rev = _extract(rev_ps, "or", "ps.or.t")
+            rev_ps = _stmt_view(rev_source_row, "ps")
+            annual_rev = _extract(rev_ps, "oi", "toi", "or", "q.ps.oi.t", "ps.or.t")
             if annual_rev is not None:
                 floor = bundle.security.revenue_delist_floor_cny
                 bundle.features["operating_revenue_below_threshold"] = FeatureValue(
@@ -371,10 +379,10 @@ class FeatureBuilder:
 
         # YoY profit growth from last 2 comparable periods
         if len(annuals) >= 2:
-            prev_ps = annuals[-2].get("ps", {}) if isinstance(annuals[-2].get("ps"), dict) else annuals[-2]
-            prev_np = _extract(prev_ps, "np_att_p", "ps.np_att_p.t")
-            curr_ps = annuals[-1].get("ps", {}) if isinstance(annuals[-1].get("ps"), dict) else annuals[-1]
-            curr_np = _extract(curr_ps, "np_att_p", "ps.np_att_p.t")
+            prev_ps = _stmt_view(annuals[-2], "ps")
+            prev_np = _extract(prev_ps, "npatoshopc", "np", "np_att_p", "q.ps.npatoshopc.t", "ps.np_att_p.t")
+            curr_ps = _stmt_view(annuals[-1], "ps")
+            curr_np = _extract(curr_ps, "npatoshopc", "np", "np_att_p", "q.ps.npatoshopc.t", "ps.np_att_p.t")
             if prev_np is not None and curr_np is not None and prev_np != 0:
                 bundle.features["profit_growth_yoy"] = FeatureValue(
                     value=round((curr_np - prev_np) / abs(prev_np), 4),
@@ -392,7 +400,12 @@ class FeatureBuilder:
         if not rows:
             return
         latest = rows[-1]
-        ratio = latest.get("accumulatedPledgeRatioOfControllingShareholder") or latest.get("pledgeRatio")
+        ratio = (
+            latest.get("accumulatedPledgeRatioOfControllingShareholder")
+            or latest.get("accumulatedPledgePercentageOfTotalEquity")
+            or latest.get("pledgePercentageOfTotalEquity")
+            or latest.get("pledgeRatio")
+        )
         if ratio is not None:
             bundle.features["pledge_ratio_controller"] = FeatureValue(
                 value=float(ratio), as_of=str(latest.get("date", bundle.as_of_date))[:10], source="lixinger:pledge", quality="ok"

@@ -299,9 +299,48 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
     is_cyclical = _is_cyclical_industry(industry_name)
     modeling_notes: List[str] = []
 
+    # Detect one-off non-recurring gain / licensing windfall distortion:
+    # (a) EBIT > 85% or NI > 80% of revenue, OR (b) sudden >25pct EBIT margin spike above 40% vs prior historical median
+    latest_dt_str = str(latest_bs.get("date") or "")
+    prior_hist_margins = (
+        hist_margins[:-1]
+        if (latest_dt_str.endswith("12-31") and len(hist_margins) >= 2)
+        else hist_margins
+    )
+    prior_med_margin = (
+        statistics.median(prior_hist_margins)
+        if prior_hist_margins
+        else hist_med_margin
+    )
+    clean_hist_margins = [m for m in prior_hist_margins if 0.0 < m < 0.50] or [
+        m for m in hist_margins if 0.0 < m < 0.50
+    ]
+    non_recurring_distorted = bool(
+        rev_m and rev_m > 0 and (
+            (ebit_m is not None and ebit_m > rev_m * 0.85)
+            or (ni_m is not None and ni_m > rev_m * 0.80)
+            or (
+                ltm_margin is not None
+                and ltm_margin > 0.40
+                and len(prior_hist_margins) >= 1
+                and (ltm_margin - prior_med_margin) > 0.25
+            )
+        )
+    )
+    if non_recurring_distorted:
+        ref_m = statistics.median(clean_hist_margins) if clean_hist_margins else 0.10
+        safe_hist_m = max(0.01, min(0.25, ref_m))
+        modeling_notes.append(
+            f"检测到 LTM 营业利润/净利润异常高于营收（疑似大额非经常性损益），"
+            f"DCF 利润率与 PE 可比基数已回退至历史稳态中枢（{safe_hist_m*100:.1f}%）。"
+        )
+
     # Build 5-year margin trajectory (`m_schedule`) and growth (`g_schedule`)
     tg = 0.025
-    if (not is_cyclical) and ltm_margin is not None and ltm_margin > 0.05 and hist_med_margin < ltm_margin - 0.08:
+    if non_recurring_distorted:
+        m_schedule = [round(safe_hist_m, 4)] * 5
+        hist_cagr = max(-0.05, min(0.10, hist_cagr))
+    elif (not is_cyclical) and ltm_margin is not None and ltm_margin > 0.05 and hist_med_margin < ltm_margin - 0.08:
         # Profitability breakout / turnaround (e.g., AI chips, innovative biotech crossing into profit)
         yr1_margin = max(0.05, min(0.55, 0.70 * ltm_margin + 0.30 * max(0.05, hist_med_margin)))
         yr5_margin = max(0.08, min(0.50, 0.80 * ltm_margin + 0.20 * max(0.08, hist_med_margin)))
@@ -311,30 +350,42 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             f"预测利润率锚定 LTM 水平（{yr1_margin*100:.1f}% -> {yr5_margin*100:.1f}%）而非历史早期亏损中位数。"
         )
     elif ltm_margin is not None and ltm_margin < 0.0:
-        # Currently loss-making (distressed / cyclical trough): do NOT extrapolate historical boom margin from Year 1!
-        yr1_margin = max(-0.06, ltm_margin * 0.45)
-        target_recovery = max(0.01, min(0.10, hist_med_margin * 0.55)) if hist_med_margin > 0.02 else 0.02
-        m_schedule = [round(yr1_margin + (target_recovery - yr1_margin) * (i / 4.0), 4) for i in range(5)]
-        # Also constrain revenue growth during active loss/downturn
-        hist_cagr = min(hist_cagr, 0.05)
-        modeling_notes.append(
-            f"检测到当前 LTM 经营亏损（EBIT Margin {ltm_margin*100:.1f}%），避免直接套用历史高点中位数（{hist_med_margin*100:.1f}%），"
-            f"采用渐进修复路径（{yr1_margin*100:.1f}% -> {target_recovery*100:.1f}%）并收紧增速上限。"
-        )
+        # Currently loss-making (distressed / cyclical trough): distinguish cyclical trough vs structural distress
+        is_agri_cyc = is_cyclical or any(k in (industry_name or "") for k in ("养殖", "畜禽", "牧业", "农业", "猪肉"))
+        if is_agri_cyc and hist_med_margin >= 0.08:
+            yr1_margin = max(-0.02, ltm_margin * 0.25)
+            target_recovery = min(0.16, max(0.06, hist_med_margin * 0.80))
+            m_schedule = [round(yr1_margin + (target_recovery - yr1_margin) * (i / 4.0), 4) for i in range(5)]
+            hist_cagr = min(hist_cagr, 0.08)
+            modeling_notes.append(
+                f"检测到强周期/养殖低谷亏损（LTM {ltm_margin*100:.1f}%，5Y中位数 {hist_med_margin*100:.1f}%），"
+                f"采用跨周期均值回归路径（{yr1_margin*100:.1f}% -> {target_recovery*100:.1f}%）。"
+            )
+        else:
+            yr1_margin = max(-0.06, ltm_margin * 0.45)
+            target_recovery = max(0.01, min(0.10, hist_med_margin * 0.55)) if hist_med_margin > 0.02 else 0.02
+            m_schedule = [round(yr1_margin + (target_recovery - yr1_margin) * (i / 4.0), 4) for i in range(5)]
+            hist_cagr = min(hist_cagr, 0.05)
+            modeling_notes.append(
+                f"检测到当前 LTM 经营亏损（EBIT Margin {ltm_margin*100:.1f}%），避免直接套用历史高点中位数（{hist_med_margin*100:.1f}%），"
+                f"采用渐进修复路径（{yr1_margin*100:.1f}% -> {target_recovery*100:.1f}%）并收紧增速上限。"
+            )
     elif is_cyclical:
-        # Cyclical mean-reversion: fade cyclical peak LTM margin back down toward mid-cycle median (capped at 18%)
-        mid_cycle = max(0.03, min(0.18, hist_med_margin))
+        # Cyclical mean-reversion: tighten shipping cap (10%) to avoid COVID freight super-cycle distortion
+        is_shipping = any(k in (industry_name or "") for k in ("航运", "海运", "远洋"))
+        cyc_cap = 0.10 if is_shipping else 0.18
+        mid_cycle = max(0.005, min(cyc_cap, hist_med_margin))
         cur_m = ltm_margin if ltm_margin is not None else mid_cycle
-        yr1_margin = max(0.02, min(0.24, 0.45 * cur_m + 0.55 * mid_cycle))
+        yr1_margin = max(0.005, min(cyc_cap + 0.04, 0.45 * cur_m + 0.55 * mid_cycle))
         m_schedule = [round(yr1_margin + (mid_cycle - yr1_margin) * (i / 4.0), 4) for i in range(5)]
-        hist_cagr = max(-0.03, min(0.10, hist_cagr))
+        hist_cagr = max(-0.03, min(0.08 if is_shipping else 0.10, hist_cagr))
         modeling_notes.append(
             f"强周期/航运/资源行业利润率均值回归（LTM {cur_m*100:.1f}% -> 稳态中枢 {mid_cycle*100:.1f}%）。"
         )
     else:
-        # Normal steady business: blend LTM (40%) and 5Y median (60%) for responsiveness without over-reacting
+        # Normal steady business: blend LTM (40%) and 5Y median (60%), preserving thin-margin traders (>0.2%)
         blended = (0.40 * ltm_margin + 0.60 * hist_med_margin) if ltm_margin is not None else hist_med_margin
-        base_margin = max(0.02, min(0.65, blended))
+        base_margin = max(0.002, min(0.65, blended))
         m_schedule = [round(base_margin, 4)] * 5
 
     # Dampen historical CAGR if recent annual growth turned sharply negative
@@ -427,9 +478,12 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
     total_debt_m = debt_m + lease_m
     raw_debt_w = (total_debt_m / (total_debt_m + market_cap_m)) if (total_debt_m + market_cap_m) > 0 else 0.15
     target_debt_weight = round(min(0.35, max(0.0, raw_debt_w)), 4)
+    # Fix v8: Leverage beta uplift (Hamada effect) so heavily levered firms (e.g. construction/infra) do not get artificially low WACC
+    if industry_model_type != "financials" and raw_debt_w > 0.45:
+        beta = round(min(1.55, beta * (1.0 + 0.70 * (raw_debt_w - 0.45))), 3)
 
     # Dynamic credit spread: penalize high leverage & loss-making distressed companies
-    credit_spread = 0.015 + (0.025 * max(0.0, raw_debt_w - 0.30))
+    credit_spread = 0.015 + (0.030 * max(0.0, raw_debt_w - 0.30))
     if ebit_m is not None and ebit_m <= 0:
         credit_spread += 0.020
     cost_of_debt = round(min(0.10, rf + credit_spread), 4)
@@ -450,8 +504,10 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
         med_roe = statistics.median(hist_roes) if hist_roes else (ltm_roe or 0.10)
         base_roe = (0.5 * ltm_roe + 0.5 * med_roe) if ltm_roe is not None else med_roe
         base_roe = max(0.04, min(0.22, base_roe))
-        # Fade ROE gently toward long-term equilibrium (cost_of_equity * 1.05 or base_roe)
-        term_roe = max(0.05, min(base_roe, 0.7 * base_roe + 0.3 * cost_of_equity))
+        is_bank_sub = any(k in (industry_name or "").lower() for k in ("银行", "bank"))
+        fin_ke = round(max(cost_of_equity, 0.105 if is_bank_sub else 0.095), 4)
+        # Fade ROE gently toward long-term equilibrium
+        term_roe = max(0.05, min(base_roe, 0.7 * base_roe + 0.3 * fin_ke))
         roe_series = [round(base_roe + (term_roe - base_roe) * (i / 4.0), 4) for i in range(5)]
         pb_mult = comps_multiples.get("pb") or {"p25": 0.60, "median": 0.90, "p75": 1.30}
         industry_model_payload = {
@@ -460,7 +516,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
                 "book_value": bv_m,
                 "net_income": ni_m,
                 "roe": roe_series,
-                "cost_of_equity": cost_of_equity,
+                "cost_of_equity": fin_ke,
                 "payout_ratio": 0.35,
                 "projection_years": 5,
                 "pb_multiple": pb_mult,
@@ -471,8 +527,8 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
         # For financials, avoid polluting comps with PS multiple
         comps_multiples.pop("ps", None)
 
-    # For loss-making companies, drop PE from comps_multiples so negative NI isn't multiplied by positive PE
-    if ni_m is not None and ni_m <= 0:
+    # For loss-making or one-off non-recurring gain distorted companies, drop PE from comps_multiples
+    if (ni_m is not None and ni_m <= 0) or non_recurring_distorted:
         comps_multiples.pop("pe", None)
 
     payload: Dict[str, Any] = {
@@ -536,7 +592,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
         "assumptions": {
             "projection_years": 5,
             "tax_rate": eff_tax,
-            "terminal_growth": tg,
+            "terminal_growth": round(min(tg, max(0.012, (cost_of_equity * (1.0 - target_debt_weight) + cost_of_debt * (1.0 - eff_tax) * target_debt_weight) - 0.040)), 4),
             "revenue_growth": g_schedule,
             "ebit_margin": m_schedule,
             "da_pct_revenue": round(da_m / rev_m, 4) if (da_m and rev_m and rev_m > 0) else 0.04,
@@ -555,6 +611,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
         },
         "comps": {
             "peers": peers_list,
+            "min_peer_threshold": 3 if ("保险" in (industry_name or "") or "insurance" in (industry_name or "").lower()) else 5,
             "metrics": {
                 "net_income": ni_m,
                 "book_value": bv_m,
@@ -571,7 +628,15 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             },
             "downside": {
                 "revenue_growth": [round(g - 0.03, 4) for g in g_schedule],
-                "ebit_margin": [round(max(0.01, m - 0.02), 4) for m in m_schedule],
+                "ebit_margin": [
+                    round(
+                        (m - 0.02)
+                        if m >= 0.03
+                        else (max(0.0005, m * 0.60) if m > 0.0 else max(-0.80, m - 0.02)),
+                        4,
+                    )
+                    for m in m_schedule
+                ],
             },
         },
     }

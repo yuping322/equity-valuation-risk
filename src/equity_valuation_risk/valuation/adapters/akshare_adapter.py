@@ -23,7 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import date, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 import requests
 
@@ -43,6 +43,19 @@ def _to_float(v: Any) -> Optional[float]:
         return None if (f != f) else f
     except (TypeError, ValueError):
         return None
+
+
+def _normalize_cn_code(symbol: str) -> Tuple[str, str]:
+    """Normalize A-share ticker ('600519', '600519.SH', 'BJ920156', 'sh600519') -> (6-digit code, upper exchange prefix)."""
+    s = str(symbol).strip().upper()
+    if "." in s:
+        code = s.split(".")[0].strip()
+    elif s.startswith(("SH", "SZ", "BJ")) and len(s) >= 8:
+        code = s[2:].strip()
+    else:
+        code = s
+    prefix = "BJ" if code.startswith(("4", "8", "920")) else ("SH" if code.startswith(("6", "9")) else "SZ")
+    return code, prefix
 
 
 class AkShareAdapter:
@@ -91,14 +104,11 @@ class AkShareAdapter:
         session = self._make_session()
         out: Dict[str, Dict[str, Any]] = {}
         today_str = date.today().isoformat()
-        clean_codes = [s.split(".")[0].strip() for s in symbols if s]
+        normalized = [_normalize_cn_code(s) for s in symbols if s]
 
-        for i in range(0, len(clean_codes), 50):
-            batch = clean_codes[i : i + 50]
-            q_syms = [
-                f"{'sh' if c.startswith(('6', '9')) else ('bj' if c.startswith(('4', '8')) else 'sz')}{c}"
-                for c in batch
-            ]
+        for i in range(0, len(normalized), 50):
+            batch = normalized[i : i + 50]
+            q_syms = [f"{prefix.lower()}{code}" for code, prefix in batch]
             url = f"https://qt.gtimg.cn/q={','.join(q_syms)}"
             for attempt in range(self.retries):
                 try:
@@ -141,7 +151,7 @@ class AkShareAdapter:
                     if attempt == self.retries - 1:
                         raise
                     time.sleep(0.5 * (attempt + 1))
-            if i + 50 < len(clean_codes):
+            if i + 50 < len(normalized):
                 time.sleep(0.2)
         return out
 
@@ -189,7 +199,7 @@ class AkShareAdapter:
         lookback_years: int = 5,
     ) -> Tuple[List[Dict[str, Any]], str]:
         """Fetch latest (lookback_years*4 + 4) quarters of 3 statements from EastMoney."""
-        prefix = "SH" if code.startswith(("6", "9")) else ("BJ" if code.startswith(("4", "8")) else "SZ")
+        code, prefix = _normalize_cn_code(code)
         secucode = f"{code}.{prefix}"
         em_code = f"{prefix}{code}"
         page_size = max(12, min(32, lookback_years * 4 + 4))
@@ -350,9 +360,8 @@ class AkShareAdapter:
         months: int = 65,
     ) -> List[Tuple[str, float]]:
         """Fetch ~5Y monthly forward-adjusted closes from Tencent kline API."""
-        code = symbol.split(".")[0].strip()
-        mkt_prefix = "sh" if code.startswith(("6", "9")) else ("bj" if code.startswith(("4", "8")) else "sz")
-        qt_code = f"{mkt_prefix}{code}"
+        code, prefix = _normalize_cn_code(symbol)
+        qt_code = f"{prefix.lower()}{code}"
         urls = [
             f"https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param={qt_code},month,,,{months},qfq",
             f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={qt_code},month,,,{months},qfq",
@@ -432,7 +441,7 @@ class AkShareAdapter:
                 last["pb"] = round(float(quote_pb), 2)
         return hist
 
-    _ind_codes_cache: Dict[str, List[str]] = {}
+    _ind_codes_cache: ClassVar[Dict[str, List[str]]] = {}
     _PEER_CACHE_DIR = valuation_peers_cache_dir()
 
     @staticmethod
@@ -527,6 +536,26 @@ class AkShareAdapter:
                 "建筑-基础建设-路桥建设",
                 "建筑-基础建设-水利建设",
             ],
+            "交运设备-铁路设备": [
+                "机械设备-专用设备-工程机械",
+                "机械设备-通用设备-其他通用设备",
+            ],
+            "国防与装备-船舶与海洋装备": [
+                "国防与装备-航空航天装备-航空装备",
+                "机械设备-专用设备-工程机械",
+            ],
+            "交通运输-公路铁路": [
+                "交通运输-公路铁路-高速公路",
+                "交通运输-航运港口-港口",
+            ],
+            "文化传媒-体育": [
+                "文化传媒-文化娱乐-影视动漫",
+                "文化传媒-广告营销-营销服务",
+            ],
+            "农林牧渔-渔业": [
+                "农林牧渔-养殖业-畜禽养殖",
+                "食品饮料-食品-食品综合",
+            ],
         }
         l2_key = "-".join(parts[:2]) if len(parts) >= 2 else ""
         query_industries: List[str] = [industry_name]
@@ -557,7 +586,7 @@ class AkShareAdapter:
                 nm = str(r.get("SECURITY_NAME_ABBR") or "").strip()
                 if (
                     len(sc) == 6
-                    and sc.startswith(("60", "00", "30", "68"))
+                    and sc.startswith(("60", "00", "30", "68", "920", "83", "87", "88", "43"))
                     and sc not in seen
                     and "ST" not in nm.upper()
                     and "退" not in nm
@@ -583,14 +612,14 @@ class AkShareAdapter:
         symbol: str,
         industry_name: str,
         max_peers: int = 8,
-        min_peers: int = 3,
+        min_peers: int = 5,
         target_mv_yi: Optional[float] = None,
     ) -> List[Dict[str, Any]]:
         """
         Auto-fetch 4-8 active A-share peers in the same sub-industry with size-band filtering
         (0.2x-5.0x market cap) and financials anti-software filtering.
         """
-        code = symbol.split(".")[0].strip()
+        code, _ = _normalize_cn_code(symbol)
         if not industry_name:
             return []
         cand_codes = [c for c in self._lookup_industry_codes_cached(session, industry_name, max_codes=60) if c != code]
@@ -632,12 +661,11 @@ class AkShareAdapter:
         auto_peers: bool = False,
         include_history: bool = True,
     ) -> Dict[str, Any]:
-        code = symbol.split(".")[0].strip()
         mkt = market.upper()
         if mkt != "CN":
             raise RuntimeError("AkShare fallback currently supports CN A-shares; configure LIXINGER_TOKEN for HK/US.")
 
-        prefix = "SH" if code.startswith(("6", "9")) else ("BJ" if code.startswith(("4", "8")) else "SZ")
+        code, prefix = _normalize_cn_code(symbol)
         em_code = f"{prefix}{code}"
         fetch_warnings: List[str] = []
 

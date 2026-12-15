@@ -6,10 +6,7 @@ Supports A-share (CN) and HK companies via https://open.lixinger.com/api/.
 
 from __future__ import annotations
 
-import configparser
-import os
 from datetime import date, timedelta
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -17,6 +14,7 @@ import requests
 from equity_valuation_risk.common.lixinger_client import API_BASE, resolve_lixinger_token
 
 USER_AGENT = "Mozilla/5.0 (compatible; Google-Agent; +https://developers.google.com/crawling/docs/crawlers-fetchers/google-agent)"
+_ALLOWED_FS_TYPES = {"non_financial", "bank", "insurance", "securities", "other_financial"}
 
 
 class LixingerAdapter:
@@ -58,6 +56,8 @@ class LixingerAdapter:
         # 1. Company profile
         profile_rows = self.post(f"{prefix}/company", {"stockCodes": [code]})
         profile = profile_rows[0] if profile_rows else {"stockCode": code, "name": code}
+        raw_fs_type = str(profile.get("fsType") or "non_financial").strip().lower()
+        fs_type = raw_fs_type if raw_fs_type in _ALLOWED_FS_TYPES else "non_financial"
 
         # 2. Latest candlestick (price)
         candles = self.post(
@@ -70,7 +70,7 @@ class LixingerAdapter:
         # 3. Historical fundamental metrics (5Y) for PE/PB/PS/DY percentiles & market cap
         fund_metrics = ["pe_ttm", "pb", "ps_ttm", "dyr", "mc", "sp"]
         fund_rows = self.post(
-            f"{prefix}/company/fundamental/non_financial",
+            f"{prefix}/company/fundamental/{fs_type}",
             {"stockCodes": [code], "startDate": start_5y, "endDate": today_s, "metricsList": fund_metrics},
         )
         fund_rows.sort(key=lambda r: r.get("date", ""))
@@ -78,13 +78,13 @@ class LixingerAdapter:
         # 4. Financial statements (5Y) - income, balance sheet, cash flow
         fs_metrics = [
             "q.ps.oi.t", "q.ps.oc.t", "q.ps.op.t", "q.ps.np.t", "q.ps.npatoshopc.t", "q.ps.it.t",
-            "q.bs.c_and_ce.t", "q.bs.st_b.t", "q.bs.lt_b.t", "q.bs.bp.t", "q.bs.ll.t",
+            "q.bs.c_and_ce.t", "q.bs.st_b.t", "q.bs.ncl_w1y.t", "q.bs.lt_b.t", "q.bs.bp.t", "q.bs.ll.t",
             "q.bs.ta.t", "q.bs.tl.t", "q.bs.te.t", "q.bs.teatoshopc.t", "q.bs.mi.t",
             "q.bs.ar.t", "q.bs.inv.t", "q.bs.ap.t", "q.bs.gw.t", "q.bs.lt_ei.t",
             "q.cfs.ncffoa.t", "q.cfs.cpfa_ia_and_ol_ta.t", "q.cfs.da.t",
         ]
         fs_rows = self.post(
-            f"{prefix}/company/fs/non_financial",
+            f"{prefix}/company/fs/{fs_type}",
             {"stockCodes": [code], "startDate": start_5y, "endDate": today_s, "metricsList": fs_metrics},
         )
         fs_rows.sort(key=lambda r: r.get("date", ""))
@@ -110,7 +110,7 @@ class LixingerAdapter:
                         ][:15]
                         if peer_codes:
                             peer_funds = self.post(
-                                "cn/company/fundamental/non_financial",
+                                f"cn/company/fundamental/{fs_type}",
                                 {"stockCodes": peer_codes, "date": latest_candle.get("date", today_s), "metricsList": ["pe_ttm", "pb", "ps_ttm", "mc"]},
                             )
                             # Pick up to 8 closest by market cap

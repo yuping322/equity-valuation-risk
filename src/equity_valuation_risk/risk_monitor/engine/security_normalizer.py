@@ -47,7 +47,7 @@ def _infer_exchange_and_board(code: str, explicit_ex: str | None) -> tuple[str, 
         return "SH", "STAR"
     if code.startswith(("600", "601", "603", "605")):
         return "SH", "MAIN"
-    if code.startswith(("300", "301")):
+    if code.startswith(("300", "301", "302")):
         return "SZ", "CHINEXT"
     if code.startswith(("000", "001", "002", "003")):
         return "SZ", "MAIN"

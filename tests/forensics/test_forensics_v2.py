@@ -345,3 +345,112 @@ def test_cli_end_to_end_json(tmp_path: Path):
     assert "[OK]" in res.stdout
     for fn in ("red_flag_graph.json", "fragility_scorecard.json", "90d_monitor_plan.json", "forensics_gate.json"):
         assert (tmp_path / "forensics" / fn).exists()
+
+
+def test_financial_fetcher_trend_and_trajectory_imports():
+    """Regression: assemble_forensics_input(compute_trend=True) with >=5 quarters and compute_historical_trajectory must not fail with unqualified imports."""
+    from equity_valuation_risk.forensics.adapters.financial_fetcher import (
+        assemble_forensics_input,
+        compute_historical_trajectory,
+    )
+
+    fs_rows = []
+    for idx, dt in enumerate([
+        "2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31",
+        "2026-03-31", "2026-06-30", "2026-09-30",
+    ]):
+        fs_rows.append({
+            "date": dt,
+            "revenue": 1000.0 + idx * 50.0,
+            "net_income": 120.0 + idx * 5.0,
+            "operating_cash_flow": 130.0 + idx * 5.0,
+            "cash": 500.0,
+            "short_term_debt": 100.0,
+            "long_term_debt": 100.0,
+            "total_assets": 2000.0,
+            "total_liabilities": 800.0,
+            "book_value": 1200.0,
+            "receivables": 120.0,
+            "inventory": 150.0,
+            "other_receivables": 20.0,
+            "goodwill": 30.0,
+        })
+    bundle = {
+        "symbol": "600519.SH",
+        "name": "测试龙头",
+        "industry_name": "食品饮料-白酒",
+        "provider": "unit_test",
+        "fs_rows": fs_rows,
+    }
+    payload = assemble_forensics_input(bundle, as_of_date="2026-12-14", compute_trend=True)
+    assert "trend" in payload
+    assert payload["trend"]["fragility_trend"] in {"improving", "stable", "volatile", "deteriorating"}
+    # Alias fallback must populate cash_to_short_debt & goodwill_to_equity_pct from short_term_debt / book_value
+    assert payload["signals"]["cash_to_short_debt"] == pytest.approx(5.0)
+    assert payload["signals"]["goodwill_to_equity_pct"] == pytest.approx(2.5)
+    traj = compute_historical_trajectory(bundle)
+    assert len(traj) >= 2
+
+
+def test_v9_forensics_schema_alignment_and_strict_smallcap():
+    """Verify forensics-gate schema accepts AIRLINE_LEASE & forensics_scope, English 'St' names are not ST, and strict_smallcap honors watch_score."""
+    import json
+    from pathlib import Path
+
+    from equity_valuation_risk.forensics.adapters.financial_fetcher import (
+        assemble_forensics_input,
+    )
+    from equity_valuation_risk.forensics.engine.gate import build_forensics_gate
+    from equity_valuation_risk.forensics.engine.scoring import compute_fragility_score
+
+    schema_path = (
+        Path(__file__).resolve().parents[2]
+        / "src/equity_valuation_risk/forensics/contracts/forensics-gate.schema.json"
+    )
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    assert "AIRLINE_LEASE" in schema["properties"]["sector_profile"]["enum"]
+    assert "forensics_scope" in schema["properties"]
+
+    # Financial stock emits FINANCIAL_LIMITED and financial_rev_drop_risk
+    fin_payload = {
+        "symbol": "600036.SH",
+        "name": "招商银行",
+        "industry_name": "金融-银行-股份制银行",
+        "signals": {"net_income_ltm": 150e9, "revenue_growth_yoy_pct": -22.5},
+    }
+    pts, sc, det = compute_fragility_score(fin_payload)
+    gate = build_forensics_gate(fin_payload, sc, det)
+    assert gate["forensics_scope"] == "FINANCIAL_LIMITED"
+    assert pts["financial_rev_drop_risk"] == pytest.approx(50.0)
+
+    # English name starting with "St" must NOT trigger st_delist_risk_score=90
+    eng_bundle = {
+        "symbol": "600519.SH",
+        "name": "Standard Tech",
+        "industry_name": "计算机",
+        "provider": "unit_test",
+        "fs_rows": [{"date": "2025-12-31", "revenue": 1000.0, "net_income": 100.0, "book_value": 500.0}],
+    }
+    eng_payload = assemble_forensics_input(eng_bundle, as_of_date="2026-12-14", compute_trend=False)
+    assert eng_payload["signals"]["st_delist_risk_score"] == 0.0
+
+    # strict_smallcap uses watch_score (32.0) for cash_debt_paradox_combo VETO
+    paradox_payload = {
+        "symbol": "300999.SZ",
+        "name": "小盘测试",
+        "industry_name": "电子",
+        "signals": {"interest_yield_spread_pct": 3.0},
+    }
+    fake_details = {
+        "sector_profile": "STANDARD",
+        "point_scores": {"cash_debt_paradox_risk": 60.0},
+        "combo_triggers": ["cash_debt_paradox_combo"],
+        "subscores": {"FQ": 20.0, "BS": 50.0},
+        "confidence": 0.9,
+        "missing_dimensions": [],
+    }
+    g_std = build_forensics_gate(paradox_payload, 35.0, fake_details, preset="standard")
+    g_strict = build_forensics_gate(paradox_payload, 35.0, fake_details, preset="strict_smallcap")
+    assert g_std["gate_action"] == "REDUCE"
+    assert g_strict["gate_action"] == "VETO"
+

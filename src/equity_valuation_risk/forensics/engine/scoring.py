@@ -220,6 +220,9 @@ def compute_point_scores(
             points["financial_loss_risk"] = 80.0 if ni_ltm <= 0 else 0.0
             weights["financial_loss_risk"] = 1.2
             dims["financial_loss_risk"] = "FQ"
+        rev_yoy_fin = _num(s, "revenue_growth_yoy_pct")
+        if rev_yoy_fin is not None:
+            _add_signal("financial_rev_drop_risk", -rev_yoy_fin, 10.0, 35.0, 0.9, "FQ")
         _add_signal("goodwill_risk", _num(s, "goodwill_to_equity_pct"), 15.0, 45.0, 0.9, "BS")
         _add_signal("other_rece_risk", _num(s, "other_receivables_to_assets_pct"), 3.0, 12.0, 0.8, "BS")
     else:

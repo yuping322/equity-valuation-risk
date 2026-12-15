@@ -22,8 +22,8 @@ def _pit_filter(records: list[dict[str, Any]], as_of_date: str) -> list[dict[str
         pit_dt = (
             rec.get("announcementDate")
             or rec.get("declarationDate")
-            or rec.get("date")
             or rec.get("reportDate")
+            or rec.get("date")
             or ""
         )
         pit_str = str(pit_dt)[:10]
@@ -178,12 +178,12 @@ class LixingerAdapter:
                         "startDate": start_dt.strftime("%Y-%m-%d"),
                         "endDate": as_of_date,
                         "metricsList": [
-                            "bs.gw.t",        # 商誉
-                            "bs.eq_att_p.t",  # 归母净资产
-                            "ps.np_att_p.t",  # 归母净利润
-                            "ps.np_att_p_deduct.t",  # 扣非归母净利润
-                            "ps.or.t",        # 营业收入
-                            "cf.ncf_from_oa.t",  # 经营活动现金流净额
+                            "q.bs.gw.t",                # 商誉
+                            "q.bs.teatoshopc.t",        # 归母净资产
+                            "q.ps.npatoshopc.t",        # 归母净利润
+                            "q.ps.npadnrpatoshaopc.t",  # 扣非归母净利润
+                            "q.ps.oi.t",                # 营业收入
+                            "q.cfs.ncffoa.t",           # 经营活动现金流净额
                         ],
                     },
                     ttl_seconds=86400,

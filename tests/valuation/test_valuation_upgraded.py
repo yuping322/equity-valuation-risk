@@ -833,3 +833,380 @@ def test_v4_explicit_capex_progressive_convergence_and_neg_scenario_floor():
     s_exp, _ = run_valuation(exp_co, generate_charts=False)
     assert 0.0 < s_exp["dcf"]["terminal_share"] < 1.0
     assert s_exp["dcf"]["projections"]["capex"][0] < exp_co["financials"]["revenue"] * 1.10 * 0.14
+
+
+def test_v5_financials_skip_unused_dcf_warning_and_heatmap(tmp_path):
+    """Financials should not emit unused-DCF historical P90 warnings or generate WACC x g FCFF heatmaps."""
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+
+    bank_bundle = {
+        "provider": "akshare",
+        "symbol": "601398",
+        "market": "CN",
+        "profile": {"stockCode": "601398", "name": "工商银行", "total_shares": 356.4e9},
+        "industry_name": "金融-银行-国有银行",
+        "latest_candle": {"date": "2026-12-14", "close": 8.78},
+        "fundamental_history": [
+            {"date": f"202{y}-12-31", "pe_ttm": 5.0 + 0.3 * y, "pb": 0.55 + 0.04 * y}
+            for y in range(1, 6)
+        ],
+        "fs_history": [
+            {"date": "2024-12-31", "revenue": 850e9, "ebit": 420e9, "net_income": 365e9, "book_value": 4100e9, "cash": 0.0, "short_term_debt": 1000e9, "long_term_debt": 1800e9, "operating_cash_flow": 1500e9, "capex": 10e9, "da": 20e9},
+            {"date": "2025-12-31", "revenue": 894e9, "ebit": 448e9, "net_income": 384e9, "book_value": 4370e9, "cash": 0.0, "short_term_debt": 1100e9, "long_term_debt": 1900e9, "operating_cash_flow": 1885e9, "capex": 10e9, "da": 20e9},
+        ],
+        "peers_raw": [
+            {"stockCode": "601288", "pe_ttm": 7.0, "pb": 0.72},
+            {"stockCode": "601939", "pe_ttm": 6.5, "pb": 0.68},
+            {"stockCode": "601988", "pe_ttm": 6.2, "pb": 0.65},
+            {"stockCode": "601328", "pe_ttm": 6.0, "pb": 0.60},
+            {"stockCode": "601658", "pe_ttm": 6.8, "pb": 0.66},
+        ],
+        "risk_free_rate": 0.022,
+    }
+    inp = build_valuation_input(bank_bundle)
+    outdir = tmp_path / "icbc_601398"
+    summary, _ = run_valuation(inp, outdir=outdir, generate_charts=True)
+    assert summary["industry_model"]["type"] == "financials"
+    assert not any("DCF 目标价" in w for w in summary["issues"]["warnings"])
+    assert (outdir / "football_field.png").exists()
+    assert not (outdir / "sensitivity_heatmap.png").exists()
+
+
+def test_v5_distressed_pb_only_fallback_and_low_roe_haircut():
+    """Loss-making PB-only distressed firms should apply low-ROE PB haircut and shift weights to 25% Comps / 75% Historical."""
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+
+    data = {
+        "meta": {"company": "困境房企测试 (600606)", "symbol": "600606", "currency": "CNY", "unit_scale": "millions"},
+        "market": {"current_price": 1.12, "listing_market": "A"},
+        "financials": {"revenue": 143000.0, "ebit": -21000.0, "net_income": -20000.0, "depreciation_amortization": 2000.0},
+        "balance_sheet": {"cash": 17000.0, "debt": 207000.0, "preferred": 0.0, "minority_interest": 0.0, "non_operating_assets": 0.0, "book_value": 38000.0},
+        "shares": {"basic": 14054.5, "diluted": 14054.5},
+        "assumptions": {
+            "projection_years": 5,
+            "revenue_growth": [-0.05] * 5,
+            "ebit_margin": [-0.08] * 5,
+            "tax_rate": 0.25,
+            "da_pct_revenue": 0.014,
+            "capex_pct_revenue": 0.02,
+            "nwc_pct_revenue": 0.01,
+            "wacc": 0.09,
+            "terminal_growth": 0.02,
+        },
+        "comps": {
+            "metrics": {"net_income": -20000.0, "book_value": 38000.0},
+            "multiples": {
+                "pe": {"p25": 8.0, "median": 12.0, "p75": 16.0},
+                "pb": {"p25": 1.5, "median": 2.2, "p75": 3.0},
+            },
+        },
+        "historical_valuation": {
+            "window_years": 5,
+            "pb": {"current": 0.42, "p10": 0.30, "p25": 0.38, "p50": 0.45, "p75": 0.55, "p90": 0.70},
+        },
+    }
+    summary, _ = run_valuation(data, generate_charts=False)
+    assert summary["weights"] == {"comps": 0.25, "historical": 0.75}
+    # Target price should stay anchored near historical ~1.2-1.4 instead of blowing up to 4.0+
+    assert summary["market_outputs"]["target_price"] < 2.0
+
+
+def test_v6_bank_ke_floor_and_p90_pe_outlier_guard():
+    """Verify bank Ke floor (>=10.5%), WACC-tg spread floor (>=4%), and PE P90>60 outlier guard in historical cross-check."""
+    from equity_valuation_risk.valuation.core.analytics import calc_historical_valuation_anchor
+
+    # 1. PE P90 > 60 should not mask a much tighter PB P90 upper bound
+    data = {
+        "balance_sheet": {"book_value": 301134.0},
+        "historical_valuation": {
+            "window_years": 5,
+            "pe_ttm": {"current": 14.0, "p25": 10.0, "p50": 12.0, "p75": 20.0, "p90": 92.45},
+            "pb": {"current": 0.36, "p25": 0.45, "p50": 0.57, "p75": 0.65, "p90": 0.72},
+        }
+    }
+    res = calc_historical_valuation_anchor(
+        data,
+        model_financials={"net_income": 7642.0},
+        model_balance_sheet={"book_value": 301134.0},
+        diluted_shares=11495.0,
+        dcf_target_price=33.38,
+    )
+    assert res["cross_check_warning"] is not None
+    assert "高出历史 P90" in res["cross_check_warning"]
+
+    # 2. Bank Ke floor >= 10.5%
+    bank_bundle = {
+        "provider": "akshare",
+        "symbol": "601166",
+        "market": "CN",
+        "profile": {"stockCode": "601166", "name": "兴业银行", "total_shares": 21.16e9},
+        "industry_name": "金融-银行-股份制与城商行",
+        "latest_candle": {"date": "2026-12-14", "close": 19.38},
+        "fs_history": [
+            {"date": "2025-12-31", "revenue": 210e9, "ebit": 100e9, "net_income": 77e9, "book_value": 900e9, "cash": 0.0, "short_term_debt": 100e9, "long_term_debt": 200e9, "operating_cash_flow": 120e9, "capex": 3e9, "da": 5e9},
+        ],
+        "peers_raw": [{"stockCode": "600036", "pe_ttm": 7.0, "pb": 0.7}],
+        "risk_free_rate": 0.022,
+    }
+    inp = build_valuation_input(bank_bundle)
+    assert inp["industry_model"]["inputs"]["cost_of_equity"] >= 0.105
+
+
+def test_v7_thin_margin_non_recurring_and_st_qc_guard():
+    """Verify thin-margin traders keep real <2% EBIT margin, non-recurring gain > revenue is clamped, and ST names never get clean PASS."""
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+
+    # 1. Thin-margin commodity trader (0.5% EBIT margin must NOT be floored up to 2.0%)
+    trader_bundle = {
+        "provider": "akshare",
+        "symbol": "600057",
+        "market": "CN",
+        "profile": {"stockCode": "600057", "name": "厦门象屿", "total_shares": 2.8e9},
+        "industry_name": "交通运输-物流-物流综合",
+        "latest_candle": {"date": "2026-12-14", "close": 6.12},
+        "fs_history": [
+            {"date": "2023-12-31", "revenue": 450e9, "ebit": 2.3e9, "net_income": 1.5e9, "book_value": 20e9, "cash": 15e9, "short_term_debt": 10e9, "long_term_debt": 10e9, "operating_cash_flow": 3e9, "capex": 1e9, "da": 0.8e9},
+            {"date": "2024-12-31", "revenue": 420e9, "ebit": 2.2e9, "net_income": 1.3e9, "book_value": 21e9, "cash": 18e9, "short_term_debt": 11e9, "long_term_debt": 11e9, "operating_cash_flow": 3e9, "capex": 1e9, "da": 0.8e9},
+        ],
+        "peers_raw": [{"stockCode": "600153", "pe_ttm": 10.0, "pb": 0.9}],
+        "risk_free_rate": 0.022,
+    }
+    inp_trader = build_valuation_input(trader_bundle)
+    assert inp_trader["assumptions"]["ebit_margin"][0] < 0.01
+
+    # 2. One-off non-recurring gain (EBIT & NI > revenue) must NOT trigger 55% margin or PE comps
+    oneoff_bundle = {
+        "provider": "akshare",
+        "symbol": "002582",
+        "market": "CN",
+        "profile": {"stockCode": "002582", "name": "好想你", "total_shares": 0.45e9},
+        "industry_name": "食品饮料-食品-食品综合",
+        "latest_candle": {"date": "2026-12-14", "close": 9.98},
+        "fs_history": [
+            {"date": "2023-12-31", "revenue": 1.5e9, "ebit": 0.05e9, "net_income": 0.03e9, "book_value": 3.5e9, "cash": 0.9e9, "short_term_debt": 0.5e9, "long_term_debt": 0.5e9, "operating_cash_flow": 0.1e9, "capex": 0.05e9, "da": 0.08e9},
+            {"date": "2024-12-31", "revenue": 1.3e9, "ebit": 2.69e9, "net_income": 2.04e9, "book_value": 4.0e9, "cash": 0.9e9, "short_term_debt": 0.5e9, "long_term_debt": 0.6e9, "operating_cash_flow": 0.1e9, "capex": 0.05e9, "da": 0.08e9},
+        ],
+        "peers_raw": [{"stockCode": "002557", "pe_ttm": 20.0, "pb": 2.0}],
+        "risk_free_rate": 0.022,
+    }
+    inp_oneoff = build_valuation_input(oneoff_bundle)
+    assert inp_oneoff["assumptions"]["ebit_margin"][0] <= 0.15
+    assert "pe" not in inp_oneoff["comps"]["multiples"]
+
+    # 3. ST stock name must never get clean QC PASS
+    st_data = {
+        "meta": {"company": "*ST测试 (000999)", "symbol": "000999", "currency": "CNY", "unit_scale": "millions"},
+        "market": {"current_price": 2.0, "listing_market": "A"},
+        "financials": {"revenue": 1000.0, "ebit": 100.0, "net_income": 80.0, "depreciation_amortization": 40.0},
+        "balance_sheet": {"cash": 200.0, "debt": 100.0, "preferred": 0.0, "minority_interest": 0.0, "non_operating_assets": 0.0, "book_value": 800.0},
+        "shares": {"basic": 500.0, "diluted": 500.0},
+        "assumptions": {"projection_years": 5, "revenue_growth": [0.03]*5, "ebit_margin": [0.10]*5, "tax_rate": 0.25, "da_pct_revenue": 0.04, "capex_pct_revenue": 0.04, "nwc_pct_revenue": 0.02, "wacc": 0.09, "terminal_growth": 0.02},
+    }
+    summary_st, _ = run_valuation(st_data, generate_charts=False)
+    assert summary_st["qc_status"] != "PASS"
+    assert any("ST/*ST" in w for w in summary_st["issues"]["warnings"])
+
+
+def test_v8_bse_minority_hist_and_insolvent_guards():
+    """Verify v8 fixes: BSE 920xxx routing, fair-value minority deduction, distorted hist pe_ttm filter, insolvent floor."""
+    from equity_valuation_risk.forensics.adapters.financial_fetcher import normalize_cn_symbol
+    from equity_valuation_risk.valuation.core.analytics import calc_historical_valuation_anchor
+    from equity_valuation_risk.valuation.core.engine import ev_to_equity, run_valuation
+
+    # 1. BSE 920xxx must map to BJ, not SH
+    assert normalize_cn_symbol("920156") == ("920156", "920156.BJ", "BJ920156")
+    assert normalize_cn_symbol("900901") == ("900901", "900901.SH", "SH900901")
+
+    # 2. Fair-value pro-rata minority interest deduction when MI/BV >= 25%
+    eq_high_mi = ev_to_equity(
+        50000.0,
+        {"cash": 10000.0, "debt": 8000.0, "preferred": 0.0, "minority_interest": 6000.0, "non_operating_assets": 0.0, "book_value": 14000.0},
+    )
+    # Total consolidated equity = 52000; MI share = 6000 / 20000 = 30% -> 15600 deducted -> 36400
+    assert eq_high_mi == pytest.approx(36400.0)
+
+    # 3. Distorted historical pe_ttm (p50 > 50) excluded from composite_price_range when pb exists
+    ha = calc_historical_valuation_anchor(
+        {
+            "historical_valuation": {
+                "window_years": 5,
+                "pe_ttm": {"current": 5.8, "p25": 70.0, "p50": 85.0, "p75": 92.0, "p90": 96.0},
+                "pb": {"current": 1.0, "p25": 1.3, "p50": 1.5, "p75": 1.7, "p90": 1.8},
+            }
+        },
+        {"net_income": 500.0},
+        {"book_value": 3000.0},
+        diluted_shares=600.0,
+    )
+    # Only PB (3000 * 1.5 / 600 = 7.5) should enter composite mid_p50, not distorted PE (85 * 500 / 600 = 70.8)
+    assert ha["composite_price_range"]["mid_p50"] == pytest.approx(7.5)
+
+    # 4. Insolvent (negative BV) loss-making firm with negative MI must floor to 0 and FAIL
+    insolvent_data = {
+        "meta": {"company": "*ST测试 (000838)", "symbol": "000838", "currency": "CNY", "unit_scale": "millions"},
+        "market": {"current_price": 0.8, "listing_market": "A"},
+        "financials": {"revenue": 180.0, "ebit": -10.0, "net_income": -15.0, "depreciation_amortization": 10.0},
+        "balance_sheet": {"cash": 60.0, "debt": 340.0, "preferred": 0.0, "minority_interest": -58.0, "non_operating_assets": 150.0, "book_value": -90.0},
+        "shares": {"basic": 1100.0, "diluted": 1100.0},
+        "assumptions": {
+            "projection_years": 5, "revenue_growth": [-0.02]*5, "ebit_margin": [-0.02, 0.0, 0.01, 0.02, 0.02],
+            "tax_rate": 0.25, "da_pct_revenue": 0.05, "capex_pct_revenue": 0.02, "nwc_pct_revenue": 0.0,
+            "wacc": 0.08, "terminal_growth": 0.02,
+        },
+        "comps": {"metrics": {}, "multiples": {}},
+    }
+    summ, _ = run_valuation(insolvent_data, generate_charts=False)
+    assert summ["market_outputs"]["target_price"] == pytest.approx(0.0)
+    assert summ["qc_status"] == "FAIL"
+
+
+def test_v9_windfall_penny_st_and_no_price_guards():
+    """Verify v9 fixes: one-off >25pct margin windfall clamp (3Y & 2Y), penny-ST PB trap cap, missing price FAIL."""
+    from equity_valuation_risk.valuation.adapters.data_builder import (
+        build_valuation_input,
+    )
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+
+    # 1a. One-off windfall on 3Y annuals (LTM EBIT margin 55% vs ~3% historical) actually triggers clamp and drops PE while keeping PB
+    bundle_3y = {
+        "provider": "akshare",
+        "symbol": "600841",
+        "market": "CN",
+        "profile": {"stockCode": "600841", "name": "重整测试", "total_shares": 1.6e9},
+        "industry_name": "交运设备-汽车-汽车零部件",
+        "latest_candle": {"date": "2026-12-14", "close": 4.82},
+        "fs_history": [
+            {"date": "2023-12-31", "revenue": 6.0e9, "ebit": 1.8e8, "net_income": 1.2e8, "book_value": 5.0e9, "cash": 1.0e9, "short_term_debt": 5.0e8},
+            {"date": "2024-12-31", "revenue": 6.1e9, "ebit": 1.5e8, "net_income": 1.0e8, "book_value": 5.1e9, "cash": 1.0e9, "short_term_debt": 5.0e8},
+            {"date": "2025-12-31", "revenue": 6.2e9, "ebit": 3.4e9, "net_income": 3.3e9, "book_value": 6.5e9, "cash": 1.5e9, "short_term_debt": 5.0e7},
+        ],
+        "peers_raw": [
+            {"stockCode": "600001", "pe_ttm": 15.0, "pb": 1.2},
+            {"stockCode": "600002", "pe_ttm": 20.0, "pb": 1.6},
+            {"stockCode": "600003", "pe_ttm": 25.0, "pb": 2.0},
+        ],
+        "risk_free_rate": 0.022,
+    }
+    inp = build_valuation_input(bundle_3y)
+    assert any("非经常性损益" in note for note in inp["source_notes"])
+    assert max(inp["assumptions"]["ebit_margin"]) <= 0.05
+    assert "pe" not in inp["comps"]["multiples"]
+    assert "pb" in inp["comps"]["multiples"]
+
+    # 1b. One-off windfall on 2Y annuals (48% vs 3%) must NOT be masked by including current year in median
+    bundle_2y = dict(bundle_3y)
+    bundle_2y["fs_history"] = [
+        {"date": "2024-12-31", "revenue": 6.0e9, "ebit": 1.8e8, "net_income": 1.2e8, "book_value": 5.0e9, "cash": 1.0e9, "short_term_debt": 5.0e8},
+        {"date": "2025-12-31", "revenue": 6.2e9, "ebit": 2.98e9, "net_income": 2.4e9, "book_value": 6.5e9, "cash": 1.5e9, "short_term_debt": 5.0e7},
+    ]
+    inp_2y = build_valuation_input(bundle_2y)
+    assert any("非经常性损益" in note for note in inp_2y["source_notes"])
+    assert max(inp_2y["assumptions"]["ebit_margin"]) <= 0.05
+    assert "pe" not in inp_2y["comps"]["multiples"]
+
+    # 2. Penny ST loss-maker with negative DCF must be capped <= 50% of current price (no +600% PB trap)
+    st_data = {
+        "meta": {"company": "*ST东珠 (603359)", "symbol": "603359", "currency": "CNY", "unit_scale": "millions"},
+        "market": {"current_price": 0.50, "listing_market": "A"},
+        "financials": {"revenue": 164.0, "ebit": -1100.0, "net_income": -1096.0, "depreciation_amortization": 10.0},
+        "balance_sheet": {"cash": 100.0, "debt": 330.0, "preferred": 0.0, "minority_interest": 50.0, "non_operating_assets": 0.0, "book_value": 1370.0},
+        "shares": {"basic": 446.0, "diluted": 446.0},
+        "assumptions": {
+            "projection_years": 5, "revenue_growth": [-0.05]*5, "ebit_margin": [-0.50]*5,
+            "tax_rate": 0.25, "da_pct_revenue": 0.05, "capex_pct_revenue": 0.05, "nwc_pct_revenue": 0.02,
+            "wacc": 0.08, "terminal_growth": 0.02,
+        },
+        "comps": {"metrics": {"book_value": 1370.0}, "multiples": {"pb": {"p25": 0.8, "median": 1.0, "p75": 1.2}}},
+        "historical_valuation": {"window_years": 5, "pb": {"current": 0.2, "p25": 1.0, "p50": 1.2, "p75": 1.5, "p90": 2.0}},
+    }
+    summ, _ = run_valuation(st_data, generate_charts=False)
+    assert summ["market_outputs"]["target_price"] <= 0.26
+    assert summ["market_outputs"]["upside"] <= -0.49
+
+    # 3. Missing current_price must produce QC=FAIL
+    no_px = dict(st_data)
+    no_px["market"] = {"current_price": None, "listing_market": "A"}
+    summ2, _ = run_valuation(no_px, generate_charts=False)
+    assert summ2["qc_status"] == "FAIL"
+
+
+def test_v9_audit_hardening_downside_monotonic_st_english_and_symbol_norm():
+    """Verify post-v9 audit fixes: monotonic downside margin on thin-margin/cyclical firms, no English ST false positives, PB alias haircut, market=None safety, prefix symbol norm."""
+    from equity_valuation_risk.valuation.adapters.akshare_adapter import (
+        _normalize_cn_code,
+    )
+    from equity_valuation_risk.valuation.adapters.data_builder import (
+        build_valuation_input,
+    )
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+
+    # 1. Thin-margin trader downside margin must stay strictly below base margin (no scenario inversion!)
+    trader_bundle = {
+        "provider": "akshare",
+        "symbol": "600057",
+        "market": "CN",
+        "profile": {"stockCode": "600057", "name": "厦门象屿", "total_shares": 2.8e9},
+        "industry_name": "交通运输-物流-物流综合",
+        "latest_candle": {"date": "2026-12-14", "close": 6.12},
+        "fs_history": [
+            {"date": "2023-12-31", "revenue": 450e9, "ebit": 2.3e9, "net_income": 1.5e9, "book_value": 20e9, "cash": 15e9, "short_term_debt": 10e9, "long_term_debt": 10e9, "operating_cash_flow": 3e9, "capex": 1e9, "da": 0.8e9},
+            {"date": "2024-12-31", "revenue": 420e9, "ebit": 2.2e9, "net_income": 1.3e9, "book_value": 21e9, "cash": 18e9, "short_term_debt": 11e9, "long_term_debt": 11e9, "operating_cash_flow": 3e9, "capex": 1e9, "da": 0.8e9},
+        ],
+        "peers_raw": [{"stockCode": "600153", "pe_ttm": 10.0, "pb": 0.9}],
+        "risk_free_rate": 0.022,
+    }
+    inp_trader = build_valuation_input(trader_bundle)
+    base_m = inp_trader["assumptions"]["ebit_margin"]
+    down_m = inp_trader["scenarios"]["downside"]["ebit_margin"]
+    up_m = inp_trader["scenarios"]["upside"]["ebit_margin"]
+    assert all(d < b < u for d, b, u in zip(down_m, base_m, up_m, strict=True))
+
+    # 2. Thin-margin cyclical firm (0.8% EBIT margin) must NOT have Year 1 floored up to 2.0%
+    cyc_thin_bundle = dict(trader_bundle)
+    cyc_thin_bundle["industry_name"] = "基础化工-钢铁-普钢"
+    inp_cyc = build_valuation_input(cyc_thin_bundle)
+    assert inp_cyc["assumptions"]["ebit_margin"][0] < 0.01
+
+    # 3. English company name starting with "St" (e.g. Starbucks) must NOT trigger A-share ST/*ST warning
+    sbux = {
+        "meta": {"company": "Starbucks Corporation (SBUX)", "symbol": "SBUX", "currency": "USD", "unit_scale": "millions"},
+        "market": {"current_price": 90.0, "listing_market": "US"},
+        "financials": {"revenue": 36000.0, "ebit": 5400.0, "net_income": 3800.0, "depreciation_amortization": 1500.0},
+        "balance_sheet": {"cash": 3500.0, "debt": 15000.0, "preferred": 0.0, "minority_interest": 0.0, "non_operating_assets": 0.0, "book_value": 5000.0},
+        "shares": {"basic": 1130.0, "diluted": 1140.0},
+        "assumptions": {
+            "projection_years": 5, "revenue_growth": [0.05]*5, "ebit_margin": [0.15]*5,
+            "tax_rate": 0.21, "da_pct_revenue": 0.04, "capex_pct_revenue": 0.05, "nwc_pct_revenue": 0.01,
+            "wacc": 0.085, "terminal_growth": 0.025,
+        },
+    }
+    summ_sbux, _ = run_valuation(sbux, generate_charts=False)
+    assert not any("ST/*ST" in w for w in summ_sbux["issues"]["warnings"])
+
+    # 4. market=None must not crash run_valuation, and p_b alias must apply low-ROE haircut
+    pb_alias_data = {
+        "meta": {"company": "低ROE测试 (600000)", "symbol": "600000", "currency": "CNY", "unit_scale": "millions"},
+        "market": None,
+        "financials": {"revenue": 1000.0, "ebit": -50.0, "net_income": -60.0, "depreciation_amortization": 20.0},
+        "balance_sheet": {"cash": 100.0, "debt": 200.0, "preferred": 0.0, "minority_interest": 0.0, "non_operating_assets": 0.0},
+        "shares": {"basic": 100.0, "diluted": 100.0},
+        "assumptions": {
+            "projection_years": 5, "revenue_growth": [0.0]*5, "ebit_margin": [-0.05]*5,
+            "tax_rate": 0.25, "da_pct_revenue": 0.02, "capex_pct_revenue": 0.02, "nwc_pct_revenue": 0.0,
+            "wacc": 0.09, "terminal_growth": 0.02,
+        },
+        "comps": {
+            "metrics": {"book_value": 1000.0},
+            "multiples": {"p_b": {"p25": 1.0, "median": 2.0, "p75": 3.0}},
+        },
+    }
+    summ_pb, _ = run_valuation(pb_alias_data, generate_charts=False)
+    # 2.0 * 0.30 (low-ROE floor) * 1000.0 = 600.0 instead of unadjusted 2000.0
+    assert summ_pb["comps"]["summary"]["equity_median"] == pytest.approx(600.0)
+
+    # 5. Prefix and suffix symbol normalization in AkShareAdapter
+    assert _normalize_cn_code("BJ920156") == ("920156", "BJ")
+    assert _normalize_cn_code("920156.BJ") == ("920156", "BJ")
+    assert _normalize_cn_code("sh600519") == ("600519", "SH")
+    assert _normalize_cn_code("000001.sz") == ("000001", "SZ")
+

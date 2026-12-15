@@ -287,3 +287,83 @@ def test_p1_6_event_update_zero_events_and_100_stock_performance() -> None:
         assert _compile_dsl_ast.cache_info().hits > 1000
         # Previously 7.76s for 100 stocks; with AST cache + single expand + WAL tx, must be < 2.5s
         assert elapsed < 2.5, f"100-stock scan took {elapsed:.2f}s"
+
+
+def test_p1_7_lixinger_pit_report_date_real_metrics_and_chinext_302() -> None:
+    """Verify _pit_filter prioritizes reportDate over date, FeatureBuilder unpacks real Lixinger q.{bs,ps,cfs} metrics, and 302xxx routes to CHINEXT."""
+    from equity_valuation_risk.risk_monitor.data.feature_builder import FeatureBuilder
+    from equity_valuation_risk.risk_monitor.data.lixinger_adapter import _pit_filter
+
+    # 1. _pit_filter MUST exclude annual report whose reportDate > as_of_date even though period date <= as_of_date
+    fs_records = [
+        {"date": "2024-12-31", "reportDate": "2025-04-20", "q": {"ps": {"oi": {"t": 1e9}}}},
+        {"date": "2025-12-31", "reportDate": "2026-04-25", "q": {"ps": {"oi": {"t": 2e9}}}},
+    ]
+    pit_rows = _pit_filter(fs_records, "2026-01-15")
+    assert len(pit_rows) == 1
+    assert pit_rows[0]["date"] == "2024-12-31"
+
+    # 2. LixingerAdapter requests real Lixinger codes & FeatureBuilder extracts all financial features from nested q.*
+    seen_metrics: list[str] = []
+
+    def _mock_q(ep: str, params: dict[str, Any]) -> dict[str, Any]:
+        if ep == "cn/company":
+            return {"code": 1, "data": [{"stockCode": "302132", "name": "中航成飞", "fsType": "non_financial"}]}
+        if ep.startswith("cn/company/fs/"):
+            seen_metrics.extend(params.get("metricsList", []))
+            return {
+                "code": 1,
+                "data": [
+                    {
+                        "stockCode": "302132",
+                        "date": "2024-12-31",
+                        "reportDate": "2025-04-15",
+                        "q": {
+                            "bs": {"gw": {"t": 2e8}, "teatoshopc": {"t": 1e9}},
+                            "ps": {"npatoshopc": {"t": -4e7}, "npadnrpatoshaopc": {"t": -5e7}, "oi": {"t": 8e7}},
+                            "cfs": {"ncffoa": {"t": -2e7}},
+                        },
+                    },
+                    {
+                        "stockCode": "302132",
+                        "date": "2025-12-31",
+                        "reportDate": "2026-04-20",
+                        "q": {
+                            "bs": {"gw": {"t": 5e8}, "teatoshopc": {"t": 1e9}},
+                            "ps": {"npatoshopc": {"t": -8e7}, "npadnrpatoshaopc": {"t": -9e7}, "oi": {"t": 7e7}},
+                            "cfs": {"ncffoa": {"t": -4e7}},
+                        },
+                    },
+                    # Future reportDate should be filtered out as of 2026-05-01
+                    {
+                        "stockCode": "302132",
+                        "date": "2026-03-31",
+                        "reportDate": "2026-05-10",
+                        "q": {
+                            "bs": {"gw": {"t": 0.0}, "teatoshopc": {"t": 5e9}},
+                            "ps": {"npatoshopc": {"t": 9e8}, "oi": {"t": 5e9}},
+                            "cfs": {"ncffoa": {"t": 9e8}},
+                        },
+                    },
+                ],
+            }
+        return {"code": 1, "data": []}
+
+    lix = LixingerAdapter(rate_limiter=RateLimiter(100.0), query_fn=_mock_q)
+    fb = FeatureBuilder(lixinger=lix, akshare=AkShareAdapter(enabled=False))
+    bundles = fb.build_batch(["302132.SZ"], "2026-05-01")
+    b = bundles["302132.SZ"]
+
+    assert "q.bs.teatoshopc.t" in seen_metrics
+    assert "q.ps.npatoshopc.t" in seen_metrics
+    assert "q.ps.npadnrpatoshaopc.t" in seen_metrics
+    assert "q.ps.oi.t" in seen_metrics
+    assert "q.cfs.ncffoa.t" in seen_metrics
+
+    assert b.security.board == "CHINEXT"
+    assert b.security.limit_pct == pytest.approx(0.20)
+    assert b.features["goodwill_to_equity"].value == pytest.approx(0.5)
+    assert b.features["net_profit_negative_years"].value == 2
+    assert b.features["operating_revenue_below_threshold"].value is True
+    assert b.features["cashflow_to_netprofit_ttm"].value == pytest.approx(-0.5)
+

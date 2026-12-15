@@ -17,9 +17,21 @@ def _configure_matplotlib():
     import matplotlib.pyplot as plt
     from matplotlib import font_manager
 
+    for sc_candidate in (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+    ):
+        if Path(sc_candidate).exists():
+            try:
+                font_manager.fontManager.addfont(sc_candidate)
+            except Exception:
+                pass
+
     preferred = [
-        "Noto Sans CJK SC", "Noto Sans CJK JP", "WenQuanYi Zen Hei",
-        "WenQuanYi Micro Hei", "PingFang SC", "Microsoft YaHei", "SimHei", "DejaVu Sans"
+        "Noto Sans CJK SC", "Noto Sans SC", "WenQuanYi Zen Hei",
+        "WenQuanYi Micro Hei", "PingFang SC", "Microsoft YaHei", "SimHei",
+        "Noto Sans CJK JP", "DejaVu Sans"
     ]
     available = {f.name for f in font_manager.fontManager.ttflist}
     for name in preferred:
@@ -200,6 +212,10 @@ def generate_football_field_chart(summary: Dict[str, Any], out_path: Path) -> Op
 
 def generate_sensitivity_heatmap(summary: Dict[str, Any], out_path: Path) -> Optional[Path]:
     """Generate a WACC x Terminal Growth per-share valuation heatmap PNG."""
+    ind_type = (summary.get("industry_model") or {}).get("type")
+    weights = summary.get("weights") or {}
+    if ind_type == "financials" or (weights and "dcf" not in weights):
+        return None
     sens = summary.get("sensitivity") or {}
     wt = sens.get("wacc_vs_terminal_growth") or {}
     wacc_axis = wt.get("wacc_axis") or []
