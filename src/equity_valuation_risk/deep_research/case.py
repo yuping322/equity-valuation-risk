@@ -1,0 +1,234 @@
+"""Research Case workspace layout and manifest management for subjective deep research."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from equity_valuation_risk.common.paths import default_research_dir
+
+MANIFEST_SCHEMA_VERSION = "research_case_manifest/1.0"
+
+
+def normalize_ticker_slug(ticker: str) -> str:
+    """Normalize a stock ticker into a safe, lowercase directory slug."""
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(ticker).strip()).strip("._-")
+    return cleaned or "unknown"
+
+
+@dataclass(frozen=True)
+class ResearchCase:
+    """Represents a standardized single-company deep research case directory."""
+
+    root: Path
+
+    @property
+    def raw_dir(self) -> Path:
+        return self.root / "raw"
+
+    @property
+    def raw_evr_dir(self) -> Path:
+        return self.raw_dir / "evr"
+
+    @property
+    def normalized_dir(self) -> Path:
+        return self.root / "normalized"
+
+    @property
+    def financial_quality_dir(self) -> Path:
+        return self.root / "financial_quality"
+
+    @property
+    def competitive_positioning_dir(self) -> Path:
+        return self.root / "competitive_positioning"
+
+    @property
+    def integrated_dir(self) -> Path:
+        return self.root / "integrated"
+
+    @property
+    def manifest_path(self) -> Path:
+        return self.integrated_dir / "manifest.json"
+
+    @property
+    def evr_ledger_path(self) -> Path:
+        return self.raw_evr_dir / "ledger.json"
+
+    @property
+    def evr_verdict_path(self) -> Path:
+        return self.raw_evr_dir / "verdict.json"
+
+    @property
+    def evr_dossier_path(self) -> Path:
+        return self.raw_evr_dir / "dossier.json"
+
+    @property
+    def financial_facts_path(self) -> Path:
+        return self.normalized_dir / "financial_facts.json"
+
+    @property
+    def evidence_path(self) -> Path:
+        return self.normalized_dir / "evidence.jsonl"
+
+    @property
+    def fq_adjustments_path(self) -> Path:
+        return self.financial_quality_dir / "adjustments.json"
+
+    @property
+    def fq_red_flags_path(self) -> Path:
+        return self.financial_quality_dir / "red_flags.json"
+
+    @property
+    def fq_verdict_path(self) -> Path:
+        return self.financial_quality_dir / "verdict.json"
+
+    @property
+    def cpe_market_map_path(self) -> Path:
+        return self.competitive_positioning_dir / "market_map.json"
+
+    @property
+    def cpe_peer_clusters_path(self) -> Path:
+        return self.competitive_positioning_dir / "peer_clusters.json"
+
+    @property
+    def cpe_claims_path(self) -> Path:
+        return self.competitive_positioning_dir / "claims.json"
+
+    @property
+    def cpe_verdict_path(self) -> Path:
+        return self.competitive_positioning_dir / "verdict.json"
+
+    @property
+    def qa_report_path(self) -> Path:
+        return self.integrated_dir / "qa_report.json"
+
+    @property
+    def ic_memo_path(self) -> Path:
+        return self.integrated_dir / "ic_memo.md"
+
+    def ensure_base_dirs(self) -> None:
+        """Create base case directories without creating competitive_positioning/ prematurely."""
+        for path in (
+            self.raw_dir / "filings",
+            self.raw_dir / "market",
+            self.raw_dir / "industry",
+            self.raw_evr_dir,
+            self.normalized_dir,
+            self.financial_quality_dir,
+            self.integrated_dir,
+        ):
+            path.mkdir(parents=True, exist_ok=True)
+
+
+def resolve_case_dir(
+    ticker: str,
+    *,
+    as_of_date: str | None = None,
+    base_dir: str | Path | None = None,
+    case_dir: str | Path | None = None,
+) -> Path:
+    """Resolve the target case directory path."""
+    if case_dir is not None:
+        return Path(case_dir).expanduser()
+    root = Path(base_dir).expanduser() if base_dir is not None else default_research_dir()
+    eff_date = (as_of_date or date.today().isoformat()).replace("-", "")
+    slug = normalize_ticker_slug(ticker)
+    return root / f"case_{eff_date}_{slug}"
+
+
+def load_manifest(case_dir: str | Path) -> dict[str, Any]:
+    """Load integrated/manifest.json if present, else return an empty dict."""
+    path = ResearchCase(Path(case_dir)).manifest_path
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def init_case(
+    ticker: str,
+    *,
+    company_name: str = "",
+    as_of_date: str | None = None,
+    base_dir: str | Path | None = None,
+    case_dir: str | Path | None = None,
+) -> ResearchCase:
+    """Idempotently initialize a standardized research case workspace and its manifest."""
+    eff_as_of = as_of_date or date.today().isoformat()
+    target = resolve_case_dir(
+        ticker,
+        as_of_date=eff_as_of,
+        base_dir=base_dir,
+        case_dir=case_dir,
+    )
+    case = ResearchCase(target)
+    case.ensure_base_dirs()
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    manifest = load_manifest(target)
+    if not manifest:
+        manifest = {
+            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "created_at": now_iso,
+            "subject": {
+                "ticker": str(ticker).strip(),
+                "name": str(company_name or ticker).strip(),
+                "as_of_date": eff_as_of,
+            },
+            "modules": {},
+        }
+    else:
+        subject = manifest.setdefault("subject", {})
+        if ticker and not subject.get("ticker"):
+            subject["ticker"] = str(ticker).strip()
+        if company_name:
+            subject["name"] = str(company_name).strip()
+        if as_of_date:
+            subject["as_of_date"] = as_of_date
+    manifest["updated_at"] = now_iso
+    case.manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return case
+
+
+def record_module_status(
+    case_dir: str | Path,
+    module_name: str,
+    *,
+    status: str,
+    artifacts: dict[str, str] | None = None,
+    summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Record an independent module's execution status and artifact paths in manifest.json."""
+    case = ResearchCase(Path(case_dir))
+    case.integrated_dir.mkdir(parents=True, exist_ok=True)
+    manifest = load_manifest(case.root)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if not manifest:
+        manifest = {
+            "schema_version": MANIFEST_SCHEMA_VERSION,
+            "created_at": now_iso,
+            "subject": {},
+            "modules": {},
+        }
+    modules = manifest.setdefault("modules", {})
+    entry: dict[str, Any] = {
+        "status": status,
+        "updated_at": now_iso,
+    }
+    if artifacts:
+        entry["artifacts"] = dict(artifacts)
+    if summary:
+        entry["summary"] = dict(summary)
+    modules[module_name] = entry
+    manifest["updated_at"] = now_iso
+    case.manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return manifest

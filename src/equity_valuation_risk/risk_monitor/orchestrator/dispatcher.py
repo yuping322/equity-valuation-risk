@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from datetime import datetime, timezone
-from pathlib import Path
 
 from equity_valuation_risk.risk_monitor.orchestrator.report_renderer import render_clearance_markdown
 from equity_valuation_risk.risk_monitor.orchestrator.runner import (

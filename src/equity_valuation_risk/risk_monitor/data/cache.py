@@ -70,7 +70,12 @@ class TTLCache:
                 self.conn.execute("DELETE FROM api_cache WHERE cache_key = ?", (key,))
                 self.conn.commit()
                 return None
-            return json.loads(payload_json)
+            try:
+                return json.loads(payload_json)
+            except json.JSONDecodeError:
+                self.conn.execute("DELETE FROM api_cache WHERE cache_key = ?", (key,))
+                self.conn.commit()
+                return None
 
     def set(self, key: str, value: Any, ttl_seconds: int) -> None:
         if ttl_seconds <= 0:

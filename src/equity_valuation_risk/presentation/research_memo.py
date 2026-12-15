@@ -1,0 +1,388 @@
+"""Subjective Investment Committee (IC) Memo Markdown renderer for Research Cases.
+
+Decoupled from ``core/`` internals: consumes only plain dicts or reads standard
+JSON artifacts materialized in a research case directory. Gracefully omits or
+marks modules that were not run, supporting independent module execution.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+
+def _read_optional_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _esc(val: Any) -> str:
+    if val is None:
+        return "N/A"
+    text = str(val).replace("\r\n", " ").replace("\n", " ").replace("|", "\\|").strip()
+    return text if text else "N/A"
+
+
+def _fmt_num(val: Any, decimals: int = 2) -> str:
+    if val is None or isinstance(val, bool):
+        return "N/A"
+    try:
+        return f"{float(val):,.{decimals}f}"
+    except (TypeError, ValueError):
+        return _esc(val)
+
+
+def _fmt_pct(val: Any, decimals: int = 1) -> str:
+    if val is None or isinstance(val, bool):
+        return "N/A"
+    try:
+        return f"{float(val) * 100:.{decimals}f}%"
+    except (TypeError, ValueError):
+        return _esc(val)
+
+
+def _infer_subject(
+    subject: dict[str, Any] | None,
+    evr_verdict: dict[str, Any] | None,
+    fq_verdict: dict[str, Any] | None,
+    cpe_verdict: dict[str, Any] | None,
+    manifest: dict[str, Any] | None,
+) -> dict[str, str]:
+    sub = dict(subject or {})
+    if manifest and isinstance(manifest.get("subject"), dict):
+        for k, v in manifest["subject"].items():
+            sub.setdefault(k, v)
+    cpe_sub = (cpe_verdict or {}).get("subject") if isinstance(cpe_verdict, dict) else None
+    ticker = (
+        sub.get("ticker")
+        or (cpe_sub.get("ticker") if isinstance(cpe_sub, dict) else None)
+        or (evr_verdict or {}).get("symbol")
+        or (fq_verdict or {}).get("company")
+        or "N/A"
+    )
+    name = (
+        sub.get("name")
+        or (cpe_sub.get("name") if isinstance(cpe_sub, dict) else None)
+        or (evr_verdict or {}).get("name")
+        or (fq_verdict or {}).get("company")
+        or ticker
+    )
+    as_of = (
+        sub.get("as_of_date")
+        or (evr_verdict or {}).get("decision_at")
+        or (evr_verdict or {}).get("as_of")
+        or (fq_verdict or {}).get("as_of_date")
+        or (cpe_verdict or {}).get("as_of_date")
+        or "N/A"
+    )
+    return {
+        "ticker": str(ticker),
+        "name": str(name),
+        "as_of_date": str(as_of),
+    }
+
+
+def render_research_memo(
+    *,
+    subject: dict[str, Any] | None = None,
+    manifest: dict[str, Any] | None = None,
+    evr_verdict: dict[str, Any] | None = None,
+    evr_dossier: dict[str, Any] | None = None,
+    fq_verdict: dict[str, Any] | None = None,
+    fq_adjustments: dict[str, Any] | None = None,
+    fq_red_flags: dict[str, Any] | None = None,
+    cpe_market_map: dict[str, Any] | None = None,
+    cpe_peer_clusters: dict[str, Any] | None = None,
+    cpe_claims: dict[str, Any] | None = None,
+    cpe_verdict: dict[str, Any] | None = None,
+    qa_report: dict[str, Any] | None = None,
+) -> str:
+    """Render a unified subjective IC research memo in Markdown from case artifacts."""
+    sub = _infer_subject(subject, evr_verdict, fq_verdict, cpe_verdict, manifest)
+    lines: list[str] = []
+
+    lines.append(f"# 深度投研备忘录（IC Memo）：{_esc(sub['name'])}（{_esc(sub['ticker'])}）")
+    lines.append("")
+    lines.append(f"- **研究基准日**：`{_esc(sub['as_of_date'])}`")
+    lines.append("")
+
+    # --- Executive Summary Table ---
+    evr_gate = "未运行"
+    if isinstance(evr_verdict, dict):
+        aug = (evr_verdict.get("augmented_gate") or {}).get("action")
+        qnt = (evr_verdict.get("quant_only_gate") or {}).get("action")
+        evr_gate = f"{aug or qnt or 'N/A'}" + (f" (quant: {qnt})" if aug and qnt and aug != qnt else "")
+
+    fq_grade = "未运行"
+    if isinstance(fq_verdict, dict):
+        v_blk = fq_verdict.get("verdict") or {}
+        overall = (fq_verdict.get("scores") or {}).get("overall")
+        fq_grade = f"Grade {v_blk.get('grade', 'N/A')} (overall={_fmt_num(overall)})"
+
+    cpe_summary = "未运行"
+    pd_view_str = "未运行"
+    if isinstance(cpe_verdict, dict):
+        pos = cpe_verdict.get("position", "N/A")
+        moat = cpe_verdict.get("moat_assessment") or {}
+        cpe_summary = f"{pos} | 护城河: {moat.get('moat_strength', 'N/A')} ({moat.get('moat_trend', 'N/A')})"
+        pd_blk = cpe_verdict.get("premium_discount_view") or {}
+        pd_view_str = str(pd_blk.get("direction", "N/A"))
+
+    qa_summary = "未运行"
+    if isinstance(qa_report, dict):
+        counts = qa_report.get("severity_counts") or {}
+        qa_summary = (
+            f"{qa_report.get('qa_verdict', 'N/A')} "
+            f"(Critical={counts.get('Critical', 0)}, Warning={counts.get('Warning', 0)}, Info={counts.get('Info', 0)})"
+        )
+
+    lines.append("## 核心结论总览")
+    lines.append("")
+    lines.append("| 维度 | 状态 / 结论 |")
+    lines.append("|---|---|")
+    lines.append(f"| EVR 量化门禁 | {_esc(evr_gate)} |")
+    lines.append(f"| FQE 盈利质量 | {_esc(fq_grade)} |")
+    lines.append(f"| CPE 竞争定位与护城河 | {_esc(cpe_summary)} |")
+    lines.append(f"| CPE 估值溢折价观点 | {_esc(pd_view_str)} |")
+    lines.append(f"| Deep Research QA | {_esc(qa_summary)} |")
+    lines.append("")
+
+    # --- Section 1: EVR Core Quantitative Base ---
+    lines.append("## 一、EVR 量化底座与排雷门禁")
+    lines.append("")
+    if isinstance(evr_verdict, dict):
+        aug_gate = evr_verdict.get("augmented_gate") or {}
+        norm = evr_verdict.get("normalized") or {}
+        exp = evr_verdict.get("expectations") or {}
+        lines.append("| 核心指标 | 数值 |")
+        lines.append("|---|---|")
+        lines.append(f"| 最终门禁 / 仓位上限 | {_esc(aug_gate.get('action'))} / {_fmt_pct(aug_gate.get('max_weight_cap'))} |")
+        lines.append(f"| 脆弱度分数 / 区间 | {_fmt_num(aug_gate.get('fragility_score'))} ({_esc(aug_gate.get('band'))}) |")
+        lines.append(f"| Clean ROIC | {_fmt_pct(norm.get('clean_roic'))} |")
+        lines.append(f"| Clean NOPAT / Clean FCF | {_fmt_num(norm.get('clean_nopat'))} / {_fmt_num(norm.get('clean_fcf'))} |")
+        lines.append(f"| Clean 净债务 | {_fmt_num(norm.get('clean_net_debt'))} |")
+        if isinstance(exp, dict) and exp:
+            implied_g = exp.get("implied_growth_rate") or exp.get("implied_cagr") or exp.get("reverse_dcf_implied_growth")
+            lines.append(f"| 市场隐含增长率 (Reverse DCF) | {_fmt_pct(implied_g)} |")
+        lines.append("")
+
+        veto_reasons = aug_gate.get("veto_reasons") or []
+        warnings = aug_gate.get("warnings") or []
+        if veto_reasons:
+            lines.append("**否决原因（Veto Reasons）**：")
+            for item in veto_reasons:
+                lines.append(f"- {_esc(item)}")
+            lines.append("")
+        if warnings:
+            lines.append("**量化风险提示（Warnings）**：")
+            for item in warnings:
+                lines.append(f"- {_esc(item)}")
+            lines.append("")
+    else:
+        lines.append("_未运行 EVR 确定性管线（可独立通过 `evr research run --ledger ...` 或 `evr evaluate` 补充）。_")
+        lines.append("")
+
+    if isinstance(evr_dossier, dict):
+        triggers = evr_dossier.get("quantitative_triggers") or []
+        if triggers:
+            lines.append(f"**待核查异常清单（Investigation Dossier，共 {len(triggers)} 项）**：")
+            for trig in triggers:
+                code = trig.get("trigger_code", "N/A")
+                sev = trig.get("severity", "N/A")
+                prompt = trig.get("agent_task") or trig.get("description") or ""
+                lines.append(f"- `[{sev}] {code}`：{_esc(prompt)}")
+            lines.append("")
+
+    # --- Section 2: FQE Financial Quality ---
+    lines.append("## 二、财务质量与盈利规范化（FQE）")
+    lines.append("")
+    if isinstance(fq_verdict, dict):
+        ne = fq_verdict.get("normalized_earnings") or {}
+        scores = fq_verdict.get("scores") or {}
+        v_blk = fq_verdict.get("verdict") or {}
+
+        lines.append("| 盈利质量维度 | 数值 / 分数 |")
+        lines.append("|---|---|")
+        lines.append(f"| 报告净利润 → 规范化净利润 | {_fmt_num(ne.get('reported_net_income'))} → {_fmt_num(ne.get('adjusted_net_income'))} |")
+        lines.append(f"| 盈利质量 (earnings_quality) | {_fmt_num(scores.get('earnings_quality'))} |")
+        lines.append(f"| 应计质量 (accrual_quality) | {_fmt_num(scores.get('accrual_quality'))} |")
+        lines.append(f"| 现金流质量 (cash_quality) | {_fmt_num(scores.get('cash_quality'))} |")
+        lines.append(f"| 资产负债表质量 (balance_sheet_quality) | {_fmt_num(scores.get('balance_sheet_quality'))} |")
+        lines.append(f"| 公司治理质量 (governance_quality) | {_fmt_num(scores.get('governance_quality'))} |")
+        lines.append(f"| 综合评分 / 评级 / 置信度 | {_fmt_num(scores.get('overall'))} / **{_esc(v_blk.get('grade'))}** / {_fmt_num(v_blk.get('confidence'))} |")
+        lines.append("")
+
+        if v_blk.get("summary"):
+            lines.append(f"**FQE 综合判断**：{_esc(v_blk.get('summary'))}")
+            lines.append("")
+
+        adj_list = (fq_adjustments or {}).get("adjustments") if isinstance(fq_adjustments, dict) else ne.get("adjustments")
+        if adj_list:
+            lines.append("### 主观调账台账（Adjustment Ledger）")
+            lines.append("")
+            lines.append("| ID | 期间 | 方向 | 金额 | 理由 | 来源引用 |")
+            lines.append("|---|---|---|---|---|---|")
+            for a in adj_list:
+                refs = ", ".join(str(r) for r in (a.get("source_refs") or [])) or "N/A"
+                lines.append(
+                    f"| {_esc(a.get('id'))} | {_esc(a.get('period'))} | {_esc(a.get('direction'))} "
+                    f"| {_fmt_num(a.get('amount'))} | {_esc(a.get('reason'))} | {_esc(refs)} |"
+                )
+            lines.append("")
+
+        flags_list = (fq_red_flags or {}).get("red_flags") if isinstance(fq_red_flags, dict) else fq_verdict.get("red_flags")
+        if flags_list:
+            lines.append("### 财务红旗清单（Red Flags）")
+            lines.append("")
+            for rf in flags_list:
+                refs = ", ".join(str(r) for r in (rf.get("evidence_refs") or [])) or "N/A"
+                lines.append(
+                    f"- **[{_esc(rf.get('severity')).upper()}] {_esc(rf.get('title'))}** (`{_esc(rf.get('rule_id'))}`)："
+                    f"{_esc(rf.get('description'))}（证据：`{_esc(refs)}`）"
+                )
+            lines.append("")
+    else:
+        lines.append("_未运行 FQE 模块（可独立通过 `evr research fqe` 补充）。_")
+        lines.append("")
+
+    # --- Section 3: CPE Competitive Positioning ---
+    lines.append("## 三、竞争格局与护城河论证（CPE）")
+    lines.append("")
+    if any(isinstance(x, dict) for x in (cpe_market_map, cpe_peer_clusters, cpe_claims, cpe_verdict)):
+        if isinstance(cpe_market_map, dict):
+            mdef = cpe_market_map.get("market_definition") or {}
+            conc = cpe_market_map.get("overall_concentration") or {}
+            lines.append(
+                f"- **市场边界**：{_esc(mdef.get('scope'))}（区域：{_esc(mdef.get('geographic_scope'))}；价值链：{_esc(mdef.get('value_chain_position'))}）"
+            )
+            if conc.get("cr3_pct") is not None or conc.get("cr5_pct") is not None:
+                lines.append(
+                    f"- **行业集中度**：CR3={_esc(conc.get('cr3_pct'))}%，CR5={_esc(conc.get('cr5_pct'))}%（{_esc(conc.get('notes'))}）"
+                )
+            lines.append("")
+
+        if isinstance(cpe_verdict, dict):
+            moat = cpe_verdict.get("moat_assessment") or {}
+            pd_blk = cpe_verdict.get("premium_discount_view") or {}
+            moat_types = ", ".join(str(m) for m in (moat.get("moat_type") or [])) or "N/A"
+            lines.append(
+                f"- **行业地位与护城河**：`{_esc(cpe_verdict.get('position'))}` | "
+                f"类型：`{_esc(moat_types)}` | 强度：`{_esc(moat.get('moat_strength'))}` | "
+                f"趋势：`{_esc(moat.get('moat_trend'))}`"
+            )
+            if moat.get("rationale"):
+                lines.append(f"- **护城河逻辑**：{_esc(moat.get('rationale'))}")
+            lines.append(f"- **估值溢折价观点**：`{_esc(pd_blk.get('direction'))}`")
+            for drv in pd_blk.get("key_drivers") or []:
+                lines.append(f"  - 溢价/驱动：{_esc(drv)}")
+            for rsk in pd_blk.get("key_risks") or []:
+                lines.append(f"  - 折价/风险：{_esc(rsk)}")
+            if cpe_verdict.get("summary"):
+                lines.append(f"- **CPE 摘要**：{_esc(cpe_verdict.get('summary'))}")
+            lines.append("")
+
+        if isinstance(cpe_peer_clusters, dict) and cpe_peer_clusters.get("clusters"):
+            lines.append("### 可比同行分组（Peer Clusters）")
+            lines.append("")
+            for cl in cpe_peer_clusters.get("clusters") or []:
+                peer_names = ", ".join(
+                    f"{p.get('name', '')}({p.get('ticker', '')})"
+                    for p in (cl.get("peers") or [])
+                )
+                lines.append(f"- **{_esc(cl.get('label'))}**：{_esc(peer_names)}")
+            lines.append("")
+
+        if isinstance(cpe_claims, dict) and cpe_claims.get("claims"):
+            lines.append("### 证据支撑的核心竞争主张（Claims）")
+            lines.append("")
+            lines.append("| ID | 维度 | 方向 / 严重度 | 状态 / 置信度 | 主张摘要 |")
+            lines.append("|---|---|---|---|---|")
+            for cl in cpe_claims.get("claims") or []:
+                lines.append(
+                    f"| {_esc(cl.get('id'))} | {_esc(cl.get('dimension'))} "
+                    f"| {_esc(cl.get('direction'))} / {_esc(cl.get('severity'))} "
+                    f"| {_esc(cl.get('status'))} / {_fmt_num(cl.get('confidence'))} "
+                    f"| {_esc(cl.get('claim'))} |"
+                )
+            lines.append("")
+    else:
+        lines.append("_未运行 CPE 模块（可独立通过 `evr research cpe-init` / `cpe-seed` 补充）。_")
+        lines.append("")
+
+    # --- Section 4: QA & Open Uncertainties ---
+    lines.append("## 四、研究质量审计与关键不确定性（QA）")
+    lines.append("")
+    if isinstance(qa_report, dict):
+        cov = qa_report.get("constraint_coverage") or {}
+        lines.append(
+            f"- **QA 结论**：`{_esc(qa_report.get('qa_verdict'))}` "
+            f"（约束通过率：{_fmt_pct(cov.get('coverage_rate'))}，"
+            f"总问题数：{qa_report.get('issue_count', 0)}）"
+        )
+        issues = qa_report.get("issues") or []
+        important = [i for i in issues if i.get("severity") in {"Critical", "Warning"}]
+        if important:
+            lines.append("")
+            lines.append("**需重点复核的 Critical / Warning 条目**：")
+            for item in important:
+                lines.append(
+                    f"- **[{_esc(item.get('severity'))}]** {_esc(item.get('description'))} "
+                    f"→ 建议：{_esc(item.get('suggested_fix'))}"
+                )
+        lines.append("")
+    else:
+        lines.append("_尚未运行 Deep Research QA（可通过 `evr research qa --case <case_dir>` 执行）。_")
+        lines.append("")
+
+    uncertainties: list[str] = []
+    for src in (fq_verdict, cpe_verdict):
+        if isinstance(src, dict):
+            for u in src.get("key_uncertainties") or []:
+                text = str(u).strip()
+                if text and text not in uncertainties:
+                    uncertainties.append(text)
+    if uncertainties:
+        lines.append("**关键不确定性与后续跟踪项**：")
+        for u in uncertainties:
+            lines.append(f"- {_esc(u)}")
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def render_case_memo(
+    case_dir: str | Path,
+    *,
+    out_path: str | Path | None = None,
+    write_file: bool = True,
+) -> str:
+    """Load available JSON artifacts from a Research Case directory and render IC Memo Markdown."""
+    root = Path(case_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"case dir not found: {root}")
+
+    memo_text = render_research_memo(
+        manifest=_read_optional_json(root / "integrated" / "manifest.json"),
+        evr_verdict=_read_optional_json(root / "raw" / "evr" / "verdict.json"),
+        evr_dossier=_read_optional_json(root / "raw" / "evr" / "dossier.json"),
+        fq_verdict=_read_optional_json(root / "financial_quality" / "verdict.json"),
+        fq_adjustments=_read_optional_json(root / "financial_quality" / "adjustments.json"),
+        fq_red_flags=_read_optional_json(root / "financial_quality" / "red_flags.json"),
+        cpe_market_map=_read_optional_json(root / "competitive_positioning" / "market_map.json"),
+        cpe_peer_clusters=_read_optional_json(root / "competitive_positioning" / "peer_clusters.json"),
+        cpe_claims=_read_optional_json(root / "competitive_positioning" / "claims.json"),
+        cpe_verdict=_read_optional_json(root / "competitive_positioning" / "verdict.json"),
+        qa_report=_read_optional_json(root / "integrated" / "qa_report.json"),
+    )
+
+    if write_file:
+        dest = Path(out_path) if out_path is not None else root / "integrated" / "ic_memo.md"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(memo_text, encoding="utf-8")
+    return memo_text

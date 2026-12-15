@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, timedelta
 from typing import Any
 
 from equity_valuation_risk.common.lixinger_client import (
@@ -108,10 +108,17 @@ def next_trading_day_open(published_date: str) -> str:
     date_part = str(published_date or "").strip()[:10]
     if len(date_part) < 10:
         raise ValueError(f"Invalid published_date for PIT alignment: {published_date!r}")
-    dt = datetime.strptime(date_part, "%Y-%m-%d") + timedelta(days=1)
+    dt = date.fromisoformat(date_part) + timedelta(days=1)
     while dt.weekday() >= 5:  # Skip Saturday (5) and Sunday (6)
         dt += timedelta(days=1)
-    return f"{dt.strftime('%Y-%m-%d')}T09:30:00+08:00"
+    return f"{dt.isoformat()}T09:30:00+08:00"
+
+
+def _safe_next_trading_day_open(published_date: str) -> str:
+    try:
+        return next_trading_day_open(published_date)
+    except ValueError:
+        return ""
 
 
 def _extract_pit_date(rec: dict[str, Any]) -> str:
@@ -153,10 +160,17 @@ def pit_filter_records(
             filtered.append(rec)
             continue
         if strict_next_day:
-            avail = next_trading_day_open(pit_str)
+            try:
+                avail = next_trading_day_open(pit_str)
+            except ValueError:
+                continue  # Fail-closed on malformed PIT date
             if is_pit_available(avail, cutoff):
                 filtered.append(rec)
         else:
+            try:
+                date.fromisoformat(pit_str)
+            except ValueError:
+                continue  # Fail-closed on malformed PIT date
             if pit_str <= cutoff_date:
                 filtered.append(rec)
     return filtered
@@ -311,7 +325,7 @@ class LixingerProvider:
     def _parse_fs_row(row: dict[str, Any], as_of: str) -> dict[str, Any]:
         period_end = str(row.get("date") or "")[:10]
         published_date = _extract_pit_date(row) or period_end
-        known_at = next_trading_day_open(published_date) if len(published_date) == 10 else ""
+        known_at = _safe_next_trading_day_open(published_date) if len(published_date) == 10 else ""
         restatement_date = (
             row.get("restatementDate")
             or row.get("amendmentDate")
@@ -445,7 +459,7 @@ class LixingerProvider:
         code, secucode, _ = normalize_cn_symbol(symbol)
         as_of_full = str(as_of).strip()
         as_of_date = as_of_full[:10]
-        end_dt = datetime.strptime(as_of_date, "%Y-%m-%d")
+        end_dt = date.fromisoformat(as_of_date)
         start_fs = (end_dt - timedelta(days=365 * max(lookback_years, 1) + 120)).strftime("%Y-%m-%d")
         start_1y = (end_dt - timedelta(days=365)).strftime("%Y-%m-%d")
         start_180d = (end_dt - timedelta(days=180)).strftime("%Y-%m-%d")
@@ -453,20 +467,36 @@ class LixingerProvider:
 
         warnings: list[str] = []
 
-        # 1. Company basic profile & fsType routing
+        # 1. Company basic profile & fsType routing (fallback to cn/company/profile if cn/company unavailable)
         prof_rows = self._safe_call("cn/company", {"stockCodes": [code]}, warnings, ttl_seconds=43200)
+        if not prof_rows:
+            fallback_rows = self._safe_call(
+                "cn/company/profile", {"stockCodes": [code]}, warnings, ttl_seconds=43200
+            )
+            if fallback_rows:
+                prof_rows = fallback_rows
         profile = prof_rows[0] if prof_rows else {"stockCode": code, "name": code}
-        name = str(profile.get("name") or code).strip()
+        name = str(profile.get("name") or profile.get("companyName") or code).strip()
         raw_fs_type = str(profile.get("fsType") or "non_financial").strip().lower()
         fs_type = raw_fs_type if raw_fs_type in ALLOWED_FS_TYPES else "non_financial"
         upper_name = name.upper().replace(" ", "")
         is_st = bool(_CN_ST_NAME_RE.search(name)) or "*ST" in upper_name or "退" in upper_name
 
         # 2. Shenwan 2021 (sw_2021) industry classification
+        # Note: live Lixinger cn/company/industries omits "level"; identify L3 by 6-digit code not ending in "00".
         ind_rows = self._safe_call("cn/company/industries", {"stockCode": code}, warnings, ttl_seconds=43200)
-        sw3 = [r for r in ind_rows if r.get("source") == "sw_2021" and r.get("level") == "three"]
         sw_any = [r for r in ind_rows if r.get("source") == "sw_2021"]
-        chosen_ind = sw3[0] if sw3 else (sw_any[0] if sw_any else (ind_rows[0] if ind_rows else {}))
+        sw3 = [
+            r
+            for r in sw_any
+            if r.get("level") == "three"
+            or (
+                not r.get("level")
+                and len(str(r.get("stockCode") or "").strip()) == 6
+                and not str(r.get("stockCode") or "").strip().endswith("00")
+            )
+        ]
+        chosen_ind = sw3[0] if sw3 else (sw_any[-1] if sw_any else (ind_rows[0] if ind_rows else {}))
         industry_name = str(chosen_ind.get("name") or "").strip()
         industry_code = str(chosen_ind.get("stockCode") or "").strip()
         archetype = infer_archetype(fs_type, industry_name, name)

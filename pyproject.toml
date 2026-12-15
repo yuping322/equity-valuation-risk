@@ -43,6 +43,17 @@ where = ["src"]
     "contracts/*.json",
     "examples/*.json",
 ]
+"equity_valuation_risk.deep_research" = [
+    "contracts/*.json",
+    "rules/*.json",
+    "examples/*.json",
+    "examples/**/*.json",
+]
+"equity_valuation_risk.earnings" = [
+    "examples/*.json",
+    "events/*.json",
+    "schemas/*.json",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["src", "."]

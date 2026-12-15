@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
-from .registry import FeatureRegistry, FeatureValue
+from .registry import FeatureRegistry
 
 _SUSTAIN_RE = re.compile(r"^\s*(.+?)\s+for\s+(\d+)\s*(d|days?|w|weeks?|m|months?|q|quarters?)\s*$", re.IGNORECASE)
 
@@ -180,7 +180,7 @@ class SafeExpressionEvaluator:
 
         if isinstance(node, ast.Compare):
             left = self._eval_node(node.left, env)
-            for op, comparator in zip(node.ops, node.comparators):
+            for op, comparator in zip(node.ops, node.comparators, strict=True):
                 op_fn = _CMP_OPS.get(type(op))
                 if op_fn is None:
                     raise ValueError(f"Unsupported comparator: {type(op).__name__}")

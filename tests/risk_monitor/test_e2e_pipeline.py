@@ -3,13 +3,10 @@
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
 
 from equity_valuation_risk.common.paths import (
     risk_monitor_fixtures_dir,
     risk_monitor_rules_dir,
-    risk_monitor_templates_dir,
 )
 RULES_DIR = risk_monitor_rules_dir()
 FIXTURES_DIR = risk_monitor_fixtures_dir()

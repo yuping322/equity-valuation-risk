@@ -212,7 +212,7 @@ class FundamentalVerdict:
             "augmented_gate": self.augmented_gate.to_dict(),
             "normalized": self.normalized.to_dict(),
             "expectations": self.expectations.to_dict(),
-            "data_lineage": json.loads(json.dumps(self.data_lineage)),
+            "data_lineage": json.loads(json.dumps(self.data_lineage, allow_nan=False)),
             "deterministic_hash": self.deterministic_hash,
         }
 
@@ -250,6 +250,6 @@ class FundamentalVerdict:
             augmented_gate=augmented_gate,
             normalized=normalized,
             expectations=expectations,
-            data_lineage=json.loads(json.dumps(data.get("data_lineage", {}))),
+            data_lineage=json.loads(json.dumps(data.get("data_lineage", {}), allow_nan=False)),
             deterministic_hash=data.get("deterministic_hash", ""),
         )

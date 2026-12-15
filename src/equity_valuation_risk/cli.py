@@ -33,7 +33,10 @@ def _print_help() -> None:
 Usage:
   evr <command> [args...]
 
-Unified Core Commands:
+Unified Subjective Research Entry Point:
+  research    Unified deep research workbench (init / run / fqe / cpe-init / cpe-seed / qa)
+
+Unified Core Commands (independent):
   evaluate    Run full 3-stage deterministic pipeline (Gate -> Normalizer -> Expectations)
   gate        Run Stage 1 Survival & Governance Gate (quant_only vs augmented)
   dossier     Generate agent investigation dossier from a ledger
@@ -46,6 +49,8 @@ Legacy Domain Commands:
   forensics   Endogenous financial forensics, fragility scorecard, and forensics_gate
 
 Examples:
+  evr research run --ledger ledger.json --case research_cases/case_20260412_600519
+  evr research fqe --input sample_financial_facts.json --case research_cases/case_20260412_600519
   evr evaluate --input ledger.json --facts facts.json --out verdict.json --markdown report.md
   evr gate --input ledger.json --out gate.json
   evr dossier --input ledger.json --out dossier.json
@@ -329,6 +334,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     domain, rest = args[0], args[1:]
+    if domain == "research":
+        from equity_valuation_risk.deep_research.cli import main as research_main
+
+        rc = research_main(rest)
+        return 0 if rc is None else int(rc)
     if domain == "evaluate":
         return _dispatch_evaluate(rest)
     if domain == "gate":
@@ -351,10 +361,15 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         rc = forensics_main(rest)
         return 0 if rc is None else int(rc)
+    if domain == "earnings":
+        from equity_valuation_risk.earnings.cli import main as earnings_main
+
+        rc = earnings_main(rest)
+        return 0 if rc is None else int(rc)
 
     print(
-        f"Unknown command: {domain!r}. Use 'evaluate', 'gate', 'dossier', 'export-fpe', "
-        "'benchmark', 'valuation', 'risk', or 'forensics'.",
+        f"Unknown command: {domain!r}. Use 'research', 'evaluate', 'gate', 'dossier', "
+        "'export-fpe', 'benchmark', 'valuation', 'risk', 'forensics', or 'earnings'.",
         file=sys.stderr,
     )
     return 2

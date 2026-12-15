@@ -6,7 +6,7 @@ import math
 import re
 import time
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import date, timedelta
 from typing import Any
 
 import requests
@@ -220,7 +220,7 @@ class EastMoneyProvider:
         horizon_days: int = 90,
     ) -> list[dict[str, Any]]:
         """Fetch upcoming restricted share unlock events within [as_of_date, as_of_date + horizon_days]."""
-        end_dt = (datetime.strptime(as_of_date, "%Y-%m-%d") + timedelta(days=horizon_days)).strftime("%Y-%m-%d")
+        end_dt = (date.fromisoformat(as_of_date) + timedelta(days=horizon_days)).isoformat()
         try:
             res = self._get_cached_json(
                 DATACENTER_URL,
@@ -275,14 +275,21 @@ class EastMoneyProvider:
         if not pit_dt:
             return True
         if self.strict_next_day_pit:
-            return is_pit_available(next_trading_day_open(pit_dt), str(as_of).strip())
+            try:
+                avail = next_trading_day_open(pit_dt)
+            except ValueError:
+                return False  # Fail-closed on malformed PIT date
+            return is_pit_available(avail, str(as_of).strip())
         return is_pit_available(pit_dt, str(as_of).strip())
 
     def _parse_merged_row(self, row: dict[str, Any]) -> dict[str, Any]:
         period_end = str(row.get("REPORT_DATE") or "")[:10]
         notice_date = str(row.get("NOTICE_DATE") or "")[:10]
         published_date = notice_date or period_end
-        known_at = next_trading_day_open(published_date) if len(published_date) == 10 else ""
+        try:
+            known_at = next_trading_day_open(published_date) if len(published_date) == 10 else ""
+        except ValueError:
+            known_at = ""
 
         def _g(*cols: str) -> float | None:
             for c in cols:
@@ -368,7 +375,7 @@ class EastMoneyProvider:
         """Fetch a PIT-safe canonical financial ledger from EastMoney free endpoints."""
         code, secucode, em_code = normalize_cn_symbol(symbol)
         as_of_date = str(as_of).strip()[:10]
-        as_of_dt = datetime.strptime(as_of_date, "%Y-%m-%d")
+        as_of_dt = date.fromisoformat(as_of_date)
         lookback_quarters = max(8, min(32, lookback_years * 4 + 4))
         warnings: list[str] = []
 
@@ -433,7 +440,10 @@ class EastMoneyProvider:
         for rel in restricted_releases:
             ratio = _to_float(rel.get("free_ratio")) or 0.0
             pct = ratio * 100.0 if ratio <= 1.0 else ratio
-            days_until = (datetime.strptime(rel["free_date"], "%Y-%m-%d") - as_of_dt).days
+            try:
+                days_until = (date.fromisoformat(rel["free_date"]) - as_of_dt).days
+            except ValueError:
+                continue
             if 0 <= days_until <= 90:
                 unlock_90d_pct += pct
             if 0 <= days_until <= 30:

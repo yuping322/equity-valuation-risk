@@ -10,6 +10,7 @@
 
 | 模块 | 包路径 | 核心能力 |
 |---|---|---|
+| **Deep Research** | `equity_valuation_risk.deep_research` | 主观研究统一入口工作台（Case 管理、FQE 盈利质量与调账台账、CPE 竞争格局脚手架与同行定量种子、QA 证据链与 EVR 跨引擎审计）；Agent Skills 独立存放于 `agent_skills/` |
 | **Valuation** | `equity_valuation_risk.valuation` | DCF、Comps、行业模型（金融/资源/项目融资/REIT/SaaS/VC）、Reverse DCF、二维敏感性矩阵、历史估值锚点、批量安全边际与快照 diff |
 | **Risk Monitor** | `equity_valuation_risk.risk_monitor` | 9 维度 31 条风控规则引擎、公告/新闻/异动事件驱动重算、告警生命周期状态机、PIT 回放、组合风险聚合与 MCP 工具 |
 | **Forensics** | `equity_valuation_risk.forensics` | 内生财务取证（OCF/NI 四象限、存贷双高、Sloan 应计、应收/存货剪刀差）、行业路由、同行截面标准化、因果红旗图与 `forensics_gate`（`PASS / WATCH / REDUCE / VETO`） |
@@ -39,10 +40,17 @@ pip install -e ".[all]"
 可选环境变量：
 - `EVR_CACHE_DIR`：自定义缓存目录（默认 `~/.cache/equity-valuation-risk`）
 - `EVR_STATE_DIR`：自定义风控状态数据库目录（默认 `~/.local/state/equity-valuation-risk`）
+- `EVR_RESEARCH_DIR`：自定义深度研究 Case 目录（默认当前目录下 `research_cases/`）
 
 ### 2. 常用命令
 
 ```bash
+# 主观深度研究工作台（统一入口，各子模块亦可独立运行）
+evr research run --ledger ./ledger.json --case research_cases/case_20260412_600519
+evr research fqe --input src/equity_valuation_risk/deep_research/examples/sample_financial_facts.json --case research_cases/case_20260412_600519
+evr research cpe-init --case research_cases/case_20260412_600519 --ticker 600519 --name 贵州茅台
+evr research qa --case research_cases/case_20260412_600519
+
 # 估值引擎：离线样例运行 / 在线单股估值 / 批量估值 / 快照对比
 evr valuation run --input src/equity_valuation_risk/valuation/examples/sample_input.json --outdir ./val_out --no-charts
 evr valuation fetch 600519 --market CN --out ./600519_input.json

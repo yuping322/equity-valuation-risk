@@ -34,9 +34,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[charts,dev]"
           evr --help
+          evr research --help
           evr valuation --help
           evr risk --help
           evr forensics --help
+          evr earnings --help
 
       - name: Gate 2 - Repository isolation static audit
         run: pytest -v tests/common/test_repo_isolation.py
@@ -57,7 +59,12 @@ jobs:
           import subprocess
           import tempfile
           from pathlib import Path
-          from equity_valuation_risk.common.paths import forensics_examples_dir, valuation_examples_dir
+          from equity_valuation_risk.common.paths import (
+              deep_research_examples_dir,
+              earnings_examples_dir,
+              forensics_examples_dir,
+              valuation_examples_dir,
+          )
 
           with tempfile.TemporaryDirectory() as tmp:
               root = Path(tmp)
@@ -107,5 +114,57 @@ jobs:
               ff_gate = json.loads((ff_out / "forensics" / "forensics_gate.json").read_text(encoding="utf-8"))
               assert ff_gate["gate_action"] in {"PASS", "WATCH", "REDUCE", "VETO"}
 
-          print("All 3 offline CLI smoke tests passed.")
+              # 4. Deep Research offline smoke (FQE -> CPE scaffold -> QA -> IC Memo)
+              dr_case = root / "case_20260412_600519"
+              subprocess.run(
+                  [
+                      "evr", "research", "fqe",
+                      "--input", str(deep_research_examples_dir() / "sample_financial_facts.json"),
+                      "--case", str(dr_case),
+                  ],
+                  check=True,
+              )
+              subprocess.run(
+                  [
+                      "evr", "research", "cpe-init",
+                      "--case", str(dr_case),
+                      "--ticker", "600519",
+                      "--name", "贵州茅台",
+                  ],
+                  check=True,
+              )
+              subprocess.run(
+                  [
+                      "evr", "research", "qa",
+                      "--case", str(dr_case),
+                      "--skip-cpe",
+                  ],
+                  check=True,
+              )
+              subprocess.run(
+                  [
+                      "evr", "research", "memo",
+                      "--case", str(dr_case),
+                  ],
+                  check=True,
+              )
+              dr_qa = json.loads((dr_case / "integrated" / "qa_report.json").read_text(encoding="utf-8"))
+              assert dr_qa["qa_verdict"] in {"Pass", "Pass with Issues"}
+              assert (dr_case / "integrated" / "ic_memo.md").exists()
+
+              # 5. Earnings expectation-gap offline smoke
+              eeg_out = root / "eeg_rank.json"
+              subprocess.run(
+                  [
+                      "evr", "earnings", "rank",
+                      "--input", str(earnings_examples_dir() / "sample_events.json"),
+                      "--out", str(eeg_out),
+                  ],
+                  check=True,
+              )
+              eeg_payload = json.loads(eeg_out.read_text(encoding="utf-8"))
+              assert eeg_payload["meta"]["passed_count"] == 4
+              assert eeg_payload["candidates"][0]["stock_code"] == "600519.SH"
+
+          print("All 5 offline CLI smoke tests passed.")
           PY

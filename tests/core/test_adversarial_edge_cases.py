@@ -411,3 +411,96 @@ def test_ttl_cache_self_heals_on_corrupted_json() -> None:
         # Verify corrupted row was evicted
         row = cache.conn.execute("SELECT 1 FROM api_cache WHERE cache_key = 'k1'").fetchone()
         assert row is None
+
+
+def test_risk_monitor_ttl_cache_self_heals_corrupted_json() -> None:
+    """risk_monitor TTLCache must evict corrupted JSON rows rather than crashing."""
+    import time
+    from equity_valuation_risk.risk_monitor.data.cache import TTLCache
+
+    cache = TTLCache(":memory:")
+    cache.conn.execute(
+        "INSERT INTO api_cache (cache_key, payload_json, expires_at) VALUES (?, ?, ?)",
+        ("corrupt_key", "{bad json", time.time() + 3600),
+    )
+    cache.conn.commit()
+    assert cache.get("corrupt_key") is None
+    row = cache.conn.execute("SELECT 1 FROM api_cache WHERE cache_key = ?", ("corrupt_key",)).fetchone()
+    assert row is None
+    cache.close()
+
+
+def test_fpe_write_json_rejects_nan(tmp_path: Path, monkeypatch) -> None:
+    """write_fpe_restrictions_json must reject NaN/Inf via allow_nan=False."""
+    import pytest
+    import equity_valuation_risk.exporters.fpe_restrictions as fpe_mod
+
+    monkeypatch.setattr(
+        fpe_mod,
+        "export_fpe_trading_restrictions",
+        lambda verdicts, as_of=None: {"bad": float("nan")},
+    )
+    out = tmp_path / "fpe_nan.json"
+    with pytest.raises(ValueError):
+        fpe_mod.write_fpe_restrictions_json([], out)
+
+
+def test_providers_fail_closed_on_malformed_pit_dates() -> None:
+    """Malformed upstream dates must fail-closed instead of crashing providers."""
+    from equity_valuation_risk.providers.eastmoney_provider import EastMoneyProvider
+    from equity_valuation_risk.providers.lixinger_provider import LixingerProvider, pit_filter_records
+
+    kept = pit_filter_records(
+        [
+            {"reportDate": "not-a-date"},
+            {"reportDate": "2025-02-30"},
+            {"reportDate": "2025-04-29"},
+        ],
+        as_of_date="2025-05-01T09:30:00+08:00",
+        strict_next_day=True,
+    )
+    assert len(kept) == 1
+    assert kept[0]["reportDate"] == "2025-04-29"
+
+    em = EastMoneyProvider(strict_next_day_pit=True)
+    assert em._keep_pit("not-a-date", "2025-03-31", "2025-05-01") is False
+    assert em._keep_pit("2025-02-30", "2025-03-31", "2025-05-01") is False
+
+    lx_row = LixingerProvider._parse_fs_row(
+        {"date": "2025-03-31", "reportDate": "invalid-dt"},
+        as_of="2025-05-01",
+    )
+    assert lx_row["known_at"] == ""
+
+    em_row = em._parse_merged_row({"REPORT_DATE": "2025-03-31", "NOTICE_DATE": "2025-02-30"})
+    assert em_row["known_at"] == ""
+
+
+def test_normalize_cn_symbol_rejects_empty_and_non_digit() -> None:
+    """Empty, whitespace, or non-digit symbols must raise ValueError instead of '000000.SZ'."""
+    import pytest
+    from equity_valuation_risk.providers.protocol import normalize_cn_symbol
+
+    for bad in ("", "   ", "AAPL", "SH", ".SZ", "1234567"):
+        with pytest.raises(ValueError):
+            normalize_cn_symbol(bad)
+    assert normalize_cn_symbol("CN:600519") == ("600519", "600519.SH", "SH600519")
+    assert normalize_cn_symbol("920001") == ("920001", "920001.BJ", "BJ920001")
+
+
+def test_mcp_export_fpe_deduplicates_fail_closed() -> None:
+    """Duplicate instrument_ids in MCP evr_export_fpe_restrictions must fail-closed."""
+    from equity_valuation_risk.agent_bridge.mcp_tools import evr_export_fpe_restrictions
+
+    res = evr_export_fpe_restrictions(
+        [
+            {"instrument_id": "CN:600519", "symbol": "600519.SH", "augmented_gate": {"action": "PASS", "max_weight_cap": 1.0, "veto_reasons": [], "warnings": []}},
+            {"instrument_id": "CN:600519", "symbol": "600519.SH", "augmented_gate": {"action": "VETO", "max_weight_cap": 0.0, "veto_reasons": ["CSRC filing"], "warnings": []}},
+        ]
+    )
+    assert res["total_evaluated"] == 1
+    assert res["blocked_ids"] == ["CN:600519"]
+    assert res["cleared_ids"] == []
+    assert len(res["restricted_instruments"]) == 1
+    assert res["restricted_instruments"][0]["action"] == "BLOCK_BUY"
+    assert res["restricted_instruments"][0]["max_weight_cap"] == 0.0

@@ -68,7 +68,7 @@ class FeatureBuilder:
             batch_errors,
             "financial_statements",
         )
-        st_set = self._safe_call(lambda: self.akshare.fetch_st_codes(), set(), batch_errors, "akshare_st_list")
+        st_set = self._safe_call(self.akshare.fetch_st_codes, set(), batch_errors, "akshare_st_list")
         if getattr(self.akshare, "last_error", None):
             batch_errors.append(str(self.akshare.last_error))
 
@@ -568,7 +568,7 @@ class FeatureBuilder:
                         idt = str(inq.get("date") or bundle.as_of_date)[:10]
                         try:
                             days = (as_of_dt - datetime.strptime(idt, "%Y-%m-%d")).days
-                            max_unresolved = max(max_unresolved, max(0, days))
+                            max_unresolved = max(max_unresolved, 0, days)
                         except ValueError:
                             pass
                 bundle.features["exchange_inquiry_unresolved_days"] = FeatureValue(

@@ -18,12 +18,19 @@ def normalize_cn_symbol(raw: str) -> tuple[str, str, str]:
         ``"BJ830799"`` -> ``("830799", "830799.BJ", "BJ830799")``
     """
     s = str(raw).strip().upper()
+    if s.startswith("CN:"):
+        s = s[3:].strip()
+    if not s:
+        raise ValueError(f"Invalid empty A-share symbol: {raw!r}")
     if "." in s:
-        code = s.split(".")[0].zfill(6)
+        raw_code = s.split(".")[0].strip()
     elif s.startswith(("SH", "SZ", "BJ")) and len(s) >= 8:
-        code = s[2:].zfill(6)
+        raw_code = s[2:].strip()
     else:
-        code = s.zfill(6)
+        raw_code = s
+    if not raw_code or not raw_code.isdigit() or len(raw_code) > 6:
+        raise ValueError(f"Invalid A-share symbol: {raw!r}")
+    code = raw_code.zfill(6)
     if code.startswith(("4", "8", "92")):
         exchange = "BJ"
     elif code.startswith(("6", "9")):

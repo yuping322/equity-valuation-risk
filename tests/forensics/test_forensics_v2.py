@@ -15,10 +15,9 @@ import pytest
 from equity_valuation_risk.forensics.adapters.financial_fetcher import assemble_forensics_input, merge_risk_monitor_signals, normalize_cn_symbol
 from equity_valuation_risk.forensics.engine.combos import compute_combo_score
 from equity_valuation_risk.forensics.engine.gate import build_forensics_gate
-from equity_valuation_risk.forensics.engine.graph import build_monitor_plan, build_red_flag_graph, build_scorecard
+from equity_valuation_risk.forensics.engine.graph import build_monitor_plan, build_red_flag_graph
 from equity_valuation_risk.forensics.engine.scoring import (
     PointSignal,
-    band,
     classify_sector_profile,
     compute_fragility_score,
     score_cash_debt_paradox,

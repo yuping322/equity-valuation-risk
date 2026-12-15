@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 from datetime import date
 from pathlib import Path
-import sys
 
 from equity_valuation_risk.common.paths import risk_monitor_rules_dir, risk_monitor_templates_dir
 from equity_valuation_risk.risk_monitor.engine.evaluator import (

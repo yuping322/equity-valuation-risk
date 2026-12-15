@@ -48,6 +48,42 @@ def forensics_examples_dir() -> Path:
     return forensics_root() / "examples"
 
 
+def deep_research_root() -> Path:
+    return PACKAGE_ROOT / "deep_research"
+
+
+def deep_research_contracts_dir() -> Path:
+    return deep_research_root() / "contracts"
+
+
+def deep_research_rules_dir() -> Path:
+    return deep_research_root() / "rules"
+
+
+def deep_research_examples_dir() -> Path:
+    return deep_research_root() / "examples"
+
+
+def earnings_root() -> Path:
+    return PACKAGE_ROOT / "earnings"
+
+
+def earnings_examples_dir() -> Path:
+    return earnings_root() / "examples"
+
+
+def earnings_schemas_dir() -> Path:
+    return earnings_root() / "schemas"
+
+
+def default_research_dir() -> Path:
+    """Return the root directory for research cases, configurable via EVR_RESEARCH_DIR."""
+    override = os.getenv("EVR_RESEARCH_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.cwd() / "research_cases"
+
+
 def default_cache_dir() -> Path:
     """Return a writable cache directory configurable via EVR_CACHE_DIR."""
     override = os.getenv("EVR_CACHE_DIR", "").strip()

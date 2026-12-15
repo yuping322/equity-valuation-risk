@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
 
 from equity_valuation_risk.valuation.adapters.data_builder import DataBuilder

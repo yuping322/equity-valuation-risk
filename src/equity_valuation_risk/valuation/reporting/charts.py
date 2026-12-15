@@ -165,7 +165,7 @@ def generate_football_field_chart(summary: Dict[str, Any], out_path: Path) -> Op
     palette = ["#2563EB", "#3B82F6", "#0D9488", "#14B8A6", "#6366F1", "#8B5CF6", "#D97706"]
 
     all_x: List[float] = []
-    for idx, (label, lo, hi, mid) in enumerate(bars):
+    for idx, (_label, lo, hi, mid) in enumerate(bars):
         color = palette[idx % len(palette)]
         width = max(hi - lo, 0.01)
         ax.barh(idx, width, left=lo, height=0.46, color=color, alpha=0.82, edgecolor="#1E293B", linewidth=0.6)

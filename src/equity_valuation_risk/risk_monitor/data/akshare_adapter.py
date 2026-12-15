@@ -107,7 +107,7 @@ class AkShareAdapter:
             df = self._ak.stock_bid_ask_em(symbol=code)
             if df is None or len(df) == 0:
                 return None
-            kv = dict(zip(df.iloc[:, 0].astype(str), df.iloc[:, 1]))
+            kv = dict(zip(df.iloc[:, 0].astype(str), df.iloc[:, 1], strict=False))
             total = 0.0
             for lvl in range(1, 6):
                 p = float(kv.get(f"buy_{lvl}", 0) or 0)

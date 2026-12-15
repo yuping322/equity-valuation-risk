@@ -4,9 +4,7 @@
 from __future__ import annotations
 
 import json
-import sys
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 
 from equity_valuation_risk.common.paths import (
     risk_monitor_fixtures_dir,

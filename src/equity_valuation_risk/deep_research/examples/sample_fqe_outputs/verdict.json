@@ -1,0 +1,154 @@
+{
+  "company": "600519",
+  "as_of_date": "2026-03-24",
+  "normalized_earnings": {
+    "reported_net_income": 80500.0,
+    "adjusted_net_income": 80500.0,
+    "adjustments": []
+  },
+  "scores": {
+    "earnings_quality": 0.4047,
+    "accrual_quality": 0.0383,
+    "cash_quality": 0.4735,
+    "balance_sheet_quality": 1.0,
+    "governance_quality": 1.0,
+    "overall": 0.2872
+  },
+  "score_metadata": {
+    "accrual_quality": {
+      "formula": "(NI - OCF) / avg_total_assets，均值后取反映射到 [0,1]",
+      "denominator_priority": "total_assets > equity（fallback）",
+      "good_anchor": "avg_accrual_ratio <= -0.02",
+      "bad_anchor": "avg_accrual_ratio >= 0.08"
+    },
+    "cash_quality": {
+      "formula": "0.55 * score(OCF/NI) + 0.45 * score(FCF/NI)"
+    },
+    "balance_sheet_quality": {
+      "formula": "0.5 * (1 - score(goodwill/equity)) + 0.5 * (1 - score(net_debt/equity))"
+    },
+    "earnings_quality": {
+      "formula": "0.40 * accrual_quality + 0.40 * cash_quality + 0.20 * governance_quality"
+    },
+    "overall": {
+      "formula": "0.25*earnings + 0.20*accrual + 0.25*cash + 0.20*bs + 0.10*gov - penalty",
+      "penalty_cap": 0.25,
+      "penalty_per_high_flag": 0.08,
+      "penalty_per_medium_flag": 0.04
+    }
+  },
+  "red_flags": [
+    {
+      "id": "flag_ocf_support_2025FY",
+      "severity": "medium",
+      "category": "cash_quality",
+      "title": "经营现金流无法支撑报告净利润",
+      "description": "2025FY OCF/NI=0.73，低于 0.80",
+      "rule_id": "fq_cash_003",
+      "evidence_refs": [
+        "evi_metric_600519_2026-03-24_operating_cash_flow_2025FY",
+        "evi_metric_600519_2026-03-24_net_income_2025FY"
+      ],
+      "possible_explanations": [
+        "营运资本占用上升",
+        "收入确认与回款错配",
+        "一次性利润或应计偏高"
+      ],
+      "status": "open"
+    },
+    {
+      "id": "flag_ocf_trend_2025FY",
+      "severity": "high",
+      "category": "cash_quality",
+      "title": "OCF/NI 连续 2 期低于 85%（持续恶化）",
+      "description": "连续 2 期（2024FY, 2025FY）OCF/NI 均 < 0.85",
+      "rule_id": "fq_cash_003t",
+      "evidence_refs": [
+        "evi_metric_600519_2026-03-24_operating_cash_flow_2024FY",
+        "evi_metric_600519_2026-03-24_operating_cash_flow_2025FY",
+        "evi_metric_600519_2026-03-24_net_income_2024FY",
+        "evi_metric_600519_2026-03-24_net_income_2025FY"
+      ],
+      "possible_explanations": [
+        "盈利质量系统性下滑",
+        "应计利润持续累积",
+        "营运资本管理恶化"
+      ],
+      "status": "open"
+    },
+    {
+      "id": "flag_fcf_support_2025FY",
+      "severity": "medium",
+      "category": "cash_quality",
+      "title": "自由现金流覆盖不足",
+      "description": "2025FY FCF/NI=0.53，低于 0.60（FCF=OCF-Capex）",
+      "rule_id": "fq_cash_005",
+      "evidence_refs": [
+        "evi_metric_600519_2026-03-24_operating_cash_flow_2025FY",
+        "evi_metric_600519_2026-03-24_capex_2025FY",
+        "evi_metric_600519_2026-03-24_net_income_2025FY"
+      ],
+      "possible_explanations": [
+        "高资本开支阶段",
+        "营运资本拖累",
+        "利润质量偏弱"
+      ],
+      "status": "open"
+    },
+    {
+      "id": "flag_ar_vs_rev_2025FY",
+      "severity": "medium",
+      "category": "revenue_quality",
+      "title": "应收增速显著快于收入增速",
+      "description": "2025FY AR YoY=39.7%，Revenue YoY=4.8%，差值=34.9%",
+      "rule_id": "fq_rev_001",
+      "evidence_refs": [
+        "evi_metric_600519_2026-03-24_accounts_receivable_2025FY",
+        "evi_metric_600519_2026-03-24_revenue_2025FY"
+      ],
+      "possible_explanations": [
+        "渠道压货",
+        "账期拉长",
+        "回款风险上升",
+        "确认节奏前置"
+      ],
+      "status": "open"
+    },
+    {
+      "id": "flag_ar_rev_trend_2025FY",
+      "severity": "medium",
+      "category": "revenue_quality",
+      "title": "应收/收入比率连续 2 期上升（持续恶化）",
+      "description": "连续 2 期（2024FY, 2025FY）应收占收入比逐期扩大",
+      "rule_id": "fq_rev_001t",
+      "evidence_refs": [
+        "evi_metric_600519_2026-03-24_accounts_receivable_2024FY",
+        "evi_metric_600519_2026-03-24_accounts_receivable_2025FY",
+        "evi_metric_600519_2026-03-24_revenue_2024FY",
+        "evi_metric_600519_2026-03-24_revenue_2025FY"
+      ],
+      "possible_explanations": [
+        "回款周期系统性拉长",
+        "收入质量下降",
+        "客户信用风险累积"
+      ],
+      "status": "open"
+    }
+  ],
+  "key_strengths": [],
+  "key_uncertainties": [
+    "收入确认与回款匹配关系需进一步核验（应收与收入增速差异）",
+    "OCF/NI 趋势性下滑，需核查是否为结构性盈利质量问题"
+  ],
+  "verdict": {
+    "grade": "D",
+    "summary": "以应计质量、现金转化、资产负债表风险与治理基础信号为核心的 FQE MVP 结论。 当前命中红旗 5 项（含趋势），整体评分=0.29，等级=D。",
+    "confidence": 0.7,
+    "grade_thresholds": {
+      "A": 0.8,
+      "B": 0.65,
+      "C": 0.45,
+      "D": 0.0
+    }
+  }
+}

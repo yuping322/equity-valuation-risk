@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import json
 import math
-import warnings
-from pathlib import Path
 from typing import Any, Dict
 
 import pytest
@@ -21,7 +19,6 @@ import pytest
 from equity_valuation_risk.common.paths import valuation_examples_dir
 from equity_valuation_risk.valuation.core.engine import (
     Issues,
-    build_projections,
     calc_comps,
     calc_dcf,
     compute_irr,

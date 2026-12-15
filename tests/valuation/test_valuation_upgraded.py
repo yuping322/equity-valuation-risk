@@ -23,8 +23,6 @@ from __future__ import annotations
 
 import copy
 import json
-import sys
-from pathlib import Path
 
 from equity_valuation_risk.common.paths import valuation_examples_dir
 
@@ -47,8 +45,7 @@ from equity_valuation_risk.valuation.core.engine import (
     run_valuation,
 )
 from equity_valuation_risk.valuation.reporting.batch_runner import load_batch_targets, run_batch
-from equity_valuation_risk.valuation.reporting.charts import generate_football_field_chart, generate_sensitivity_heatmap
-from equity_valuation_risk.valuation.reporting.snapshot import archive_case, diff_snapshots, list_snapshots
+from equity_valuation_risk.valuation.reporting.snapshot import diff_snapshots, list_snapshots
 
 SAMPLE_INPUT = valuation_examples_dir() / "sample_input.json"
 

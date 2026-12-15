@@ -816,8 +816,8 @@ def calc_comps(
             issues.add_warning(f"Incomplete multiple stats for {multiple_key}; skipped.")
             continue
 
-        def to_equity(value: float) -> float:
-            if _multiple_is_ev_based(multiple_key):
+        def to_equity(value: float, _mkey: str = multiple_key) -> float:
+            if _multiple_is_ev_based(_mkey):
                 return ev_to_equity(value, balance_sheet)
             return value
 

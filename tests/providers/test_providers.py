@@ -701,3 +701,30 @@ def test_eastmoney_end_cash_fallback_and_st_name_guard() -> None:
     assert canonical.periods[0].cash_and_equivalents_end == pytest.approx(2.4e8)
     assert raw["periods"][0]["restricted_cash_gap"] == pytest.approx(0.6e8)
 
+
+def test_lixinger_live_schema_sw2021_l3_without_level_and_profile_fallback() -> None:
+    """Live Lixinger cn/company/industries omits 'level' and cn/company may 403 on free tier."""
+
+    def fake_query(endpoint: str, params: dict) -> dict:
+        if endpoint == "cn/company":
+            raise RuntimeError("403 Client Error: Forbidden")
+        if endpoint == "cn/company/profile":
+            return {"code": 1, "data": [{"stockCode": "600519", "companyName": "贵州茅台酒股份有限公司"}]}
+        if endpoint == "cn/company/industries":
+            return {
+                "code": 1,
+                "data": [
+                    {"areaCode": "cn", "stockCode": "340000", "source": "sw_2021", "name": "食品饮料"},
+                    {"areaCode": "cn", "stockCode": "340500", "source": "sw_2021", "name": "白酒"},
+                    {"areaCode": "cn", "stockCode": "340501", "source": "sw_2021", "name": "白酒"},
+                ],
+            }
+        return {"code": 1, "data": []}
+
+    provider = LixingerProvider(query_fn=fake_query, rate_limiter=RateLimiter(calls_per_second=1000.0))
+    ledger = provider.fetch_ledger("600519", as_of="2026-05-15", lookback_years=1)
+    assert ledger["name"] == "贵州茅台酒股份有限公司"
+    assert ledger["market_data"]["sw_l3_code"] == "340501"
+    assert ledger["market_data"]["sw_l3_industry"] == "白酒"
+
+

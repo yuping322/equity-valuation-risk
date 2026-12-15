@@ -16,7 +16,7 @@ from urllib3.util.retry import Retry
 
 API_BASE = "https://open.lixinger.com/api"
 USER_AGENT = (
-    "Mozilla/5.0 (compatible; EquityValuationRisk/0.1; "
+    "Mozilla/5.0 (compatible; EquityValuationRisk/1.0; "
     "+https://github.com/yuping322/equity-valuation-risk)"
 )
 
