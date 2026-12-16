@@ -16,11 +16,25 @@ SCHEMA_VERSION = "qualitative_fact_bundle/1.0"
 
 
 class SourceTier(str, Enum):
-    """Evidence reliability tier for qualitative facts."""
+    """Evidence reliability tier for qualitative facts.
+
+    - T1: OFFICIAL_FILING (exchange filings, audited reports, official inquiry replies)
+    - T2: INDUSTRY_AUTHORITY (industry associations, customs, national statistics)
+    - T3: TIER1_FINANCIAL_MEDIA / UNVERIFIED_RUMOR (investigation triggers only)
+    """
 
     OFFICIAL_FILING = "official_filing"
+    INDUSTRY_AUTHORITY = "industry_authority"
     TIER1_FINANCIAL_MEDIA = "tier1_financial_media"
     UNVERIFIED_RUMOR = "unverified_rumor"
+
+
+class EvidenceAction(str, Enum):
+    """Downstream research action gated by evidence reliability tier."""
+
+    ACCOUNTING_ADJUSTMENT = "accounting_adjustment"
+    COMPETITIVE_ASSUMPTION = "competitive_assumption"
+    INVESTIGATION_TRIGGER = "investigation_trigger"
 
 
 class FactValidationError(ValueError):
@@ -29,6 +43,50 @@ class FactValidationError(ValueError):
 
 class PITViolationError(FactValidationError):
     """Raised when a fact violates strict Point-In-Time (PIT) causal ordering."""
+
+
+_TIER_PERMISSIONS: dict[SourceTier, dict[EvidenceAction, bool]] = {
+    SourceTier.OFFICIAL_FILING: {
+        EvidenceAction.ACCOUNTING_ADJUSTMENT: True,
+        EvidenceAction.COMPETITIVE_ASSUMPTION: True,
+        EvidenceAction.INVESTIGATION_TRIGGER: True,
+    },
+    SourceTier.INDUSTRY_AUTHORITY: {
+        EvidenceAction.ACCOUNTING_ADJUSTMENT: False,
+        EvidenceAction.COMPETITIVE_ASSUMPTION: True,
+        EvidenceAction.INVESTIGATION_TRIGGER: True,
+    },
+    SourceTier.TIER1_FINANCIAL_MEDIA: {
+        EvidenceAction.ACCOUNTING_ADJUSTMENT: False,
+        EvidenceAction.COMPETITIVE_ASSUMPTION: False,
+        EvidenceAction.INVESTIGATION_TRIGGER: True,
+    },
+    SourceTier.UNVERIFIED_RUMOR: {
+        EvidenceAction.ACCOUNTING_ADJUSTMENT: False,
+        EvidenceAction.COMPETITIVE_ASSUMPTION: False,
+        EvidenceAction.INVESTIGATION_TRIGGER: True,
+    },
+}
+
+
+def classify_evidence_tier_permissions(source_tier: SourceTier | str) -> dict[str, bool]:
+    """Return allowed downstream actions for a given SourceTier."""
+    tier = SourceTier(source_tier)
+    perms = _TIER_PERMISSIONS[tier]
+    return {action.value: allowed for action, allowed in perms.items()}
+
+
+def validate_evidence_tier_for_action(
+    source_tier: SourceTier | str,
+    action: EvidenceAction | str,
+) -> None:
+    """Enforce evidence tier gate (T1-only accounting adjustments, T2 industry, T3 investigation-only)."""
+    tier = SourceTier(source_tier)
+    resolved_action = EvidenceAction(action)
+    if not _TIER_PERMISSIONS[tier][resolved_action]:
+        raise FactValidationError(
+            f"Source tier '{tier.value}' is not permitted for action '{resolved_action.value}'."
+        )
 
 
 @dataclass(frozen=True)
@@ -255,17 +313,12 @@ def _enforce_pit(
 def validate_fact_bundle(
     raw: dict[str, Any] | QualitativeFactBundle,
     decision_at: str,
+    *,
+    strict_accounting_tier: bool = False,
 ) -> QualitativeFactBundle:
     """Validate a QualitativeFactBundle fail-closed with strict PIT enforcement.
 
-    Args:
-        raw: Raw dictionary or QualitativeFactBundle instance to validate.
-        decision_at: Authoritative ISO-8601 decision timestamp; any fact with
-            ``known_at > decision_at`` or ``published_at > known_at`` raises
-            ``PITViolationError``.
-
-    Returns:
-        A validated ``QualitativeFactBundle`` instance.
+    When ``strict_accounting_tier=True``, accounting_facts must carry ``OFFICIAL_FILING`` (T1).
     """
     decision_dt = _parse_iso_timestamp(decision_at, "decision_at", end_of_day_if_date_only=True)
 
@@ -278,7 +331,6 @@ def validate_fact_bundle(
             f"Expected dict or QualitativeFactBundle, got {type(raw).__name__}."
         )
 
-    # Apply canonical defaults only for omitted optional envelope fields, never overriding invalid types.
     if "schema_version" not in payload:
         payload["schema_version"] = SCHEMA_VERSION
     if "decision_at" not in payload:
@@ -288,7 +340,6 @@ def validate_fact_bundle(
     if "event_facts" not in payload:
         payload["event_facts"] = []
 
-    # Normalize SourceTier enums if caller passed enum members inside a plain dict.
     for list_key in ("accounting_facts", "event_facts"):
         items = payload.get(list_key)
         if isinstance(items, list):
@@ -323,6 +374,9 @@ def validate_fact_bundle(
         source_url = _validate_http_url(item["source_url"], ctx)
         evidence_quote = _validate_non_empty_text(item["evidence_quote"], "evidence_quote", ctx)
         _enforce_pit(item["published_at"], item["known_at"], decision_dt, decision_at, ctx)
+        tier = SourceTier(item["source_tier"])
+        if strict_accounting_tier:
+            validate_evidence_tier_for_action(tier, EvidenceAction.ACCOUNTING_ADJUSTMENT)
 
         validated_accounting.append(
             AccountingFootnoteFact(
@@ -330,7 +384,7 @@ def validate_fact_bundle(
                 amount_cny=amount_cny,
                 published_at=item["published_at"].strip(),
                 known_at=item["known_at"].strip(),
-                source_tier=SourceTier(item["source_tier"]),
+                source_tier=tier,
                 source_url=source_url,
                 evidence_quote=evidence_quote,
             )

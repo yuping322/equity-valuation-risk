@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "equity-valuation-risk/contracts/schemas/data_gap.schema.json",
+  "title": "Research Data Gap Declaration",
+  "description": "Explicit, machine-readable declaration of missing inputs, blocked metrics, and fallback handling.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "gap_id",
+    "module",
+    "missing_field",
+    "missing_reason",
+    "blocked_metrics",
+    "fallback_method",
+    "remediation"
+  ],
+  "properties": {
+    "gap_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "module": {
+      "type": "string",
+      "minLength": 1
+    },
+    "missing_field": {
+      "type": "string",
+      "minLength": 1
+    },
+    "missing_reason": {
+      "type": "string",
+      "enum": [
+        "not_disclosed",
+        "fetch_failed",
+        "not_applicable",
+        "conflict",
+        "stale_cache",
+        "unknown"
+      ]
+    },
+    "blocked_metrics": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "fallback_method": {
+      "type": "string"
+    },
+    "remediation": {
+      "type": "string"
+    }
+  }
+}

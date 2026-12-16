@@ -500,5 +500,56 @@ class TestEarningsExpectationGap(unittest.TestCase):
         self.assertGreater(full_10d, base_10d)
 
 
+    def test_tied_score_tie_breaker_prefers_clean_base_and_larger_profit(self):
+        scorer = ExpectationGapScorer(enable_forensics=True, mode="fundamental")
+        # 4 只超高增速（触及 50x 上限）且同为高扣非纯度、无一致预期/估值分位的标的
+        low_small = _make_event(
+            stock_code="002297.SZ",
+            stock_name="低基数小体量",
+            forecast_np_mid=12000.0,
+            forecast_deducted_np_mid=11800.0,
+            consensus_np=None,
+            implied_anchor_np=100.0,  # < 500万 -> low_prior_base
+            analyst_count=0,
+            days_since_consensus_update=999,
+        )
+        low_large = _make_event(
+            stock_code="300390.SZ",
+            stock_name="低基数大体量",
+            forecast_np_mid=95000.0,
+            forecast_deducted_np_mid=94000.0,
+            consensus_np=None,
+            implied_anchor_np=300.0,  # < 500万 -> low_prior_base
+            analyst_count=0,
+            days_since_consensus_update=999,
+        )
+        clean_mid = _make_event(
+            stock_code="300475.SZ",
+            stock_name="常规基数中体量",
+            forecast_np_mid=130000.0,
+            forecast_deducted_np_mid=128000.0,
+            consensus_np=None,
+            implied_anchor_np=1000.0,  # >= 500万 -> 无 low_prior_base
+            analyst_count=0,
+            days_since_consensus_update=999,
+        )
+        clean_giant = _make_event(
+            stock_code="001309.SZ",
+            stock_name="常规基数大体量",
+            forecast_np_mid=340000.0,
+            forecast_deducted_np_mid=339000.0,
+            consensus_np=None,
+            implied_anchor_np=2000.0,  # >= 500万 -> 无 low_prior_base
+            analyst_count=0,
+            days_since_consensus_update=999,
+        )
+        ranked = scorer.rank([low_small, low_large, clean_mid, clean_giant])
+        # 分数并列时：非 low_prior_base 优先，其次按预告净利润绝对体量降序
+        self.assertEqual(len({c.final_score for c in ranked}), 1)
+        self.assertEqual(
+            [c.snapshot.stock_code for c in ranked],
+            ["001309.SZ", "300475.SZ", "300390.SZ", "002297.SZ"],
+        )
+
 if __name__ == "__main__":
     unittest.main()

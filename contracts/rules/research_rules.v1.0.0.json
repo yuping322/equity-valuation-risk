@@ -1,0 +1,65 @@
+{
+  "version": "v1.0.0",
+  "effective_from": "2026-12-16",
+  "notes": "Baseline subjective fundamental research rule thresholds (strictly fundamental, zero quant/trading rules).",
+  "rules": [
+    {
+      "id": "fy_normalization_min_years",
+      "domain": "period_semantics",
+      "name": "Minimum Full Fiscal Years for Normalization",
+      "enabled": true,
+      "severity": "medium",
+      "parameters": {
+        "target_years": 5,
+        "warn_below_years": 5
+      },
+      "description": "Emit cycle coverage warning when fewer than 5 complete fiscal years are available."
+    },
+    {
+      "id": "dividend_fcf_coverage_floor",
+      "domain": "capital_allocation",
+      "name": "3Y Cumulative FCF Dividend Coverage Floor",
+      "enabled": true,
+      "severity": "high",
+      "parameters": {
+        "min_3y_fcf_dividend_coverage": 1.0,
+        "min_payout_ratio_trigger": 0.5
+      },
+      "description": "Warn when 3Y cumulative FCF/dividends falls below 1.0 alongside high payout ratio."
+    },
+    {
+      "id": "financing_funded_dividend_trap",
+      "domain": "capital_allocation",
+      "name": "Financing-Funded Dividend Trap",
+      "enabled": true,
+      "severity": "critical",
+      "parameters": {
+        "consecutive_negative_fcf_years": 2
+      },
+      "description": "Trigger hard alert when dividends are sustained across 2+ negative-FCF years with rising debt."
+    },
+    {
+      "id": "sharp_dividend_cut",
+      "domain": "capital_allocation",
+      "name": "Sharp Dividend Cut After Streak",
+      "enabled": true,
+      "severity": "medium",
+      "parameters": {
+        "min_prior_streak_years": 3,
+        "cut_drop_threshold": 0.4
+      },
+      "description": "Flag >40% single-year dividend cut following 3+ consecutive dividend years."
+    },
+    {
+      "id": "top5_counterparty_concentration",
+      "domain": "governance",
+      "name": "Top-5 Customer or Supplier Concentration Review",
+      "enabled": true,
+      "severity": "medium",
+      "parameters": {
+        "max_top5_ratio": 0.5
+      },
+      "description": "Create investigation task when top-5 customer or supplier ratio exceeds 50%."
+    }
+  ]
+}

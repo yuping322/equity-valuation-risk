@@ -221,8 +221,33 @@ class ExpectationGapScorer:
                 )
             )
 
-        candidates.sort(key=lambda c: c.final_score, reverse=True)
+        candidates.sort(key=self._candidate_sort_key)
         return EvaluationOutcome(passed=candidates, vetoed=vetoed, below_threshold=below_threshold)
+
+    @staticmethod
+    def _candidate_sort_key(c: ScoredCandidate) -> tuple[float, int, float, float, str]:
+        """
+        确定性多级排序键（升序）：
+        1. final_score 降序
+        2. 非极低基数（无 low_prior_base 标签）优先于极低基数扭亏
+        3. 预告归母净利润绝对体量（万元）降序
+        4. 财务成色 forensics_score 降序
+        5. stock_code 升序
+        """
+        has_low_prior_base = any(
+            t.startswith("low_prior_base") for t in c.gate_result.risk_tags
+        )
+        np_mid = c.snapshot.forecast_np_mid
+        profit_scale = float(np_mid) if np_mid is not None and np.isfinite(np_mid) else -float("inf")
+        final_s = float(c.final_score) if np.isfinite(c.final_score) else -float("inf")
+        forensics_s = float(c.forensics_score) if np.isfinite(c.forensics_score) else -float("inf")
+        return (
+            -final_s,
+            1 if has_low_prior_base else 0,
+            -profit_scale,
+            -forensics_s,
+            c.snapshot.stock_code,
+        )
 
     def rank(self, events: list[EarningsEventSnapshot]) -> list[ScoredCandidate]:
         """兼容历史接口：仅返回通过门禁的排序候选列表。"""

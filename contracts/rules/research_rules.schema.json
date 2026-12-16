@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "equity-valuation-risk/contracts/rules/research_rules.schema.json",
+  "title": "Versioned Fundamental Research Rules Schema",
+  "description": "Schema separating fundamental research rule definitions from versioned runtime thresholds.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "effective_from", "rules"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "effective_from": {
+      "type": "string",
+      "format": "date"
+    },
+    "notes": {
+      "type": "string"
+    },
+    "rules": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "domain", "name", "enabled", "severity", "parameters"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "domain": {
+            "type": "string",
+            "enum": ["period_semantics", "restoration", "capital_allocation", "governance", "qa"]
+          },
+          "name": { "type": "string", "minLength": 1 },
+          "enabled": { "type": "boolean" },
+          "severity": { "type": "string", "enum": ["info", "medium", "high", "critical"] },
+          "parameters": { "type": "object" },
+          "description": { "type": "string" }
+        }
+      }
+    }
+  }
+}

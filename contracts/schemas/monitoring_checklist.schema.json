@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "equity-valuation-risk/contracts/schemas/monitoring_checklist.schema.json",
+  "title": "Thesis Monitoring Checklist",
+  "description": "Structured periodic and event-driven observation checklist linked to subjective investment theses.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "checklist_id",
+    "instrument_id",
+    "thesis_id",
+    "as_of_date",
+    "review_date",
+    "review_frequency",
+    "indicators"
+  ],
+  "properties": {
+    "checklist_id": { "type": "string", "minLength": 1 },
+    "instrument_id": { "type": "string", "minLength": 1 },
+    "thesis_id": { "type": "string", "minLength": 1 },
+    "as_of_date": { "type": "string", "format": "date" },
+    "review_date": { "type": "string", "format": "date" },
+    "review_frequency": {
+      "type": "string",
+      "enum": ["EVENT_DRIVEN", "MONTHLY", "QUARTERLY", "SEMIANNUAL", "ANNUAL"]
+    },
+    "indicators": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "indicator_id",
+          "metric",
+          "period_basis",
+          "operator",
+          "threshold",
+          "consecutive_periods_required",
+          "status"
+        ],
+        "properties": {
+          "indicator_id": { "type": "string", "minLength": 1 },
+          "metric": { "type": "string", "minLength": 1 },
+          "period_basis": { "type": "string", "enum": ["FY", "YTD", "SQ", "TTM", "POINT_IN_TIME"] },
+          "operator": { "type": "string", "enum": ["<=", "<", ">=", ">", "==", "!="] },
+          "threshold": { "type": "number" },
+          "consecutive_periods_required": { "type": "integer", "minimum": 1 },
+          "status": {
+            "type": "string",
+            "enum": ["pass", "deviated_once", "forced_review", "insufficient_evidence"]
+          },
+          "notes": { "type": "string" }
+        }
+      }
+    }
+  }
+}

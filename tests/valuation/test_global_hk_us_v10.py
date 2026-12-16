@@ -15,7 +15,14 @@ Run with:
 
 from __future__ import annotations
 
+import os
+
 import pytest
+
+_LIVE_NETWORK_SKIP = pytest.mark.skipif(
+    os.getenv("EVR_RUN_LIVE_TESTS") != "1",
+    reason="Live EastMoney network test; set EVR_RUN_LIVE_TESTS=1 to run",
+)
 
 from equity_valuation_risk.valuation.adapters.data_builder import build_valuation_input, infer_industry_routing
 from equity_valuation_risk.valuation.adapters.eastmoney_global_adapter import (
@@ -197,6 +204,7 @@ def live_adapter() -> EastMoneyGlobalAdapter:
     return EastMoneyGlobalAdapter()
 
 
+@_LIVE_NETWORK_SKIP
 class TestLiveUniverseFetcher:
     def test_fetch_universe_hk(self, live_adapter: EastMoneyGlobalAdapter) -> None:
         uni = live_adapter.fetch_universe(market="HK", limit=10)
@@ -211,6 +219,7 @@ class TestLiveUniverseFetcher:
         assert all(x["market"] == "US" and x["symbol"] for x in uni)
 
 
+@_LIVE_NETWORK_SKIP
 class TestLiveEndToEndValuations:
     def test_live_10_stocks_hk_and_us(self, live_adapter: EastMoneyGlobalAdapter) -> None:
         results = {}
@@ -393,6 +402,7 @@ class TestV10StressTestUnitRegressions:
         assert w_cyc == {"dcf": 0.5, "comps": 0.5}
 
 
+@_LIVE_NETWORK_SKIP
 class TestV10StressTestLiveRegressions:
     def test_live_regressions_jpm_nvo_al_brkb_01606_06881(self, live_adapter: EastMoneyGlobalAdapter) -> None:
         # 1. US Bank (JPM): BMAININDICATOR revenue + financials routing + auto_peers

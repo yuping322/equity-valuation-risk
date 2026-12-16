@@ -1,0 +1,176 @@
+"""Standalone multi-source fundamental data provider catalog and health check tool."""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from equity_valuation_risk.common.lixinger_client import resolve_lixinger_token
+
+ProbeFn = Callable[[str], tuple[bool, str]]
+
+
+@dataclass(frozen=True)
+class ProviderSpec:
+    """Catalog metadata for a supported fundamental data provider."""
+
+    name: str
+    role: str
+    markets: tuple[str, ...]
+    env_var: str | None
+    required_package: str | None
+    is_primary: bool = False
+
+
+PROVIDER_CATALOG: tuple[ProviderSpec, ...] = (
+    ProviderSpec("lixinger", "A/HK/US fundamentals, segments, governance, announcements", ("CN", "HK", "US"), "LIXINGER_TOKEN", "requests", True),
+    ProviderSpec("eastmoney", "A-share free fallback financial statements", ("CN",), None, "requests", False),
+    ProviderSpec("akshare", "Optional A-share supplementary data", ("CN",), None, "akshare", False),
+    ProviderSpec("fmp", "Optional US financial statements", ("US",), "FMP_API_KEY", "requests", False),
+    ProviderSpec("eodhd", "Optional global fundamental statements", ("US", "HK", "GLOBAL"), "EODHD_API_KEY", "requests", False),
+    ProviderSpec("tavily", "Optional web-grounded evidence search for CPE", ("GLOBAL",), "TAVILY_API_KEY", "requests", False),
+)
+
+
+@dataclass(frozen=True)
+class ProviderStatus:
+    """Health check result for a single provider."""
+
+    name: str
+    role: str
+    markets: tuple[str, ...]
+    configured: bool
+    package_installed: bool
+    probe_checked: bool
+    probe_ok: bool | None
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "role": self.role,
+            "markets": list(self.markets),
+            "configured": self.configured,
+            "package_installed": self.package_installed,
+            "probe_checked": self.probe_checked,
+            "probe_ok": self.probe_ok,
+            "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True)
+class DoctorReport:
+    """Aggregated provider health report."""
+
+    check_network: bool
+    providers: tuple[ProviderStatus, ...]
+
+    @property
+    def primary_ready(self) -> bool:
+        for p in self.providers:
+            if p.name == "lixinger":
+                return p.configured and p.package_installed and (p.probe_ok is not False)
+        return False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check_network": self.check_network,
+            "primary_ready": self.primary_ready,
+            "providers": [p.to_dict() for p in self.providers],
+        }
+
+    def format_markdown(self) -> str:
+        lines = [
+            "# Provider Doctor Report",
+            "",
+            "| Provider | Markets | Configured | Package | Probe | Detail |",
+            "|---|---|---|---|---|---|",
+        ]
+        for p in self.providers:
+            probe_str = "skipped" if not p.probe_checked else ("ok" if p.probe_ok else "failed")
+            lines.append(
+                f"| {p.name} | {','.join(p.markets)} | {p.configured} | {p.package_installed} | {probe_str} | {p.detail} |"
+            )
+        return "\n".join(lines)
+
+
+def _is_package_installed(pkg: str | None) -> bool:
+    if pkg is None:
+        return True
+    return importlib.util.find_spec(pkg) is not None
+
+
+def _is_provider_configured(spec: ProviderSpec) -> bool:
+    if spec.name == "lixinger":
+        return bool(resolve_lixinger_token())
+    if spec.env_var is None:
+        return True
+    return bool(os.getenv(spec.env_var, "").strip())
+
+
+def run_provider_doctor(
+    *,
+    check_network: bool = False,
+    probe_fn: ProbeFn | None = None,
+) -> DoctorReport:
+    """Inspect local configuration, packages, and optional live probes for all providers."""
+    statuses: list[ProviderStatus] = []
+    for spec in PROVIDER_CATALOG:
+        configured = _is_provider_configured(spec)
+        pkg_ok = _is_package_installed(spec.required_package)
+        probe_checked = False
+        probe_ok: bool | None = None
+        detail = "ready" if (configured and pkg_ok) else "missing_config_or_package"
+
+        if check_network and probe_fn is not None and configured and pkg_ok:
+            probe_checked = True
+            try:
+                ok, msg = probe_fn(spec.name)
+                probe_ok = bool(ok)
+                detail = msg
+            except Exception as exc:  # noqa: BLE001
+                probe_ok = False
+                detail = f"probe_error: {exc}"
+
+        statuses.append(
+            ProviderStatus(
+                name=spec.name,
+                role=spec.role,
+                markets=spec.markets,
+                configured=configured,
+                package_installed=pkg_ok,
+                probe_checked=probe_checked,
+                probe_ok=probe_ok,
+                detail=detail,
+            )
+        )
+    return DoctorReport(check_network=check_network, providers=tuple(statuses))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Fundamental data provider diagnostics")
+    parser.add_argument("--network", action="store_true", help="Enable live network probes (requires probe hook)")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
+    args = parser.parse_args(argv)
+
+    report = run_provider_doctor(check_network=args.network)
+    if args.as_json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(report.format_markdown())
+    return 0 if report.primary_ready else 1
+
+
+__all__ = [
+    "PROVIDER_CATALOG",
+    "DoctorReport",
+    "ProviderSpec",
+    "ProviderStatus",
+    "main",
+    "run_provider_doctor",
+]

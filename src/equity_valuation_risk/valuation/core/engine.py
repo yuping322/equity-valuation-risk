@@ -1992,10 +1992,24 @@ def run_valuation(
     is_hk_market = mkt_upper == "HK" or cur_upper == "HKD"
     is_us_market = mkt_upper == "US"
     cur_px = market_outputs.get("current_price")
-    cur_sh = normalized_inputs.get("shares_diluted") or normalized_inputs.get("shares_basic")
+    norm_shares = normalized_inputs.get("shares") if isinstance(normalized_inputs.get("shares"), dict) else {}
+    cur_sh = norm_shares.get("diluted") or norm_shares.get("basic")
+    _scale_key = str(unit_scale or "millions").strip().lower()
+    _mcap_to_millions = {
+        "billions": 1000.0,
+        "millions": 1.0,
+        "thousands": 1e-3,
+        "units": 1e-6,
+        "ones": 1e-6,
+        "raw": 1e-6,
+    }.get(_scale_key, 1.0)
     if is_hk_market and cur_px is not None and float(cur_px) > 0:
         hk_px_f = float(cur_px)
-        hk_mcap_m = (hk_px_f * float(cur_sh)) if (cur_sh is not None and float(cur_sh) > 0) else None
+        hk_mcap_m = (
+            (hk_px_f * float(cur_sh) * _mcap_to_millions)
+            if (cur_sh is not None and float(cur_sh) > 0)
+            else None
+        )
         if hk_px_f < 1.0 or (hk_mcap_m is not None and hk_mcap_m < 500.0):
             issues.add_warning(
                 f"HK_PENNY_LIQUIDITY_RISK: HK penny/micro-cap stock (price={hk_px_f:.2f} HKD"
@@ -2004,7 +2018,11 @@ def run_valuation(
             )
     elif is_us_market and cur_px is not None and float(cur_px) > 0:
         us_px_f = float(cur_px)
-        us_mcap_m = (us_px_f * float(cur_sh)) if (cur_sh is not None and float(cur_sh) > 0) else None
+        us_mcap_m = (
+            (us_px_f * float(cur_sh) * _mcap_to_millions)
+            if (cur_sh is not None and float(cur_sh) > 0)
+            else None
+        )
         if us_px_f < 5.0 or (us_mcap_m is not None and us_mcap_m < 300.0):
             issues.add_warning(
                 f"US_PENNY_LIQUIDITY_RISK: US penny/micro-cap stock (price={us_px_f:.2f} USD"
