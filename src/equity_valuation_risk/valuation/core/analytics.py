@@ -358,12 +358,42 @@ def calc_sensitivity_matrices(
     }
 
 
+def apply_target_vs_historical_cross_check(
+    historical_anchor: Dict[str, Any],
+    target_price: Optional[float],
+    max_ratio: float = 1.8,
+) -> Optional[str]:
+    """Cross-check blended target_price against historical composite P50 anchor."""
+    if not isinstance(historical_anchor, dict) or target_price is None:
+        return None
+    mid_p50 = (historical_anchor.get("composite_price_range") or {}).get("mid_p50")
+    if mid_p50 is None or float(mid_p50) <= 0.0:
+        return None
+    tp = float(target_price)
+    mid = float(mid_p50)
+    if tp > max_ratio * mid:
+        ratio = tp / mid
+        warn_msg = (
+            f"TARGET_VS_HIST_ANCHOR_DIVERGENCE: Target price ({tp:.2f}) exceeds "
+            f"{max_ratio:.1f}x historical P50 anchor ({mid:.2f}, ratio={ratio:.2f}x); "
+            "review cyclical peak or aggressive assumptions."
+        )
+        existing = historical_anchor.get("cross_check_warning")
+        if not existing:
+            historical_anchor["cross_check_warning"] = warn_msg
+        elif "TARGET_VS_HIST_ANCHOR_DIVERGENCE" not in existing:
+            historical_anchor["cross_check_warning"] = f"{existing} | {warn_msg}"
+        return warn_msg
+    return None
+
+
 def calc_historical_valuation_anchor(
     data: Dict[str, Any],
     model_financials: Dict[str, Any],
     model_balance_sheet: Dict[str, Any],
     diluted_shares: Optional[float],
     dcf_target_price: Optional[float] = None,
+    target_price: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Evaluate longitudinal historical valuation percentiles (PE-TTM, PB, EV/EBITDA, Dividend Yield)
@@ -484,7 +514,7 @@ def calc_historical_valuation_anchor(
                 "请复核永续增长率或利润率假设是否过于乐观。"
             )
 
-    return {
+    result = {
         "status": "OK",
         "window_years": hist.get("window_years", 5),
         "avg_percentile": round(avg_pct, 1) if avg_pct is not None else None,
@@ -497,3 +527,6 @@ def calc_historical_valuation_anchor(
         },
         "cross_check_warning": cross_check_warning,
     }
+    if target_price is not None:
+        apply_target_vs_historical_cross_check(result, target_price)
+    return result

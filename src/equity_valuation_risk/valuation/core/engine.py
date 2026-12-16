@@ -494,6 +494,8 @@ def run_additional_qc(
     normalized_inputs: Dict[str, Any],
     shares: Dict[str, Any],
     issues: Issues,
+    *,
+    is_financial: bool = False,
 ) -> None:
     peers = raw_comps.get("peers", []) if isinstance(raw_comps, dict) else []
     min_peer_th = int(raw_comps.get("min_peer_threshold", 5)) if isinstance(raw_comps, dict) else 5
@@ -524,7 +526,7 @@ def run_additional_qc(
 
     income_bridge = (normalized_inputs.get("bridges") or {}).get("income_statement", {})
     owner_earnings = income_bridge.get("owner_earnings")
-    if owner_earnings is not None and owner_earnings < 0 and income_bridge.get("normalized_net_income", 0) > 0:
+    if not is_financial and owner_earnings is not None and owner_earnings < 0 and income_bridge.get("normalized_net_income", 0) > 0:
         issues.add_warning("Owner earnings are negative while normalized net income is positive; maintenance capex assumptions may be aggressive.")
 
     qoe_summary = normalized_inputs.get("qoe", {}) or {}
@@ -541,7 +543,7 @@ def run_additional_qc(
         issues.add_warning("QoE EBIT adjustments exceed 15% of reported EBIT; review normalization support.")
     if net_income_adjustment_ratio is not None and net_income_adjustment_ratio > 0.2:
         issues.add_warning("QoE net income adjustments exceed 20% of reported net income; review non-core items and tax effects.")
-    if operating_cash_flow is not None and safe_float(normalized_net_income) > 0:
+    if not is_financial and operating_cash_flow is not None and safe_float(normalized_net_income) > 0:
         if operating_cash_flow < 0:
             issues.add_warning("Operating cash flow is negative while normalized net income is positive; review accrual quality.")
         elif cash_conversion is not None and cash_conversion < 0.8:
@@ -1171,7 +1173,7 @@ def build_report(
 
     dcf_equity = dcf.get("equity_value")
     comps_summary = comps.get("summary") or {}
-    comps_equity = comps_summary.get("equity_median")
+    comps_equity = comps_summary.get("effective_equity_median", comps_summary.get("equity_median"))
 
     weighted_equity = compute_weighted_value(
         weights,
@@ -1400,6 +1402,7 @@ def main() -> int:
         normalized_inputs,
         model_shares,
         issues,
+        is_financial=bool((ind_model_input or {}).get("type") == "financials"),
     )
 
     industry_equity = None
@@ -1509,6 +1512,67 @@ def main() -> int:
 
 
 
+def _has_limited_history(data: Dict[str, Any]) -> bool:
+    """Return True when historical financial periods (<3 annuals) or longitudinal valuation history are missing."""
+    hist_records = data.get("historical")
+    if isinstance(hist_records, list) and len(hist_records) < 3:
+        return True
+    hist_val = data.get("historical_valuation")
+    if not isinstance(hist_val, dict) or not hist_val:
+        return True
+    for k in ("pe_ttm", "pb", "ev_ebitda"):
+        metric = hist_val.get(k)
+        if isinstance(metric, dict) and (metric.get("percentile") is not None or metric.get("p50") is not None):
+            return False
+    return True
+
+
+def _apply_limited_history_growth_cap(
+    assumptions: Dict[str, Any],
+    scenarios: Dict[str, Any],
+    assumption_notes: Dict[str, Any],
+    issues: Issues,
+    cap: float = 0.12,
+) -> Dict[str, Any]:
+    """Cap aggressive base revenue_growth (<=12%) when historical track record is missing/short, preserving scenario spread."""
+    raw_g = assumptions.get("revenue_growth")
+    if raw_g is None:
+        return scenarios
+
+    updated_scenarios = json.loads(json.dumps(scenarios or {}))
+    if isinstance(raw_g, list):
+        if not raw_g:
+            return updated_scenarios
+        orig_g = [safe_float(x) for x in raw_g]
+        if max(orig_g) <= cap:
+            return updated_scenarios
+        g0 = orig_g[0]
+        if g0 > cap and g0 > 0:
+            scale = cap / g0
+            capped_g = [round(min(cap, x * scale), 4) for x in orig_g]
+        else:
+            capped_g = [round(min(cap, x), 4) for x in orig_g]
+        assumptions["revenue_growth"] = capped_g
+        deltas = [c - o for c, o in zip(capped_g, orig_g)]
+        for sk in ("upside", "downside"):
+            sc = updated_scenarios.get(sk)
+            if not isinstance(sc, dict):
+                continue
+            target_dict = sc["assumptions"] if (isinstance(sc.get("assumptions"), dict) and len(sc) == 1) else sc
+            sc_g = target_dict.get("revenue_growth")
+            if isinstance(sc_g, list) and len(sc_g) == len(deltas):
+                target_dict["revenue_growth"] = [round(safe_float(v) + d, 4) for v, d in zip(sc_g, deltas)]
+        assumption_notes["limited_history_growth_cap"] = {"original": orig_g, "capped": capped_g}
+        issues.add_info(f"Limited/missing historical data: capped aggressive base revenue_growth at {cap * 100:.1f}%.")
+    else:
+        g_val = safe_float(raw_g)
+        if g_val > cap:
+            assumptions["revenue_growth"] = cap
+            assumption_notes["limited_history_growth_cap"] = {"original": g_val, "capped": cap}
+            issues.add_info(f"Limited/missing historical data: capped aggressive base revenue_growth at {cap * 100:.1f}%.")
+    return updated_scenarios
+
+
 def run_valuation(
     data: Dict[str, Any],
     outdir: Optional[Path] = None,
@@ -1524,6 +1588,7 @@ def run_valuation(
     5. Optional Football Field & Sensitivity Heatmap PNG charts + Markdown report + Case Archiving
     """
     from equity_valuation_risk.valuation.core.analytics import (
+        apply_target_vs_historical_cross_check,
         calc_historical_valuation_anchor,
         calc_reverse_dcf,
         calc_sensitivity_matrices,
@@ -1565,6 +1630,9 @@ def run_valuation(
         issues=issues,
     )
 
+    if _has_limited_history(data):
+        scenarios = _apply_limited_history_growth_cap(assumptions, scenarios, assumption_notes, issues)
+
     raw_weights = data.get("model_weights") or {}
     ind_model_input = data.get("industry_model") or {}
     dcf_excluded = bool(raw_weights and "dcf" not in raw_weights and ind_model_input)
@@ -1582,6 +1650,7 @@ def run_valuation(
         normalized_inputs,
         model_shares,
         issues,
+        is_financial=bool((ind_model_input or {}).get("type") == "financials"),
     )
 
     industry_equity = None
@@ -1668,14 +1737,44 @@ def run_valuation(
             model_weights = {"historical": 1.0}
             weighted_equity = pos_hist
     else:
+        effective_comps_equity = comps_equity
+        if (
+            not dcf_excluded
+            and dcf_equity_raw is not None
+            and float(dcf_equity_raw) > 0.0
+            and comps_equity is not None
+            and float(comps_equity) > 0.0
+        ):
+            dcf_eq_pos = float(dcf_equity_raw)
+            raw_comps_pos = float(comps_equity)
+            comps_items_list = comps_output.get("items") or []
+            if len(comps_items_list) == 1:
+                if raw_comps_pos > 2.0 * dcf_eq_pos:
+                    effective_comps_equity = 2.0 * dcf_eq_pos
+                    if isinstance(comps_output.get("summary"), dict):
+                        comps_output["summary"]["effective_equity_median"] = effective_comps_equity
+                        comps_output["summary"]["single_multiple_capped"] = True
+                    issues.add_info(
+                        f"Single-multiple Comps ({comps_items_list[0].get('multiple')}) capped at 2.0x DCF equity "
+                        f"({fmt_number(effective_comps_equity)} vs raw {fmt_number(raw_comps_pos)})."
+                    )
+                elif raw_comps_pos < 0.5 * dcf_eq_pos:
+                    effective_comps_equity = 0.5 * dcf_eq_pos
+                    if isinstance(comps_output.get("summary"), dict):
+                        comps_output["summary"]["effective_equity_median"] = effective_comps_equity
+                        comps_output["summary"]["single_multiple_capped"] = True
+                    issues.add_info(
+                        f"Single-multiple Comps ({comps_items_list[0].get('multiple')}) floored at 0.5x DCF equity "
+                        f"({fmt_number(effective_comps_equity)} vs raw {fmt_number(raw_comps_pos)})."
+                    )
         model_weights = normalize_weights(
             data.get("model_weights", {}),
-            {"dcf": dcf_equity_raw, "comps": comps_equity, "industry": industry_equity},
+            {"dcf": dcf_equity_raw, "comps": effective_comps_equity, "industry": industry_equity},
             issues,
         )
         weighted_equity = compute_weighted_value(
             model_weights,
-            {"dcf": dcf_equity_raw, "comps": comps_equity, "industry": industry_equity},
+            {"dcf": dcf_equity_raw, "comps": effective_comps_equity, "industry": industry_equity},
         )
 
     # Fix 3 (v4): Negative-equity scenarios limited-liability handling (prevent downside > base inversion on loss-making firms)
@@ -1724,6 +1823,65 @@ def run_valuation(
     ):
         issues.add_error("Missing current market price or computed target price; valuation incomplete.")
 
+    # Fix v10 (1b): Method divergence check between DCF and Comps (ratio > 2.5x or sharp opposite-direction call)
+    effective_comps_for_div = (comps_output.get("summary") or {}).get("effective_equity_median", comps_equity)
+    if (
+        not dcf_excluded
+        and not dcf_is_non_positive
+        and dcf_equity_raw is not None
+        and float(dcf_equity_raw) > 0.0
+        and comps_equity is not None
+        and float(comps_equity) > 0.0
+    ):
+        dcf_eq_v = float(dcf_equity_raw)
+        raw_comps_v = float(comps_equity)
+        eff_comps_v = float(effective_comps_for_div) if effective_comps_for_div is not None and float(effective_comps_for_div) > 0.0 else raw_comps_v
+        raw_div_ratio = max(dcf_eq_v, raw_comps_v) / min(dcf_eq_v, raw_comps_v)
+        eff_div_ratio = max(dcf_eq_v, eff_comps_v) / min(dcf_eq_v, eff_comps_v)
+        market_outputs["method_divergence_ratio"] = round(raw_div_ratio, 4)
+
+        ratio_divergent = (raw_div_ratio > 2.5) or (eff_div_ratio > 2.5)
+        direction_divergent = False
+        dcf_up = None
+        raw_comps_up = None
+        if current_price is not None and float(current_price) > 0.0 and diluted_shares > 0.0:
+            mcap = float(current_price) * diluted_shares
+            dcf_up = dcf_eq_v / mcap - 1.0
+            raw_comps_up = raw_comps_v / mcap - 1.0
+            eff_comps_up = eff_comps_v / mcap - 1.0
+            blended_up = market_outputs.get("upside")
+            raw_opp = (dcf_up > 0.15 and raw_comps_up < -0.15) or (raw_comps_up > 0.15 and dcf_up < -0.15)
+            eff_opp = (dcf_up > 0.15 and eff_comps_up < -0.15) or (eff_comps_up > 0.15 and dcf_up < -0.15)
+            if (raw_opp or eff_opp) and (raw_div_ratio > 2.0 or (blended_up is not None and abs(blended_up) > 0.05)):
+                direction_divergent = True
+
+        if ratio_divergent or direction_divergent:
+            div_reasons = []
+            if ratio_divergent:
+                div_reasons.append(f"ratio={raw_div_ratio:.2f}x > 2.5x")
+            if direction_divergent and dcf_up is not None and raw_comps_up is not None:
+                div_reasons.append(f"DCF ({dcf_up * 100:+.1f}%) vs Comps ({raw_comps_up * 100:+.1f}%) disagree sharply on direction")
+            issues.add_warning(
+                f"METHOD_DIVERGENCE: DCF equity ({fmt_number(dcf_eq_v)}) and Comps equity ({fmt_number(raw_comps_v)}) "
+                f"diverge ({'; '.join(div_reasons)})."
+            )
+
+    # Fix v10 (2): Historical anchor hard cross-check against blended target_price (> 1.8x mid_p50)
+    blended_tp = market_outputs.get("target_price")
+    hard_hist_warn = apply_target_vs_historical_cross_check(historical_anchor, blended_tp)
+    if hard_hist_warn:
+        issues.add_warning(hard_hist_warn)
+
+    # Fix v10 (2a): Recent IPO / limited history guard when historical_anchor.avg_percentile is None and upside > +100%
+    hist_avg_pct = historical_anchor.get("avg_percentile") if isinstance(historical_anchor, dict) else None
+    hist_metrics = historical_anchor.get("metrics") if isinstance(historical_anchor, dict) else None
+    upside_val = market_outputs.get("upside")
+    if (hist_avg_pct is None or not hist_metrics) and upside_val is not None and upside_val > 1.0:
+        issues.add_warning(
+            f"LIMITED_HISTORY_IPO: Implied upside ({fmt_percent(upside_val)}) exceeds +100% "
+            "without a longitudinal historical valuation anchor (recent IPO or limited history)."
+        )
+
     bridge = {
         "Enterprise Value": dcf.get("enterprise_value"),
         "Cash": safe_float(model_balance_sheet.get("cash")),
@@ -1754,8 +1912,105 @@ def run_valuation(
         model_financials, model_balance_sheet, assumptions, diluted_shares, current_price, dcf, calc_dcf, Issues
     )
 
+    # Fix v10 (1): Valuation alignment check between blended target upside and Reverse DCF implied growth
+    rdcf_status = reverse_dcf.get("status") if isinstance(reverse_dcf, dict) else None
+    implied_cagr = reverse_dcf.get("implied_revenue_cagr") if isinstance(reverse_dcf, dict) else None
+    implied_cagr_status = reverse_dcf.get("implied_revenue_cagr_status") if isinstance(reverse_dcf, dict) else None
+    base_avg_g = reverse_dcf.get("base_avg_revenue_growth") if isinstance(reverse_dcf, dict) else None
+    if upside_val is None or rdcf_status != "OK":
+        val_aligned = True
+        val_aligned_reason = "Reverse DCF not applicable or unavailable."
+    elif upside_val > 0.0 and (
+        (implied_cagr is not None and base_avg_g is not None and implied_cagr > base_avg_g + 0.05)
+        or implied_cagr_status == "ABOVE_RANGE"
+    ):
+        val_aligned = False
+        if implied_cagr is not None and base_avg_g is not None:
+            val_aligned_reason = (
+                f"Blended target implies {upside_val * 100:+.1f}% upside while Reverse DCF implied CAGR "
+                f"({implied_cagr * 100:.1f}%) exceeds base growth ({base_avg_g * 100:.1f}%) by >5pct."
+            )
+        else:
+            val_aligned_reason = (
+                f"Blended target implies {upside_val * 100:+.1f}% upside while Reverse DCF implied CAGR exceeds +100% range."
+            )
+    elif upside_val < -0.10 and (
+        (implied_cagr is not None and base_avg_g is not None and implied_cagr < base_avg_g - 0.05)
+        or implied_cagr_status == "BELOW_RANGE"
+    ):
+        val_aligned = False
+        if implied_cagr is not None and base_avg_g is not None:
+            val_aligned_reason = (
+                f"Blended target implies {upside_val * 100:+.1f}% downside while Reverse DCF implied CAGR "
+                f"({implied_cagr * 100:.1f}%) is >5pct below base growth ({base_avg_g * 100:.1f}%)."
+            )
+        else:
+            val_aligned_reason = (
+                f"Blended target implies {upside_val * 100:+.1f}% downside while Reverse DCF implied CAGR is below -35% range."
+            )
+    else:
+        val_aligned = True
+        val_aligned_reason = "Blended target upside and Reverse DCF implied growth direction agree."
+    market_outputs["valuation_aligned"] = val_aligned
+    market_outputs["valuation_aligned_reason"] = val_aligned_reason
+
+    # Fix v10 / v10.3: High-Upside QC Gate
+    # - Above +200% (>2.0): ALWAYS require manual review (prevents crashed/reverse-split outliers from passing cleanly).
+    # - Between +150% and +200%: require all cross-check gates (valid historical anchor <P40, no METHOD_DIVERGENCE, target <= 1.8x hist P50).
+    if upside_val is not None and upside_val > 2.0:
+        issues.add_warning(
+            f"HIGH_UPSIDE_QC_GATE: Extreme implied upside ({fmt_percent(upside_val)}) exceeds +200%; "
+            "requires manual verification for distress, reverse-split, or data anomaly before passing."
+        )
+    elif upside_val is not None and upside_val > 1.5:
+        hist_mid_p50_val = (
+            (historical_anchor.get("composite_price_range") or {}).get("mid_p50")
+            if isinstance(historical_anchor, dict)
+            else None
+        )
+        valid_low_hist = hist_avg_pct is not None and float(hist_avg_pct) < 40.0
+        no_method_div = not any("METHOD_DIVERGENCE" in w for w in issues.warnings)
+        within_hist_cap = (
+            hist_mid_p50_val is not None
+            and float(hist_mid_p50_val) > 0.0
+            and blended_tp is not None
+            and float(blended_tp) <= 1.8 * float(hist_mid_p50_val)
+        )
+        if not (valid_low_hist and no_method_div and within_hist_cap):
+            issues.add_warning(
+                f"HIGH_UPSIDE_QC_GATE: Implied upside ({fmt_percent(upside_val)}) exceeds +150% without meeting "
+                "all cross-check gates (valid historical anchor <P40, no METHOD_DIVERGENCE, and target <= 1.8x historical P50)."
+            )
+
     if is_st_target:
         issues.add_warning("Target carries ST/*ST risk warning; standalone valuation assumes going-concern and must be gated by Forensics.")
+
+    # v10.2 / v10.3 HK & US penny / micro-cap liquidity risk guards
+    mkt_raw = (market.get("listing_market") if isinstance(market, dict) else market) or (meta.get("listing_market") if isinstance(meta, dict) else "")
+    mkt_upper = str(mkt_raw or "").upper()
+    cur_upper = str(currency or "").upper()
+    is_hk_market = mkt_upper == "HK" or cur_upper == "HKD"
+    is_us_market = mkt_upper == "US"
+    cur_px = market_outputs.get("current_price")
+    cur_sh = normalized_inputs.get("shares_diluted") or normalized_inputs.get("shares_basic")
+    if is_hk_market and cur_px is not None and float(cur_px) > 0:
+        hk_px_f = float(cur_px)
+        hk_mcap_m = (hk_px_f * float(cur_sh)) if (cur_sh is not None and float(cur_sh) > 0) else None
+        if hk_px_f < 1.0 or (hk_mcap_m is not None and hk_mcap_m < 500.0):
+            issues.add_warning(
+                f"HK_PENNY_LIQUIDITY_RISK: HK penny/micro-cap stock (price={hk_px_f:.2f} HKD"
+                + (f", mcap={hk_mcap_m:.1f}M HKD" if hk_mcap_m is not None else "")
+                + "); deep book-value discount may reflect liquidity or governance trap."
+            )
+    elif is_us_market and cur_px is not None and float(cur_px) > 0:
+        us_px_f = float(cur_px)
+        us_mcap_m = (us_px_f * float(cur_sh)) if (cur_sh is not None and float(cur_sh) > 0) else None
+        if us_px_f < 5.0 or (us_mcap_m is not None and us_mcap_m < 300.0):
+            issues.add_warning(
+                f"US_PENNY_LIQUIDITY_RISK: US penny/micro-cap stock (price={us_px_f:.2f} USD"
+                + (f", mcap={us_mcap_m:.1f}M USD" if us_mcap_m is not None else "")
+                + "); elevated dilution, reverse-split, or delisting risk."
+            )
     qc_status = determine_qc_status(issues)
     summary = {
         "meta": meta,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Dict, List
 
-from .scoring import band
+from .scoring import SPECIALIZED_FINANCIAL_POINTS, band
 
 
 PRESETS: Dict[str, Dict[str, float]] = {
@@ -103,7 +103,15 @@ def build_forensics_gate(
     point_sorted = sorted(points.items(), key=lambda x: x[1], reverse=True)
     top_drivers = [name for name, val in point_sorted[:3] if val > 0]
 
-    return {
+    if details.get("forensics_scope"):
+        forensics_scope = details["forensics_scope"]
+    elif details.get("sector_profile") == "FINANCIAL":
+        has_specialized = any(k in SPECIALIZED_FINANCIAL_POINTS for k in points)
+        forensics_scope = "FINANCIAL_SPECIALIZED" if has_specialized else "FINANCIAL_LIMITED"
+    else:
+        forensics_scope = "FULL_INDUSTRIAL"
+
+    gate_out: Dict[str, Any] = {
         "schema_version": "2.0.0",
         "as_of_date": as_of,
         "symbol": payload.get("symbol", "UNKNOWN"),
@@ -125,5 +133,8 @@ def build_forensics_gate(
         "missing_dimensions": details["missing_dimensions"],
         "data_source": payload.get("data_source", "manual_json"),
         "report_period": payload.get("report_period", ""),
-        "forensics_scope": "FINANCIAL_LIMITED" if details.get("sector_profile") == "FINANCIAL" else "FULL_INDUSTRIAL",
+        "forensics_scope": forensics_scope,
     }
+    if details.get("financial_subtype"):
+        gate_out["financial_subtype"] = details["financial_subtype"]
+    return gate_out

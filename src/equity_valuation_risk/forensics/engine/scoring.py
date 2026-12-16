@@ -8,6 +8,8 @@ Key upgrades over v1:
 - Uses tail-risk-aware dimension aggregation (55% weighted mean + 45% top-2 tail mean) so acute
   solvency/cash-burn crises are not diluted by unrelated zero-risk signals.
 - Routes thresholds and active dimensions by sector profile (`STANDARD`, `FINANCIAL`, `CONTRACT_HEAVY`).
+- v10: Adds specialized financial-sector forensics (`BANK`, `BROKER`, `INSURER`) with
+  `FINANCIAL_SPECIALIZED` scope and fallback to `FINANCIAL_LIMITED` when specialized fields are absent.
 - Re-normalizes dimension weights when optional external signals (pledge/insider/hype) are absent.
 """
 
@@ -15,6 +17,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
+
+
+SPECIALIZED_FINANCIAL_POINTS = frozenset({
+    "bank_impairment_ppop_risk",
+    "bank_interbank_reliance_risk",
+    "bank_capital_buffer_risk",
+    "bank_ldr_or_nii_risk",
+    "broker_prop_trading_risk",
+    "broker_leverage_risk",
+    "insurer_equity_buffer_risk",
+})
 
 
 def clamp(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
@@ -100,6 +113,51 @@ def classify_sector_profile(industry_name: str = "", company_name: str = "") -> 
         return "CONTRACT_HEAVY"
 
     return "STANDARD"
+
+
+def classify_financial_subtype(
+    industry_name: str = "",
+    company_name: str = "",
+    fs_type: str = "",
+    provider: str = "",
+) -> Optional[str]:
+    """Classify a financial institution into BANK, BROKER, INSURER, or generic FINANCIAL.
+
+    Returns None when the entity does not appear to be a financial institution.
+    """
+    ft = str(fs_type or "").strip().lower()
+    if ft == "bank":
+        return "BANK"
+    if ft == "securities":
+        return "BROKER"
+    if ft == "insurance":
+        return "INSURER"
+    if ft == "other_financial":
+        return "FINANCIAL"
+
+    ind = str(industry_name or "")
+    cname = str(company_name or "")
+    # Strip "非银行" first so "金融-非银行金融-证券/保险" does not falsely match "银行".
+    text_clean = f"{ind} {cname}".replace("非银行", "")
+
+    if "银行" in text_clean:
+        return "BANK"
+    if any(k in text_clean for k in ("证券", "券商")):
+        return "BROKER"
+    if any(k in text_clean for k in ("保险", "人寿", "财险", "再保", "太保", "中国平安")):
+        return "INSURER"
+
+    prov = str(provider or "").strip().lower()
+    if "ctype_3" in prov or "datacenter_bank" in prov:
+        return "BANK"
+    if "ctype_1" in prov or "datacenter_broker" in prov:
+        return "BROKER"
+    if "ctype_2" in prov or "datacenter_insurer" in prov:
+        return "INSURER"
+
+    if classify_sector_profile(ind, cname) == "FINANCIAL":
+        return "FINANCIAL"
+    return None
 
 
 def score_ocf_ni_quadrant(
@@ -215,6 +273,17 @@ def compute_point_scores(
         dims[name] = dim
 
     if profile == "FINANCIAL":
+        fin_subtype = (
+            str(payload.get("financial_subtype") or "").strip().upper()
+            or classify_financial_subtype(
+                payload.get("industry_name", ""),
+                payload.get("name", ""),
+                fs_type=payload.get("fs_type", ""),
+                provider=payload.get("data_source", ""),
+            )
+            or "FINANCIAL"
+        )
+
         ni_ltm = _num(s, "net_income_ltm")
         if ni_ltm is not None:
             points["financial_loss_risk"] = 80.0 if ni_ltm <= 0 else 0.0
@@ -223,8 +292,81 @@ def compute_point_scores(
         rev_yoy_fin = _num(s, "revenue_growth_yoy_pct")
         if rev_yoy_fin is not None:
             _add_signal("financial_rev_drop_risk", -rev_yoy_fin, 10.0, 35.0, 0.9, "FQ")
+        ni_yoy_fin = _num(s, "net_income_growth_yoy_pct")
+        if ni_yoy_fin is not None:
+            _add_signal("financial_profit_drop_risk", -ni_yoy_fin, 25.0, 65.0, 1.0, "FQ")
         _add_signal("goodwill_risk", _num(s, "goodwill_to_equity_pct"), 15.0, 45.0, 0.9, "BS")
         _add_signal("other_rece_risk", _num(s, "other_receivables_to_assets_pct"), 3.0, 12.0, 0.8, "BS")
+
+        if fin_subtype == "BANK":
+            # Credit impairment / PPOP: >45% warning, >65% high, >=75% max
+            _add_signal(
+                "bank_impairment_ppop_risk",
+                _num(s, "bank_impairment_to_ppop_pct"),
+                45.0,
+                75.0,
+                1.3,
+                "FQ",
+            )
+            # Interbank liabilities / total liabilities: >30% elevated wholesale reliance
+            _add_signal(
+                "bank_interbank_reliance_risk",
+                _num(s, "bank_interbank_liab_pct"),
+                30.0,
+                50.0,
+                1.0,
+                "BS",
+            )
+            # Parent equity / total assets: <6.5% thin capital buffer
+            _add_signal(
+                "bank_capital_buffer_risk",
+                _num(s, "equity_to_assets_pct"),
+                6.5,
+                4.0,
+                1.1,
+                "BS",
+            )
+            # Loan-to-deposit ratio > 95% OR net interest income YoY < -5%
+            ldr_val = _num(s, "bank_loan_to_deposit_pct")
+            nii_yoy_val = _num(s, "bank_nii_growth_yoy_pct")
+            ldr_nii_scores: List[float] = []
+            if ldr_val is not None:
+                ldr_nii_scores.append(PointSignal("bank_ldr", ldr_val, 95.0, 120.0).score())
+            if nii_yoy_val is not None:
+                ldr_nii_scores.append(PointSignal("bank_nii", -nii_yoy_val, 5.0, 20.0).score())
+            if ldr_nii_scores:
+                points["bank_ldr_or_nii_risk"] = round(max(ldr_nii_scores), 2)
+                weights["bank_ldr_or_nii_risk"] = 1.0
+                dims["bank_ldr_or_nii_risk"] = "FQ"
+        elif fin_subtype == "BROKER":
+            # Trading & financial investment assets / equity > 3.5x
+            _add_signal(
+                "broker_prop_trading_risk",
+                _num(s, "broker_prop_to_equity"),
+                3.5,
+                6.0,
+                1.1,
+                "BS",
+            )
+            # Adjusted leverage (excluding client deposits) > 5.0x
+            _add_signal(
+                "broker_leverage_risk",
+                _num(s, "broker_adjusted_leverage"),
+                5.0,
+                8.0,
+                1.1,
+                "BS",
+            )
+        elif fin_subtype == "INSURER":
+            # Parent equity / total assets < 5.0%
+            _add_signal(
+                "insurer_equity_buffer_risk",
+                _num(s, "equity_to_assets_pct"),
+                5.0,
+                2.5,
+                1.2,
+                "BS",
+            )
     else:
         is_contract = profile == "CONTRACT_HEAVY"
         is_defense = profile == "DEFENSE_SEASONAL"
@@ -373,6 +515,26 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
     from .combos import compute_combo_score
 
     points, weights, dims, profile = compute_point_scores(payload)
+    fin_subtype: Optional[str] = None
+    if profile == "FINANCIAL":
+        fin_subtype = (
+            str(payload.get("financial_subtype") or "").strip().upper()
+            or classify_financial_subtype(
+                payload.get("industry_name", ""),
+                payload.get("name", ""),
+                fs_type=payload.get("fs_type", ""),
+                provider=payload.get("data_source", ""),
+            )
+            or "FINANCIAL"
+        )
+    has_specialized_financial = (profile == "FINANCIAL") and any(
+        k in SPECIALIZED_FINANCIAL_POINTS for k in points
+    )
+    if profile == "FINANCIAL":
+        forensics_scope = "FINANCIAL_SPECIALIZED" if has_specialized_financial else "FINANCIAL_LIMITED"
+    else:
+        forensics_scope = "FULL_INDUSTRIAL"
+
     mitigants_credit = float((payload.get("mitigants") or {}).get("credit", 0.0) or 0.0)
     combo_score, combos = compute_combo_score(points, weights, hedge_offset=mitigants_credit * 0.5)
 
@@ -410,7 +572,16 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
         "TR": 0.05,
         "NG": 0.05,
     }
-    if profile == "FINANCIAL":
+    if has_specialized_financial:
+        dim_weights = {
+            "FQ": 0.40,
+            "BS": 0.35,
+            "GV": 0.10,
+            "EX": 0.07,
+            "TR": 0.04,
+            "NG": 0.04,
+        }
+    elif profile == "FINANCIAL":
         dim_weights = {
             "FQ": 0.30,
             "BS": 0.25,
@@ -471,7 +642,7 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
     if "missing_ratio" in dq and dq["missing_ratio"] is not None:
         missing_ratio = float(dq["missing_ratio"])
     else:
-        expected_core = 3 if profile == "FINANCIAL" else 8
+        expected_core = 5 if has_specialized_financial else (3 if profile == "FINANCIAL" else 8)
         present_core = sum(1 for k in points if dims[k] in ("FQ", "BS", "EX"))
         missing_ratio = round(max(0.0, 1.0 - min(present_core, expected_core) / expected_core), 3)
 
@@ -479,6 +650,7 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
 
     details: Dict[str, Any] = {
         "sector_profile": profile,
+        "forensics_scope": forensics_scope,
         "point_scores": points,
         "point_weights": weights,
         "combo_score": round(combo_score, 2),
@@ -490,4 +662,6 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
         "confidence": confidence,
         "missing_ratio": missing_ratio,
     }
+    if fin_subtype is not None:
+        details["financial_subtype"] = fin_subtype
     return points, round(fragility, 2), details

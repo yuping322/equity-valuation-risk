@@ -32,7 +32,7 @@ where = ["src"]
     "core/**/*.json",
     "benchmarks/*.json",
 ]
-"equity_valuation_risk.valuation" = ["examples/*.json"]
+"equity_valuation_risk.valuation" = ["examples/*.json", "adapters/*.json"]
 "equity_valuation_risk.risk_monitor" = [
     "rules/*.json",
     "templates/*.json",

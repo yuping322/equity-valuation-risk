@@ -26,6 +26,7 @@
     "market": {"type": "string", "enum": ["CN", "HK", "US"]},
     "industry_name": {"type": "string"},
     "sector_profile": {"type": "string", "enum": ["STANDARD", "FINANCIAL", "CONTRACT_HEAVY", "DEFENSE_SEASONAL", "AIRLINE_LEASE"]},
+    "financial_subtype": {"type": ["string", "null"], "enum": ["BANK", "BROKER", "INSURER", "FINANCIAL", null]},
     "preset": {"type": "string", "enum": ["standard", "strict_smallcap"]},
     "fragility_score": {"type": "number", "minimum": 0, "maximum": 100},
     "band": {"type": "string", "enum": ["Low", "Moderate", "Elevated", "High", "Critical"]},
@@ -50,7 +51,7 @@
     "missing_dimensions": {"type": "array", "items": {"type": "string"}},
     "data_source": {"type": "string"},
     "report_period": {"type": "string"},
-    "forensics_scope": {"type": "string", "enum": ["FULL_INDUSTRIAL", "FINANCIAL_LIMITED"]}
+    "forensics_scope": {"type": "string", "enum": ["FULL_INDUSTRIAL", "FINANCIAL_SPECIALIZED", "FINANCIAL_LIMITED"]}
   },
   "additionalProperties": true
 }

@@ -3,8 +3,10 @@
 
 Reuses the verified Valuation v4 dual-source pattern:
 1. Primary: Lixinger OpenAPI (when `LIXINGER_TOKEN` env var or `token.cfg` is present).
-2. Free fallback: EastMoney datacenter-web (3 calls, <2s/stock) + emweb companyType 3/2/1
-   fallback for financial institutions (banks/insurers/brokers), plus CompanySurvey for industry.
+2. Free fallback: EastMoney datacenter-web (3 calls, <2s/stock), specialized financial
+   datacenter tables (`RPT_F10_FINANCE_BBALANCE`/`BINCOME` for banks, `SBALANCE`/`SINCOME`
+   for brokers, `IBALANCE`/`IINCOME` for insurers) + emweb companyType 3/2/1 fallback,
+   plus CompanySurvey for industry.
 3. Optional local JSON cache for deterministic, resumable 100+ stock batch runs.
 4. Optional `risk-monitor` JSON ingestion to inject external pledge/insider/ST signals.
 """
@@ -21,7 +23,10 @@ from typing import Any, Dict, List, Optional, Tuple
 import requests
 
 from equity_valuation_risk.common.lixinger_client import resolve_lixinger_token
-from equity_valuation_risk.forensics.engine.scoring import classify_sector_profile
+from equity_valuation_risk.forensics.engine.scoring import (
+    classify_financial_subtype,
+    classify_sector_profile,
+)
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (compatible; Google-Agent; "
@@ -30,6 +35,18 @@ DEFAULT_USER_AGENT = (
 LIXINGER_API_BASE = "https://open.lixinger.com/api"
 _ALLOWED_FS_TYPES = {"non_financial", "bank", "insurance", "securities", "other_financial"}
 _CN_ST_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
+
+_INTERBANK_LIAB_COLS = ("IOFI_DEPOSIT", "BORROW_FUND", "SELL_REPO_FINASSET")
+_BROKER_CLIENT_DEP_COLS = ("AGENT_TRADE_SECURITY", "AGENT_UNDERWRITE_SECURITY")
+_BROKER_FIN_ASSET_COLS = (
+    "TRADE_FINASSET_NOTFVTPL",
+    "FVTPL_FINASSET",
+    "FVTOCI_FINASSET",
+    "CREDITOR_INVEST",
+    "OTHER_CREDITOR_INVEST",
+    "OTHER_EQUITY_INVEST",
+    "DERIVE_FINASSET",
+)
 
 
 def _to_float(v: Any) -> Optional[float]:
@@ -40,6 +57,65 @@ def _to_float(v: Any) -> Optional[float]:
         return None if f != f else f
     except (TypeError, ValueError):
         return None
+
+
+def _sum_present(row: Dict[str, Any], cols: Tuple[str, ...]) -> Optional[float]:
+    vals = [_to_float(row.get(c)) for c in cols]
+    present = [v for v in vals if v is not None]
+    if not present:
+        return None
+    return float(sum(present))
+
+
+def _first_present(row: Dict[str, Any], cols: Tuple[str, ...]) -> Optional[float]:
+    for c in cols:
+        v = _to_float(row.get(c))
+        if v is not None:
+            return v
+    return None
+
+
+def _extract_specialized_fields(r: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract bank/broker/insurer specialized columns from an EastMoney statement row."""
+    out: Dict[str, Any] = {}
+    ni_yoy = _first_present(r, ("PARENT_NETPROFIT_YOY", "NETPROFIT_YOY"))
+    if ni_yoy is not None:
+        out["net_income_yoy"] = ni_yoy
+    op_profit = _to_float(r.get("OPERATE_PROFIT"))
+    if op_profit is not None:
+        out["operate_profit"] = op_profit
+
+    # Bank-specific fields (RPT_F10_FINANCE_BBALANCE / RPT_F10_FINANCE_BINCOME / emweb ctype 3)
+    loan_adv = _to_float(r.get("LOAN_ADVANCE"))
+    if loan_adv is not None:
+        out["loan_advance"] = loan_adv
+    acc_dep = _to_float(r.get("ACCEPT_DEPOSIT"))
+    if acc_dep is not None:
+        out["accept_deposit"] = acc_dep
+    ib_liab = _sum_present(r, _INTERBANK_LIAB_COLS)
+    if ib_liab is not None:
+        out["interbank_liab"] = ib_liab
+    nii = _to_float(r.get("INTEREST_NI"))
+    if nii is not None:
+        out["net_interest_income"] = nii
+    nii_yoy = _to_float(r.get("INTEREST_NI_YOY"))
+    if nii_yoy is not None:
+        out["net_interest_income_yoy"] = nii_yoy
+    imp_loss = _first_present(
+        r, ("CREDIT_IMPAIRMENT_LOSS", "ASSET_IMPAIRMENT_LOSS", "LOAN_IMPAIRMENT_LOSS")
+    )
+    if imp_loss is not None:
+        out["credit_impairment_loss"] = imp_loss
+
+    # Broker-specific fields (RPT_F10_FINANCE_SBALANCE / emweb ctype 1)
+    agent_sec = _sum_present(r, _BROKER_CLIENT_DEP_COLS)
+    if agent_sec is not None:
+        out["agent_trade_security"] = agent_sec
+    fin_inv = _sum_present(r, _BROKER_FIN_ASSET_COLS)
+    if fin_inv is not None:
+        out["fin_investment_assets"] = fin_inv
+
+    return out
 
 
 def normalize_cn_symbol(raw: str) -> Tuple[str, str, str]:
@@ -90,6 +166,28 @@ class ForensicsFinancialFetcher:
                 last_err = exc
                 time.sleep(0.4 * (attempt + 1))
         raise RuntimeError(f"GET {url} failed after {self.retries} retries: {last_err}")
+
+    def _dc_query(
+        self,
+        session: requests.Session,
+        report_name: str,
+        secucode: str,
+        lookback_quarters: int = 12,
+    ) -> List[Dict[str, Any]]:
+        j = self._get_json(
+            session,
+            "https://datacenter-web.eastmoney.com/api/data/v1/get",
+            params={
+                "reportName": report_name,
+                "columns": "ALL",
+                "filter": f'(SECUCODE="{secucode}")',
+                "pageNumber": 1,
+                "pageSize": lookback_quarters,
+                "sortTypes": -1,
+                "sortColumns": "REPORT_DATE",
+            },
+        )
+        return (j.get("result") or {}).get("data") or []
 
     def _fetch_lixinger_statements(self, code: str, lookback_years: int = 3) -> Optional[Dict[str, Any]]:
         if not self.lixinger_token:
@@ -165,13 +263,18 @@ class ForensicsFinancialFetcher:
                     "operating_cash_flow": _t(cfs, "ncffoa"),
                 })
             if fs_rows:
-                return {
+                fin_subtype = classify_financial_subtype(industry_name, name, fs_type=fs_type)
+                res: Dict[str, Any] = {
                     "provider": "lixinger_openapi",
                     "code": code,
                     "name": name,
                     "industry_name": industry_name,
+                    "fs_type": fs_type,
                     "fs_rows": fs_rows,
                 }
+                if fin_subtype:
+                    res["financial_subtype"] = fin_subtype
+                return res
         except Exception:
             return None
         return None
@@ -189,77 +292,95 @@ class ForensicsFinancialFetcher:
         except Exception:
             return "", ""
 
-    def _fetch_eastmoney_statements(self, symbol: str, lookback_quarters: int = 12) -> Dict[str, Any]:
+    def _fetch_eastmoney_statements(
+        self,
+        symbol: str,
+        lookback_quarters: int = 12,
+        name_hint: str = "",
+        industry_hint: str = "",
+    ) -> Dict[str, Any]:
         code, secucode, em_code = normalize_cn_symbol(symbol)
         session = self._make_session()
         name, industry_name = self._fetch_company_survey(session, em_code)
+        eff_name = name or name_hint
+        eff_ind = industry_name or industry_hint
+        fin_subtype = classify_financial_subtype(eff_ind, eff_name)
 
         def _dc(report_name: str) -> List[Dict[str, Any]]:
-            j = self._get_json(
-                session,
-                "https://datacenter-web.eastmoney.com/api/data/v1/get",
-                params={
-                    "reportName": report_name,
-                    "columns": "ALL",
-                    "filter": f'(SECUCODE="{secucode}")',
-                    "pageNumber": 1,
-                    "pageSize": lookback_quarters,
-                    "sortTypes": -1,
-                    "sortColumns": "REPORT_DATE",
-                },
-            )
-            return (j.get("result") or {}).get("data") or []
+            return self._dc_query(session, report_name, secucode, lookback_quarters)
 
-        inc_list = _dc("RPT_F10_FINANCE_GINCOME")
-        bs_list = _dc("RPT_F10_FINANCE_GBALANCE")
-        cf_list = _dc("RPT_F10_FINANCE_GCASHFLOW")
+        inc_list: List[Dict[str, Any]] = []
+        bs_list: List[Dict[str, Any]] = []
+        cf_list: List[Dict[str, Any]] = []
         provider = "eastmoney_datacenter"
 
-        # Banks (3), insurers (2), brokers (1) fall back to emweb NewFinanceAnalysis
-        if not bs_list or not cf_list:
-            for ct in ("3", "2", "1", "4"):
-                try:
-                    rd = self._get_json(
-                        session,
-                        "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/zcfzbDateAjaxNew",
-                        params={"companyType": ct, "reportDateType": "0", "code": em_code},
-                    )
-                    dlist = [str(x["REPORT_DATE"])[:10] for x in (rd.get("data") or [])[:lookback_quarters]]
-                    if not dlist:
-                        continue
-                    bs_tmp: List[Dict[str, Any]] = []
-                    cf_tmp: List[Dict[str, Any]] = []
-                    inc_tmp: List[Dict[str, Any]] = []
-                    for idx in range(0, len(dlist), 5):
-                        ch = ",".join(dlist[idx : idx + 5])
-                        rb = self._get_json(
+        # Fast-path specialized datacenter-web financial tables for Banks, Brokers, and Insurers
+        spec_reports = {
+            "BANK": ("RPT_F10_FINANCE_BINCOME", "RPT_F10_FINANCE_BBALANCE", "eastmoney_datacenter_bank"),
+            "BROKER": ("RPT_F10_FINANCE_SINCOME", "RPT_F10_FINANCE_SBALANCE", "eastmoney_datacenter_broker"),
+            "INSURER": ("RPT_F10_FINANCE_IINCOME", "RPT_F10_FINANCE_IBALANCE", "eastmoney_datacenter_insurer"),
+        }
+        if fin_subtype in spec_reports:
+            inc_rep, bs_rep, spec_prov = spec_reports[fin_subtype]
+            try:
+                inc_list = _dc(inc_rep)
+                bs_list = _dc(bs_rep)
+                if bs_list and inc_list:
+                    provider = spec_prov
+            except Exception:
+                inc_list, bs_list = [], []
+
+        if not bs_list:
+            inc_list = _dc("RPT_F10_FINANCE_GINCOME")
+            bs_list = _dc("RPT_F10_FINANCE_GBALANCE")
+            cf_list = _dc("RPT_F10_FINANCE_GCASHFLOW")
+            provider = "eastmoney_datacenter"
+
+            # Banks (3), insurers (2), brokers (1) fall back to emweb NewFinanceAnalysis
+            if not bs_list or not cf_list:
+                for ct in ("3", "2", "1", "4"):
+                    try:
+                        rd = self._get_json(
                             session,
-                            "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/zcfzbAjaxNew",
-                            params={"companyType": ct, "reportDateType": "0", "reportType": "1", "dates": ch, "code": em_code},
+                            "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/zcfzbDateAjaxNew",
+                            params={"companyType": ct, "reportDateType": "0", "code": em_code},
                         )
-                        bs_tmp.extend(rb.get("data") or [])
-                        rc = self._get_json(
-                            session,
-                            "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/xjllbAjaxNew",
-                            params={"companyType": ct, "reportDateType": "0", "reportType": "1", "dates": ch, "code": em_code},
-                        )
-                        cf_tmp.extend(rc.get("data") or [])
-                        if not inc_list:
-                            ri = self._get_json(
+                        dlist = [str(x["REPORT_DATE"])[:10] for x in (rd.get("data") or [])[:lookback_quarters]]
+                        if not dlist:
+                            continue
+                        bs_tmp: List[Dict[str, Any]] = []
+                        cf_tmp: List[Dict[str, Any]] = []
+                        inc_tmp: List[Dict[str, Any]] = []
+                        for idx in range(0, len(dlist), 5):
+                            ch = ",".join(dlist[idx : idx + 5])
+                            rb = self._get_json(
                                 session,
-                                "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/lrbAjaxNew",
+                                "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/zcfzbAjaxNew",
                                 params={"companyType": ct, "reportDateType": "0", "reportType": "1", "dates": ch, "code": em_code},
                             )
-                            inc_tmp.extend(ri.get("data") or [])
-                    if bs_tmp:
-                        bs_list = bs_tmp
-                        cf_list = cf_tmp
-                        if not inc_list and inc_tmp:
-                            inc_list = inc_tmp
-                        provider = f"eastmoney_emweb_ctype_{ct}"
-                        break
-                except Exception:
-                    continue
+                            bs_tmp.extend(rb.get("data") or [])
+                            rc = self._get_json(
+                                session,
+                                "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/xjllbAjaxNew",
+                                params={"companyType": ct, "reportDateType": "0", "reportType": "1", "dates": ch, "code": em_code},
+                            )
+                            cf_tmp.extend(rc.get("data") or [])
+                            if not inc_list:
+                                ri = self._get_json(
+                                    session,
+                                    "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/lrbAjaxNew",
+                                    params={"companyType": ct, "reportDateType": "0", "reportType": "1", "dates": ch, "code": em_code},
+                                )
+                                inc_tmp.extend(ri.get("data") or [])
+                        if bs_tmp:
+                            bs_list = bs_tmp
+                            cf_list = cf_tmp
+                            if not inc_list and inc_tmp:
+                                inc_list = inc_tmp
+                            provider = f"eastmoney_emweb_ctype_{ct}"
+                            break
+                    except Exception:
+                        continue
 
         by_dt: Dict[str, Dict[str, Any]] = {}
         for src in (inc_list, bs_list, cf_list):
@@ -281,11 +402,11 @@ class ForensicsFinancialFetcher:
             def _g(col: str) -> Optional[float]:
                 return _to_float(r.get(col))
 
-            fs_rows.append({
+            row_out: Dict[str, Any] = {
                 "date": dt,
                 "revenue": _g("TOTAL_OPERATE_INCOME") or _g("OPERATE_INCOME"),
                 "revenue_yoy": _g("TOTAL_OPERATE_INCOME_YOY") or _g("OPERATE_INCOME_YOY"),
-                "cost_of_revenue": _g("OPERATE_COST") or _g("TOTAL_OPERATE_COST"),
+                "cost_of_revenue": _g("OPERATE_COST") or _g("TOTAL_OPERATE_COST") or _g("OPERATE_EXPENSE"),
                 "net_income": _g("PARENT_NETPROFIT") if _g("PARENT_NETPROFIT") is not None else _g("NETPROFIT"),
                 "interest_expense": _g("FE_INTEREST_EXPENSE"),
                 "interest_income": _g("FE_INTEREST_INCOME"),
@@ -306,9 +427,14 @@ class ForensicsFinancialFetcher:
                 "inventory_yoy": _g("INVENTORY_YOY"),
                 "goodwill": _g("GOODWILL"),
                 "operating_cash_flow": _g("NETCASH_OPERATE"),
-            })
+            }
+            row_out.update(_extract_specialized_fields(r))
+            fs_rows.append(row_out)
 
-        return {
+        fin_subtype_final = classify_financial_subtype(
+            industry_name or industry_hint, name or name_hint, provider=provider
+        )
+        out_bundle: Dict[str, Any] = {
             "provider": provider,
             "code": code,
             "secucode": secucode,
@@ -316,6 +442,77 @@ class ForensicsFinancialFetcher:
             "industry_name": industry_name,
             "fs_rows": fs_rows,
         }
+        if fin_subtype_final:
+            out_bundle["financial_subtype"] = fin_subtype_final
+        return out_bundle
+
+    def _needs_financial_enrichment(self, bundle: Dict[str, Any], fin_subtype: Optional[str]) -> bool:
+        if fin_subtype not in ("BANK", "BROKER"):
+            return False
+        rows = bundle.get("fs_rows") or []
+        if not rows:
+            return False
+        latest = rows[-1]
+        if fin_subtype == "BANK":
+            return (
+                latest.get("loan_advance") is None
+                and latest.get("credit_impairment_loss") is None
+                and latest.get("interbank_liab") is None
+            )
+        if fin_subtype == "BROKER":
+            return (
+                latest.get("fin_investment_assets") is None
+                and latest.get("agent_trade_security") is None
+            )
+        return False
+
+    def _enrich_financial_bundle(
+        self,
+        bundle: Dict[str, Any],
+        fin_subtype: str,
+        lookback_quarters: int = 12,
+    ) -> bool:
+        """Backfill specialized bank/broker fields into an existing/cached bundle from EastMoney datacenter."""
+        secucode = bundle.get("secucode") or normalize_cn_symbol(bundle.get("code", "000000"))[1]
+        session = self._make_session()
+        if fin_subtype == "BANK":
+            inc_rows = self._dc_query(session, "RPT_F10_FINANCE_BINCOME", secucode, lookback_quarters)
+            bs_rows = self._dc_query(session, "RPT_F10_FINANCE_BBALANCE", secucode, lookback_quarters)
+        elif fin_subtype == "BROKER":
+            inc_rows = self._dc_query(session, "RPT_F10_FINANCE_SINCOME", secucode, lookback_quarters)
+            bs_rows = self._dc_query(session, "RPT_F10_FINANCE_SBALANCE", secucode, lookback_quarters)
+        else:
+            return False
+
+        if not inc_rows and not bs_rows:
+            return False
+
+        by_dt: Dict[str, Dict[str, Any]] = {}
+        for src in (inc_rows, bs_rows):
+            for r in src:
+                dt = str(r.get("REPORT_DATE", ""))[:10]
+                if not dt or len(dt) < 10:
+                    continue
+                cur = by_dt.setdefault(dt, {})
+                for k, v in r.items():
+                    if v is not None and k not in cur:
+                        cur[k] = v
+
+        enriched = False
+        for row in bundle.get("fs_rows") or []:
+            dt = str(row.get("date", ""))[:10]
+            raw = by_dt.get(dt)
+            if not raw:
+                continue
+            spec = _extract_specialized_fields(raw)
+            for k, v in spec.items():
+                if row.get(k) is None:
+                    row[k] = v
+                    enriched = True
+
+        if enriched:
+            bundle["financial_subtype"] = fin_subtype
+        return enriched
 
     def fetch_bundle(
         self,
@@ -332,18 +529,48 @@ class ForensicsFinancialFetcher:
                 cached["name"] = name_hint
             if industry_hint and not cached.get("industry_name"):
                 cached["industry_name"] = industry_hint
+            cached.setdefault("secucode", secucode)
+            fin_sub = classify_financial_subtype(
+                cached.get("industry_name", ""),
+                cached.get("name", ""),
+                fs_type=cached.get("fs_type", ""),
+                provider=cached.get("provider", ""),
+            )
+            if fin_sub:
+                cached["financial_subtype"] = fin_sub
+                if self._needs_financial_enrichment(cached, fin_sub):
+                    try:
+                        if self._enrich_financial_bundle(cached, fin_sub):
+                            cache_file.write_text(json.dumps(cached, ensure_ascii=False, indent=2), encoding="utf-8")
+                    except Exception:
+                        pass
             cached["from_cache"] = True
             return cached
 
         bundle = self._fetch_lixinger_statements(code)
         if not bundle or not bundle.get("fs_rows"):
-            bundle = self._fetch_eastmoney_statements(secucode)
+            bundle = self._fetch_eastmoney_statements(
+                secucode, name_hint=name_hint, industry_hint=industry_hint
+            )
 
         if name_hint and (not bundle.get("name") or bundle["name"] == code):
             bundle["name"] = name_hint
         if industry_hint and not bundle.get("industry_name"):
             bundle["industry_name"] = industry_hint
         bundle["secucode"] = secucode
+        fin_sub = classify_financial_subtype(
+            bundle.get("industry_name", ""),
+            bundle.get("name", ""),
+            fs_type=bundle.get("fs_type", ""),
+            provider=bundle.get("provider", ""),
+        )
+        if fin_sub:
+            bundle["financial_subtype"] = fin_sub
+            if self._needs_financial_enrichment(bundle, fin_sub):
+                try:
+                    self._enrich_financial_bundle(bundle, fin_sub)
+                except Exception:
+                    pass
         bundle["from_cache"] = False
 
         if cache_file and bundle.get("fs_rows"):
@@ -423,6 +650,18 @@ def assemble_forensics_input(
     secucode = bundle.get("secucode") or normalize_cn_symbol(bundle.get("code", "000000"))[1]
     industry_name = str(bundle.get("industry_name") or "").strip()
     profile = classify_sector_profile(industry_name, name)
+    fin_subtype: Optional[str] = None
+    if profile == "FINANCIAL":
+        fin_subtype = (
+            str(bundle.get("financial_subtype") or "").strip().upper()
+            or classify_financial_subtype(
+                industry_name,
+                name,
+                fs_type=bundle.get("fs_type", ""),
+                provider=bundle.get("provider", ""),
+            )
+            or "FINANCIAL"
+        )
 
     latest = fs_rows[-1] if fs_rows else {}
     latest_dt = str(latest.get("date") or "")
@@ -543,6 +782,43 @@ def assemble_forensics_input(
         ),
     }
 
+    # Specialized financial-sector signals (v10)
+    if profile == "FINANCIAL":
+        ni_yoy = _compute_yoy_pct(fs_rows, "net_income", "net_income_yoy")
+        if ni_yoy is not None:
+            signals["net_income_growth_yoy_pct"] = ni_yoy
+        if eq is not None and ta is not None and ta > 0:
+            signals["equity_to_assets_pct"] = round(eq / ta * 100.0, 2)
+
+        if fin_subtype == "BANK":
+            imp_ltm = _compute_ltm(fs_rows, "credit_impairment_loss")
+            op_ltm = _compute_ltm(fs_rows, "operate_profit")
+            if imp_ltm is not None and op_ltm is not None:
+                if imp_ltm <= 0:
+                    signals["bank_impairment_to_ppop_pct"] = 0.0
+                elif op_ltm + imp_ltm > 0:
+                    signals["bank_impairment_to_ppop_pct"] = round(imp_ltm / (op_ltm + imp_ltm) * 100.0, 2)
+                else:
+                    signals["bank_impairment_to_ppop_pct"] = 100.0
+            ib_liab = latest.get("interbank_liab")
+            if ib_liab is not None and tl is not None and tl > 0:
+                signals["bank_interbank_liab_pct"] = round(ib_liab / tl * 100.0, 2)
+            loan = latest.get("loan_advance")
+            dep = latest.get("accept_deposit")
+            if loan is not None and dep is not None and dep > 0:
+                signals["bank_loan_to_deposit_pct"] = round(loan / dep * 100.0, 2)
+            nii_yoy = _compute_yoy_pct(fs_rows, "net_interest_income", "net_interest_income_yoy")
+            if nii_yoy is not None:
+                signals["bank_nii_growth_yoy_pct"] = nii_yoy
+
+        elif fin_subtype == "BROKER":
+            fin_inv = latest.get("fin_investment_assets")
+            if fin_inv is not None and eq is not None and eq > 0:
+                signals["broker_prop_to_equity"] = round(fin_inv / eq, 3)
+            agent_sec = latest.get("agent_trade_security")
+            if agent_sec is not None and ta is not None and eq is not None and eq > 0:
+                signals["broker_adjusted_leverage"] = round(max(ta - agent_sec, 0.0) / eq, 3)
+
     # Automatic ST / negative-equity delisting redline detection
     clean_name = name.strip()
     if (not blind_name) and (bool(_CN_ST_RE.search(clean_name)) or "退" in clean_name):
@@ -581,6 +857,8 @@ def assemble_forensics_input(
             "应收与存货同比增速回落至营收增速以下且现金短债比恢复至 1.5 以上",
         ],
     }
+    if fin_subtype:
+        payload["financial_subtype"] = fin_subtype
 
     if risk_monitor_payload:
         payload = merge_risk_monitor_signals(payload, risk_monitor_payload)

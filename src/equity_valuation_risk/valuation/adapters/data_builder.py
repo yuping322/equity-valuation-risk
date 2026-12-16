@@ -18,6 +18,7 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from .akshare_adapter import AkShareAdapter
+from .eastmoney_global_adapter import EastMoneyGlobalAdapter
 from .lixinger_adapter import LixingerAdapter
 
 SCALE = 1e6  # Convert raw CNY/HKD/USD to millions (unit_scale = "millions")
@@ -168,7 +169,7 @@ def _infer_sector_beta(industry_name: str) -> float:
         return 0.72
     if any(k in ind for k in ("白酒", "饮料", "食品", "乳品", "调味", "家电", "中药")):
         return 0.88
-    if any(k in ind for k in ("银行", "保险", "证券", "金融", "bank", "insurance")):
+    if any(k in ind for k in ("银行", "保险", "证券", "券商", "金融", "租赁", "信托", "bank", "insurance", "broker", "financial")):
         return 0.95
     if any(k in ind for k in ("医药", "医疗", "器械", "生物", "制药")):
         return 0.98
@@ -186,6 +187,9 @@ def _is_cyclical_industry(industry_name: str) -> bool:
         for k in (
             "煤炭", "有色", "石油", "黄金", "矿", "金属", "采掘", "化工", "钢铁",
             "光伏", "锂", "航运", "海运", "航空", "养殖", "畜牧", "地产", "房地产", "水泥",
+            "energy", "oil", "gas", "mining", "metals", "aluminum", "steel", "chemical",
+            "marine", "shipping", "airline", "homebuilding", "real estate", "reit",
+            "basic materials", "coal", "gold", "copper",
         )
     )
 
@@ -197,7 +201,19 @@ def infer_industry_routing(industry_name: str) -> Tuple[Optional[str], Dict[str,
     NOTE: Weight key for industry models is `"industry"` (matching core/engine.py).
     """
     ind = (industry_name or "").lower()
-    if any(k in ind for k in ("银行", "保险", "证券", "多元金融", "互联网金融", "非银行金融", "bank", "insurance", "broker")):
+    # Guard: REITs and Real Estate companies (including 'Finance - Real Estate') must NOT be routed to Bank/Insurer P/B-ROE.
+    if any(k in ind for k in ("real estate investment trust", "reit", "real estate", "不动产信托", "房产信托")):
+        return None, {"dcf": 0.5, "comps": 0.5}, [
+            f"检测到地产/REITs 行业（{industry_name}），按周期/资产型 DCF + 可比估值权重处理，避免误入银行/保险 P/B-ROE 模型。"
+        ]
+    if any(
+        k in ind
+        for k in (
+            "银行", "保险", "证券", "券商", "多元金融", "其他金融", "金融服务",
+            "互联网金融", "非银行金融", "金融", "租赁", "信托",
+            "bank", "insurance", "broker", "financial", "finance",
+        )
+    ):
         return "financials", {"industry": 0.65, "comps": 0.35}, [
             f"检测到金融行业（{industry_name}），自动启用 P/B-ROE + Residual Income 金融估值模型并关闭传统 FCFF 权重。"
         ]
@@ -205,7 +221,7 @@ def infer_industry_routing(industry_name: str) -> Tuple[Optional[str], Dict[str,
         return None, {"dcf": 0.5, "comps": 0.5}, [
             f"检测到强周期/资源/地产行业（{industry_name}），启用利润率与增速周期均值回归约束。"
         ]
-    if any(k in ind for k in ("软件", "云计算", "半导体", "人工智能")):
+    if any(k in ind for k in ("软件", "云计算", "半导体", "人工智能", "technology", "software", "semiconductor", "computer", "cloud")):
         return None, {"dcf": 0.55, "comps": 0.45}, [
             f"检测到科技/软件/半导体行业（{industry_name}），结合成长性改善与可比估值交叉验证。"
         ]
@@ -433,7 +449,10 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
         if any(k in p_entry for k in ("pe", "pb", "ps")):
             peers_list.append(p_entry)
 
-    is_fin_sector = any(k in (industry_name or "").lower() for k in ("银行", "保险", "证券", "券商", "金融", "bank", "insurance", "broker"))
+    is_fin_sector = any(
+        k in (industry_name or "").lower()
+        for k in ("银行", "保险", "证券", "券商", "金融", "租赁", "信托", "bank", "insurance", "broker", "financial")
+    )
 
     def _peer_mult_stats(key: str) -> Optional[Dict[str, float]]:
         cap_map = {"pe": 60.0, "pb": 8.0, "ps": 15.0} if is_fin_sector else {"pe": 120.0, "pb": 30.0, "ps": 30.0}
@@ -647,6 +666,7 @@ class DataBuilder:
     def __init__(self, lixinger_token: Optional[str] = None):
         self.lixinger = LixingerAdapter(token=lixinger_token)
         self.akshare = AkShareAdapter()
+        self.global_adapter = EastMoneyGlobalAdapter()
 
     def fetch_and_build(
         self,
@@ -664,7 +684,8 @@ class DataBuilder:
             except Exception as exc:
                 errors.append(f"Lixinger failed: {exc}")
 
-        if self.akshare.is_available and market.upper() == "CN":
+        mkt_upper = market.upper()
+        if self.akshare.is_available and mkt_upper == "CN":
             try:
                 bundle = self.akshare.fetch_company_bundle(
                     symbol,
@@ -676,6 +697,19 @@ class DataBuilder:
                 return build_valuation_input(bundle)
             except Exception as exc:
                 errors.append(f"AkShare failed: {exc}")
+
+        if mkt_upper in ("HK", "US"):
+            try:
+                bundle = self.global_adapter.fetch_company_bundle(
+                    symbol,
+                    market=mkt_upper,
+                    lookback_years=lookback_years,
+                    auto_peers=auto_peers,
+                    include_history=include_history,
+                )
+                return build_valuation_input(bundle)
+            except Exception as exc:
+                errors.append(f"EastMoneyGlobal failed: {exc}")
 
         hint = "Set LIXINGER_TOKEN (or create token.cfg) or install akshare (`pip install akshare`)."
         raise RuntimeError(f"Unable to fetch data for {symbol} ({market}). {hint} Details: {'; '.join(errors)}")
