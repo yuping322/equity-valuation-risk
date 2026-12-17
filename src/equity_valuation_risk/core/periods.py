@@ -11,11 +11,12 @@ Standard-library only module for:
 
 from __future__ import annotations
 
+import calendar
 import logging
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
@@ -795,10 +796,455 @@ def compute_epv_from_window(
     }
 
 
+
+_SEMIANNUAL_H1_BASES: frozenset[str] = frozenset({"H1", "YTD", "INTERIM", "HY", "SA", "SEMIANNUAL"})
+
+
+def _subtract_months(year: int, month: int, delta_months: int) -> tuple[int, int]:
+    total = (year * 12 + (month - 1)) - delta_months
+    return total // 12, (total % 12) + 1
+
+
+def _month_end_date(year: int, month: int) -> date:
+    return date(year, month, calendar.monthrange(year, month)[1])
+
+
+def _effective_fiscal_year_month(d: date) -> tuple[int, int]:
+    """Map 52/53-week period ends spilling into days 1-7 back to the prior month."""
+    if d.day <= 7:
+        return _subtract_months(d.year, d.month, 1)
+    return d.year, d.month
+
+
+def _fiscal_year_and_quarter(d: date, fiscal_year_end_month: int) -> tuple[int, int] | None:
+    """Resolve ``(fiscal_year, fiscal_quarter)`` for an arbitrary fiscal year-end month.
+
+    Fiscal year is labeled by the calendar year in which the fiscal year ends
+    (e.g., NVDA Jan-2025 is FY2025 Q4; AAPL Dec-2024 is FY2025 Q1).
+    """
+    eff_year, eff_month = _effective_fiscal_year_month(d)
+    months_after_fye = (eff_month - fiscal_year_end_month) % 12
+    quarter_map = {3: 1, 6: 2, 9: 3, 0: 4}
+    fq = quarter_map.get(months_after_fye)
+    if fq is None:
+        return None
+    if months_after_fye == 0:
+        return eff_year, 4
+    fye_total_months = eff_year * 12 + (eff_month - 1) + (12 - months_after_fye)
+    return fye_total_months // 12, fq
+
+
+def derive_hk_semiannual_periods(
+    observations: Iterable[PeriodObservation | Mapping[str, Any] | ObservationLike],
+    *,
+    decision_at: str,
+) -> list[PeriodObservation]:
+    """Derive H1 and H2 single half-year periods (``H2 = FY - H1``) for HK stocks.
+
+    Applies strict PIT revision visibility at ``decision_at`` before grouping by
+    ``(instrument_id, metric, scope)``. Never fabricates H2 when H1 is missing or
+    non-reported (emits ``status="not_disclosed"`` with ``value=None`` instead).
+    """
+    visible = select_visible_revisions(observations, decision_at)
+    grouped: dict[tuple[str, str, str], list[PeriodObservation]] = {}
+    for obs in visible:
+        grouped.setdefault((obs.instrument_id, obs.metric, obs.scope), []).append(obs)
+
+    results: list[PeriodObservation] = []
+    for (instrument_id, metric, scope), group in sorted(grouped.items()):
+        # Infer fiscal year-end month from FY observations (defaulting to Dec for HK).
+        fy_month_counts: dict[int, int] = {}
+        for obs in group:
+            if obs.basis == "FY":
+                try:
+                    d = _parse_period_date(obs.period_end)
+                except ValueError:
+                    continue
+                _, eff_m = _effective_fiscal_year_month(d)
+                fy_month_counts[eff_m] = fy_month_counts.get(eff_m, 0) + 1
+        fye_month = max(fy_month_counts, key=lambda m: (fy_month_counts[m], m)) if fy_month_counts else 12
+        h1_month = ((fye_month - 6 - 1) % 12) + 1
+
+        fy_by_year: dict[int, PeriodObservation] = {}
+        h1_by_year: dict[int, PeriodObservation] = {}
+        h2_by_year: dict[int, PeriodObservation] = {}
+
+        for obs in group:
+            try:
+                d = _parse_period_date(obs.period_end)
+            except ValueError:
+                continue
+            eff_year, eff_month = _effective_fiscal_year_month(d)
+
+            if obs.basis == "H2" and eff_month == fye_month:
+                existing = h2_by_year.get(eff_year)
+                if existing is None or (not _is_reported(existing) and _is_reported(obs)):
+                    h2_by_year[eff_year] = obs
+                continue
+
+            if obs.basis == "FY" and eff_month == fye_month:
+                existing = fy_by_year.get(eff_year)
+                if existing is None or (not _is_reported(existing) and _is_reported(obs)):
+                    fy_by_year[eff_year] = obs
+                continue
+
+            if obs.basis == "YTD" and eff_month == fye_month:
+                existing = fy_by_year.get(eff_year)
+                if existing is None:
+                    fy_by_year[eff_year] = obs
+                continue
+
+            if obs.basis in _SEMIANNUAL_H1_BASES and eff_month == h1_month:
+                fy_year = (eff_year * 12 + (eff_month - 1) + 6) // 12
+                existing = h1_by_year.get(fy_year)
+                if (
+                    existing is None
+                    or (existing.basis != "H1" and obs.basis == "H1" and _is_reported(obs))
+                    or (not _is_reported(existing) and _is_reported(obs))
+                ):
+                    h1_by_year[fy_year] = obs
+
+        all_years = sorted(set(fy_by_year) | set(h1_by_year) | set(h2_by_year))
+        for fy_year in all_years:
+            h1 = h1_by_year.get(fy_year)
+            fy = fy_by_year.get(fy_year)
+            explicit_h2 = h2_by_year.get(fy_year)
+
+            if h1 is not None:
+                prev_fy_end = _month_end_date(*_subtract_months(fy_year, fye_month, 12))
+                h1_start = h1.period_start or (prev_fy_end + timedelta(days=1)).isoformat()
+                h1_id = f"h1:{instrument_id}:{metric}:{scope}:{h1.period_end}"
+                if _is_reported(h1):
+                    assert h1.value is not None
+                    results.append(
+                        PeriodObservation(
+                            observation_id=h1.observation_id if h1.basis == "H1" else h1_id,
+                            instrument_id=instrument_id,
+                            metric=metric,
+                            scope=scope,
+                            period_start=h1_start,
+                            period_end=h1.period_end,
+                            basis="H1",
+                            value=float(h1.value),
+                            unit=h1.unit,
+                            status=h1.status if h1.basis == "H1" else "derived",
+                            published_at=h1.published_at,
+                            ingested_at=h1.ingested_at,
+                            known_at=_max_known_at([h1]),
+                            source_ref=h1.source_ref or "derived:hk_semiannual",
+                            locator=h1.locator,
+                            revision=h1.revision,
+                            parent_ids=(h1.observation_id,),
+                            derivation_path="h1_reported" if h1.basis == "H1" else "h1_from_interim",
+                        )
+                    )
+                else:
+                    results.append(
+                        PeriodObservation(
+                            observation_id=h1_id,
+                            instrument_id=instrument_id,
+                            metric=metric,
+                            scope=scope,
+                            period_start=h1_start,
+                            period_end=h1.period_end,
+                            basis="H1",
+                            value=None,
+                            unit=h1.unit,
+                            status="not_disclosed",
+                            known_at=_max_known_at([h1]),
+                            source_ref=h1.source_ref or "derived:hk_semiannual",
+                            revision=h1.revision,
+                            parent_ids=(h1.observation_id,),
+                            derivation_path="unavailable",
+                            notes=f"H1 interim non-reported (status={h1.status})",
+                        )
+                    )
+
+            if explicit_h2 is not None and _is_reported(explicit_h2):
+                results.append(explicit_h2)
+                continue
+
+            if fy is not None:
+                fy_date = _parse_period_date(fy.period_end)
+                if h1 is not None:
+                    h2_start_date = _parse_period_date(h1.period_end) + timedelta(days=1)
+                else:
+                    h2_start_date = _month_end_date(*_subtract_months(fy_date.year, fy_date.month, 6)) + timedelta(days=1)
+                h2_id = f"h2:{instrument_id}:{metric}:{scope}:{fy.period_end}"
+
+                if _is_reported(fy) and _is_reported(h1):
+                    assert fy.value is not None and h1 is not None and h1.value is not None
+                    results.append(
+                        PeriodObservation(
+                            observation_id=h2_id,
+                            instrument_id=instrument_id,
+                            metric=metric,
+                            scope=scope,
+                            period_start=h2_start_date.isoformat(),
+                            period_end=fy.period_end,
+                            basis="H2",
+                            value=float(fy.value) - float(h1.value),
+                            unit=fy.unit or h1.unit,
+                            status="derived",
+                            published_at=fy.published_at,
+                            ingested_at=fy.ingested_at,
+                            known_at=_max_known_at([h1, fy]),
+                            source_ref=fy.source_ref or h1.source_ref or "derived:hk_semiannual",
+                            locator=fy.locator,
+                            revision=max(h1.revision, fy.revision),
+                            parent_ids=(h1.observation_id, fy.observation_id),
+                            derivation_path="h2_from_fy_minus_h1",
+                        )
+                    )
+                else:
+                    parent_objs = [o for o in (h1, fy) if o is not None]
+                    results.append(
+                        PeriodObservation(
+                            observation_id=h2_id,
+                            instrument_id=instrument_id,
+                            metric=metric,
+                            scope=scope,
+                            period_start=h2_start_date.isoformat(),
+                            period_end=fy.period_end,
+                            basis="H2",
+                            value=None,
+                            unit=fy.unit,
+                            status="not_disclosed",
+                            known_at=_max_known_at(parent_objs),
+                            source_ref=fy.source_ref or "derived:hk_semiannual",
+                            revision=fy.revision,
+                            parent_ids=_unique_ids(o.observation_id for o in parent_objs),
+                            derivation_path="unavailable",
+                            notes="H1 interim or FY observation missing or non-reported; H2 cannot be derived.",
+                        )
+                    )
+
+    return sorted(results, key=lambda o: (o.instrument_id, o.metric, o.scope, o.period_end, o.basis))
+
+
+def align_fiscal_quarter_sequence(
+    observations: Iterable[PeriodObservation | Mapping[str, Any] | ObservationLike],
+    *,
+    fiscal_year_end_month: int = 12,
+    decision_at: str,
+) -> list[dict[str, Any]]:
+    """Align single-quarter observations onto a company's true fiscal calendar.
+
+    Supports non-December US fiscal year ends (e.g., Jan for NVDA, Nov for ADBE,
+    Sep for AAPL/DHI) including 52/53-week quarter-end dates, ensuring YoY comparisons
+    match identical fiscal quarters ``(FY, Q)`` vs ``(FY - 1, Q)`` without calendar-year
+    mismatch.
+    """
+    if isinstance(fiscal_year_end_month, bool) or not isinstance(fiscal_year_end_month, int) or not (1 <= fiscal_year_end_month <= 12):
+        raise ValueError(f"fiscal_year_end_month must be an integer in 1..12, got: {fiscal_year_end_month!r}")
+
+    visible = select_visible_revisions(observations, decision_at)
+    grouped: dict[tuple[str, str, str], list[PeriodObservation]] = {}
+    for obs in visible:
+        grouped.setdefault((obs.instrument_id, obs.metric, obs.scope), []).append(obs)
+
+    aligned: list[dict[str, Any]] = []
+    for (instrument_id, metric, scope), group in sorted(grouped.items()):
+        sq_map: dict[tuple[int, int], PeriodObservation] = {}
+        ytd_map: dict[tuple[int, int], PeriodObservation] = {}
+        fy_map: dict[int, PeriodObservation] = {}
+
+        for obs in group:
+            try:
+                d = _parse_period_date(obs.period_end)
+            except ValueError:
+                continue
+            fy_fq = _fiscal_year_and_quarter(d, fiscal_year_end_month)
+            if fy_fq is None:
+                continue
+            fy, fq = fy_fq
+
+            if obs.basis == "SQ":
+                existing = sq_map.get((fy, fq))
+                if existing is None or (not _is_computable(existing) and _is_computable(obs)):
+                    sq_map[(fy, fq)] = obs
+            elif obs.basis == "YTD":
+                existing = ytd_map.get((fy, fq))
+                if existing is None or (not _is_reported(existing) and _is_reported(obs)):
+                    ytd_map[(fy, fq)] = obs
+            elif obs.basis == "FY" and fq == 4:
+                existing = fy_map.get(fy)
+                if existing is None or (not _is_reported(existing) and _is_reported(obs)):
+                    fy_map[fy] = obs
+
+        all_fys = sorted({k[0] for k in sq_map} | {k[0] for k in ytd_map} | set(fy_map))
+        resolved: dict[tuple[int, int], PeriodObservation] = {}
+
+        for fy in all_fys:
+            for fq in (1, 2, 3, 4):
+                key = (fy, fq)
+                direct_sq = sq_map.get(key)
+                if _is_computable(direct_sq):
+                    assert direct_sq is not None
+                    resolved[key] = direct_sq
+                    continue
+
+                ytd_curr = ytd_map.get(key)
+                if fq == 1 and _is_reported(ytd_curr):
+                    assert ytd_curr is not None and ytd_curr.value is not None
+                    resolved[key] = PeriodObservation(
+                        observation_id=f"sq:{instrument_id}:{metric}:{scope}:{ytd_curr.period_end}",
+                        instrument_id=instrument_id,
+                        metric=metric,
+                        scope=scope,
+                        period_start=ytd_curr.period_start,
+                        period_end=ytd_curr.period_end,
+                        basis="SQ",
+                        value=float(ytd_curr.value),
+                        unit=ytd_curr.unit,
+                        status="derived",
+                        published_at=ytd_curr.published_at,
+                        ingested_at=ytd_curr.ingested_at,
+                        known_at=_max_known_at([ytd_curr]),
+                        source_ref=ytd_curr.source_ref or "derived:fiscal_quarter",
+                        locator=ytd_curr.locator,
+                        revision=ytd_curr.revision,
+                        parent_ids=(ytd_curr.observation_id,),
+                        derivation_path="q1_from_ytd_q1",
+                    )
+                    continue
+
+                if fq in (2, 3) and _is_reported(ytd_curr):
+                    ytd_prev = ytd_map.get((fy, fq - 1))
+                    if _is_reported(ytd_prev):
+                        assert ytd_curr is not None and ytd_curr.value is not None
+                        assert ytd_prev is not None and ytd_prev.value is not None
+                        resolved[key] = PeriodObservation(
+                            observation_id=f"sq:{instrument_id}:{metric}:{scope}:{ytd_curr.period_end}",
+                            instrument_id=instrument_id,
+                            metric=metric,
+                            scope=scope,
+                            period_end=ytd_curr.period_end,
+                            basis="SQ",
+                            value=float(ytd_curr.value) - float(ytd_prev.value),
+                            unit=ytd_curr.unit or ytd_prev.unit,
+                            status="derived",
+                            published_at=ytd_curr.published_at,
+                            ingested_at=ytd_curr.ingested_at,
+                            known_at=_max_known_at([ytd_prev, ytd_curr]),
+                            source_ref=ytd_curr.source_ref or ytd_prev.source_ref or "derived:fiscal_quarter",
+                            locator=ytd_curr.locator,
+                            revision=max(ytd_prev.revision, ytd_curr.revision),
+                            parent_ids=(ytd_prev.observation_id, ytd_curr.observation_id),
+                            derivation_path=f"q{fq}_ytd_diff",
+                        )
+                        continue
+
+                if fq == 4:
+                    fy_obs = fy_map.get(fy) or ytd_curr
+                    if _is_reported(fy_obs):
+                        assert fy_obs is not None and fy_obs.value is not None
+                        ytd_q3 = ytd_map.get((fy, 3))
+                        if _is_reported(ytd_q3):
+                            assert ytd_q3 is not None and ytd_q3.value is not None
+                            resolved[key] = PeriodObservation(
+                                observation_id=f"sq:{instrument_id}:{metric}:{scope}:{fy_obs.period_end}",
+                                instrument_id=instrument_id,
+                                metric=metric,
+                                scope=scope,
+                                period_end=fy_obs.period_end,
+                                basis="SQ",
+                                value=float(fy_obs.value) - float(ytd_q3.value),
+                                unit=fy_obs.unit or ytd_q3.unit,
+                                status="derived",
+                                published_at=fy_obs.published_at,
+                                ingested_at=fy_obs.ingested_at,
+                                known_at=_max_known_at([ytd_q3, fy_obs]),
+                                source_ref=fy_obs.source_ref or ytd_q3.source_ref or "derived:fiscal_quarter",
+                                locator=fy_obs.locator,
+                                revision=max(ytd_q3.revision, fy_obs.revision),
+                                parent_ids=(ytd_q3.observation_id, fy_obs.observation_id),
+                                derivation_path="q4_from_fy_minus_ytd_q3",
+                            )
+                            continue
+                        first_three = [resolved.get((fy, q)) for q in (1, 2, 3)]
+                        if all(_is_computable(q_obs) for q_obs in first_three):
+                            valid_three = [q_obs for q_obs in first_three if q_obs is not None and q_obs.value is not None]
+                            q4_val = float(fy_obs.value) - sum(float(q_obs.value) for q_obs in valid_three if q_obs.value is not None)
+                            parents = [*valid_three, fy_obs]
+                            resolved[key] = PeriodObservation(
+                                observation_id=f"sq:{instrument_id}:{metric}:{scope}:{fy_obs.period_end}",
+                                instrument_id=instrument_id,
+                                metric=metric,
+                                scope=scope,
+                                period_end=fy_obs.period_end,
+                                basis="SQ",
+                                value=q4_val,
+                                unit=fy_obs.unit or valid_three[0].unit,
+                                status="derived",
+                                published_at=fy_obs.published_at,
+                                ingested_at=fy_obs.ingested_at,
+                                known_at=_max_known_at(parents),
+                                source_ref=fy_obs.source_ref or "derived:fiscal_quarter",
+                                locator=fy_obs.locator,
+                                revision=max(o.revision for o in parents),
+                                parent_ids=_unique_ids(o.observation_id for o in parents),
+                                derivation_path="q4_from_fy_minus_3sq",
+                            )
+
+        for fy, fq in sorted(resolved.keys()):
+            curr = resolved[(fy, fq)]
+            yoy_prior = resolved.get((fy - 1, fq))
+            prev_key = (fy - 1, 4) if fq == 1 else (fy, fq - 1)
+            qoq_prior = resolved.get(prev_key)
+
+            yoy_growth: float | None = None
+            if (
+                curr.value is not None
+                and yoy_prior is not None
+                and yoy_prior.value is not None
+                and yoy_prior.value != 0.0
+            ):
+                yoy_growth = (curr.value - yoy_prior.value) / abs(yoy_prior.value)
+
+            qoq_growth: float | None = None
+            if (
+                curr.value is not None
+                and qoq_prior is not None
+                and qoq_prior.value is not None
+                and qoq_prior.value != 0.0
+            ):
+                qoq_growth = (curr.value - qoq_prior.value) / abs(qoq_prior.value)
+
+            aligned.append(
+                {
+                    "instrument_id": instrument_id,
+                    "metric": metric,
+                    "scope": scope,
+                    "fiscal_year": fy,
+                    "fiscal_quarter": fq,
+                    "fiscal_label": f"FY{fy}Q{fq}",
+                    "fiscal_year_end_month": fiscal_year_end_month,
+                    "period_end": curr.period_end,
+                    "basis": curr.basis,
+                    "value": curr.value,
+                    "unit": curr.unit,
+                    "status": curr.status,
+                    "known_at": curr.known_at,
+                    "observation_id": curr.observation_id,
+                    "yoy_prior_period_end": yoy_prior.period_end if yoy_prior is not None else None,
+                    "yoy_prior_value": yoy_prior.value if yoy_prior is not None else None,
+                    "yoy_growth": yoy_growth,
+                    "qoq_prior_period_end": qoq_prior.period_end if qoq_prior is not None else None,
+                    "qoq_prior_value": qoq_prior.value if qoq_prior is not None else None,
+                    "qoq_growth": qoq_growth,
+                    "observation": curr,
+                }
+            )
+
+    return aligned
+
 __all__ = [
     "PeriodObservation",
+    "align_fiscal_quarter_sequence",
     "build_fy_normalization_window",
     "compute_epv_from_window",
+    "derive_hk_semiannual_periods",
     "derive_single_quarters",
     "derive_ttm",
     "parse_iso_utc",

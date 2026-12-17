@@ -24,6 +24,55 @@
       "type": "string",
       "enum": ["EVENT_DRIVEN", "MONTHLY", "QUARTERLY", "SEMIANNUAL", "ANNUAL"]
     },
+    "lifecycle_state": {
+      "type": "string",
+      "enum": ["STRENGTHENED", "ON_TRACK", "NEEDS_INVESTIGATION", "FALSIFIED_DOWNGRADE"]
+    },
+    "catalysts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["catalyst_id", "description", "expected_by", "status"],
+        "properties": {
+          "catalyst_id": { "type": "string", "minLength": 1 },
+          "description": { "type": "string", "minLength": 1 },
+          "expected_by": { "type": "string", "format": "date" },
+          "status": {
+            "type": "string",
+            "enum": ["PENDING", "MATERIALIZED", "EXPIRED", "CANCELLED"]
+          },
+          "observed_date": { "type": ["string", "null"], "format": "date" },
+          "evidence": { "type": "string" }
+        }
+      }
+    },
+    "review_history": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": true,
+        "required": ["review_index", "previous_state", "new_state", "triggers"],
+        "properties": {
+          "review_index": { "type": "integer", "minimum": 1 },
+          "as_of_date": { "type": "string" },
+          "previous_state": {
+            "type": "string",
+            "enum": ["STRENGTHENED", "ON_TRACK", "NEEDS_INVESTIGATION", "FALSIFIED_DOWNGRADE"]
+          },
+          "new_state": {
+            "type": "string",
+            "enum": ["STRENGTHENED", "ON_TRACK", "NEEDS_INVESTIGATION", "FALSIFIED_DOWNGRADE"]
+          },
+          "kill_switch_action": { "type": "string" },
+          "quarterly_drift_high_count": { "type": "integer", "minimum": 0 },
+          "triggers": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      }
+    },
     "indicators": {
       "type": "array",
       "minItems": 1,
@@ -45,6 +94,9 @@
           "period_basis": { "type": "string", "enum": ["FY", "YTD", "SQ", "TTM", "POINT_IN_TIME"] },
           "operator": { "type": "string", "enum": ["<=", "<", ">=", ">", "==", "!="] },
           "threshold": { "type": "number" },
+          "warning_threshold": { "type": ["number", "null"] },
+          "upper_bound": { "type": ["number", "null"] },
+          "is_hard_falsifier": { "type": "boolean" },
           "consecutive_periods_required": { "type": "integer", "minimum": 1 },
           "status": {
             "type": "string",

@@ -28,8 +28,9 @@ class ProviderSpec:
 
 
 PROVIDER_CATALOG: tuple[ProviderSpec, ...] = (
+    ProviderSpec("tushare", "A-share fundamentals, audit, valuation, dividends, pledges, buybacks, segments", ("CN",), "TUSHARE_TOKEN", "requests", True),
     ProviderSpec("lixinger", "A/HK/US fundamentals, segments, governance, announcements", ("CN", "HK", "US"), "LIXINGER_TOKEN", "requests", True),
-    ProviderSpec("eastmoney", "A-share free fallback financial statements", ("CN",), None, "requests", False),
+    ProviderSpec("eastmoney", "A-share free fallback financial statements, inquiries, lockup unlocks", ("CN",), None, "requests", False),
     ProviderSpec("akshare", "Optional A-share supplementary data", ("CN",), None, "akshare", False),
     ProviderSpec("fmp", "Optional US financial statements", ("US",), "FMP_API_KEY", "requests", False),
     ProviderSpec("eodhd", "Optional global fundamental statements", ("US", "HK", "GLOBAL"), "EODHD_API_KEY", "requests", False),
@@ -72,10 +73,12 @@ class DoctorReport:
 
     @property
     def primary_ready(self) -> bool:
-        for p in self.providers:
-            if p.name == "lixinger":
-                return p.configured and p.package_installed and (p.probe_ok is not False)
-        return False
+        primary_names = {spec.name for spec in PROVIDER_CATALOG if spec.is_primary}
+        return any(
+            p.configured and p.package_installed and (p.probe_ok is not False)
+            for p in self.providers
+            if p.name in primary_names
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

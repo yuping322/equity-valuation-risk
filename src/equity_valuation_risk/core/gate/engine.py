@@ -11,7 +11,7 @@ from equity_valuation_risk.core.gate.rules import (
     max_action,
     run_all_quant_rules,
 )
-from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, is_pit_available
+from equity_valuation_risk.core.ledger import AccountingArchetype, CanonicalFinancialLedger, is_pit_available
 from equity_valuation_risk.core.verdict import GateAction, GateResult
 
 WEIGHT_CAPS: dict[GateAction, float] = {
@@ -323,9 +323,33 @@ def evaluate_gate(
 
     outcomes = run_all_quant_rules(ledger, periods, decision_at=effective_decision_at)
     quant_only_gate = _build_quant_gate(outcomes)
+    if ledger.archetype == AccountingArchetype.FINANCIAL and quant_only_gate.action == GateAction.PASS:
+        quant_only_gate = GateResult(
+            action=quant_only_gate.action,
+            max_weight_cap=min(quant_only_gate.max_weight_cap, 0.05),
+            fragility_score=quant_only_gate.fragility_score,
+            band=quant_only_gate.band,
+            veto_reasons=list(quant_only_gate.veto_reasons),
+            warnings=list(quant_only_gate.warnings) + [
+                "FINANCIAL_LIMITED_SCOPE: 金融分型跳过工业股杠杆/ROIC/FCF规则，在补充银行/险企专属指标（不良率、拨备覆盖率、CET1、NIM）前，默认单股仓位上限封顶 5.0%。"
+            ],
+            triggered_rules=list(quant_only_gate.triggered_rules),
+            combo_triggers=list(quant_only_gate.combo_triggers),
+        )
     augmented_gate = _apply_qualitative_facts(
         quant_only_gate,
         qualitative_facts,
         effective_decision_at,
     )
+    if ledger.archetype == AccountingArchetype.FINANCIAL and augmented_gate.action == GateAction.PASS:
+        augmented_gate = GateResult(
+            action=augmented_gate.action,
+            max_weight_cap=min(augmented_gate.max_weight_cap, 0.05),
+            fragility_score=augmented_gate.fragility_score,
+            band=augmented_gate.band,
+            veto_reasons=list(augmented_gate.veto_reasons),
+            warnings=list(augmented_gate.warnings),
+            triggered_rules=list(augmented_gate.triggered_rules),
+            combo_triggers=list(augmented_gate.combo_triggers),
+        )
     return quant_only_gate, augmented_gate

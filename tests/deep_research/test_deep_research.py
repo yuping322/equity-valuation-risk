@@ -277,7 +277,7 @@ def test_render_ic_memo_and_cli_memo(tmp_path: Path) -> None:
     run_qa(case_dir, write_report=True)
 
     memo_text = render_case_memo(case_dir)
-    assert "# 深度投研备忘录（IC Memo）：宁德时代（300750" in memo_text
+    assert "# 基本面研究工作底稿（Model Draft）：宁德时代（300750" in memo_text
     assert "## 一、EVR 量化底座与排雷门禁" in memo_text
     assert "## 二、财务质量与盈利规范化（FQE）" in memo_text
     assert "## 三、竞争格局与护城河论证（CPE）" in memo_text

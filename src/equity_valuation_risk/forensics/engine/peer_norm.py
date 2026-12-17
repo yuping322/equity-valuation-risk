@@ -1,23 +1,25 @@
-"""Industry cross-sectional percentile normalization (peer-relative forensics) for v2.3.
+"""Industry cross-sectional percentile normalization (peer-relative forensics) for v2.8.
 
 Computes within-industry mid-rank percentiles and robust MAD z-scores across endogenous
-forensic metrics, producing a transparent `peer_context` and `peer_adjusted_score` that:
-- Distinguishes sector leaders from sector laggards in naturally high-AR or high-debt sectors
+forensic metrics, producing a transparent `peer_context`, `peer_adjusted_score`, and
+peer-relative outlier flags that:
+- Route CN/HK/US equities into 16 economically coherent peer groups (Shenwan/EastMoney + GICS).
+- Distinguish sector leaders from sector laggards in naturally high-AR or high-debt sectors
   (e.g., software, semiconductors, construction, auto/EV).
-- Never overrides hard absolute VETO redlines (ST/negative equity, acute solvency crunch,
+- Never override hard absolute VETO redlines (ST/negative equity, acute solvency crunch,
   or multi-combo resonance) when an entire industry is distressed.
 """
 
 from __future__ import annotations
 
+import math
 import statistics
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any
 
 from .scoring import band, clamp
 
-
 # (metric_key, source_dict: 'signals'|'point_scores', higher_is_riskier, weight)
-PEER_METRICS: List[Tuple[str, str, bool, float]] = [
+PEER_METRICS: list[tuple[str, str, bool, float]] = [
     ("receivables_to_revenue_pct", "signals", True, 1.0),
     ("ar_rev_scissors_pct", "signals", True, 0.8),
     ("ocf_ni_risk", "point_scores", True, 1.3),
@@ -30,10 +32,60 @@ PEER_METRICS: List[Tuple[str, str, bool, float]] = [
     ("debt_to_assets_pct", "signals", True, 0.9),
 ]
 
+_DEFAULT_HIGHER_IS_RISKIER: dict[str, bool] = {
+    m_key: higher_risk for m_key, _, higher_risk, _ in PEER_METRICS
+}
 
-def canonical_peer_group(industry_name: str = "", sector_profile: str = "STANDARD") -> str:
-    """Map EastMoney / Shenwan industry labels into 12 economically coherent peer groups."""
+CANONICAL_PEER_GROUPS: tuple[str, ...] = (
+    "金融基础设施与交易所",
+    "金融",
+    "国防军工",
+    "航空运输",
+    "住宅建筑与轻资产开发",
+    "房地产与工程建筑",
+    "建筑材料",
+    "农林牧渔与大宗加工",
+    "半导体与电子",
+    "云软件与SaaS平台",
+    "软件AI与通信",
+    "创新药与未盈利Biotech",
+    "医药生物",
+    "电力设备与新能源",
+    "汽车与高端机械",
+    "食品饮料与家电消费",
+    "化工有色与能源资源",
+    "交运与公用事业",
+    "商贸传媒与综合服务",
+)
+
+
+def canonical_peer_group(
+    industry_name: str = "",
+    sector_profile: str = "STANDARD",
+    gics_subindustry: str = "",
+) -> str:
+    """Map CN/HK/US (EastMoney / Shenwan / GICS) labels into 16+ economically coherent peer groups."""
     prof = str(sector_profile or "STANDARD").upper()
+    ind = str(industry_name or "")
+    gics = str(gics_subindustry or "")
+    combined = f"{ind} {gics}".strip()
+    combined_lower = combined.lower()
+
+    # Check Financial Market Infrastructure before generic FINANCIAL profile override
+    # so exchanges and rating agencies are separated from balance-sheet banks/insurers.
+    if any(
+        k in combined_lower
+        for k in (
+            "financial exchanges & data",
+            "financial exchanges",
+            "exchanges",
+            "rating agencies",
+            "交易所",
+            "金融信息基础设施",
+        )
+    ):
+        return "金融基础设施与交易所"
+
     if prof == "FINANCIAL":
         return "金融"
     if prof == "DEFENSE_SEASONAL":
@@ -41,34 +93,36 @@ def canonical_peer_group(industry_name: str = "", sector_profile: str = "STANDAR
     if prof == "AIRLINE_LEASE":
         return "航空运输"
 
-    ind = str(industry_name or "")
-    rules: List[Tuple[str, Tuple[str, ...]]] = [
-        ("金融", ("银行", "保险", "证券", "券商", "非银行金融", "多元金融")),
-        ("国防军工", ("国防", "航空装备", "航天装备", "船舶", "军工", "防务")),
+    rules: list[tuple[str, tuple[str, ...]]] = [
+        ("金融", ("银行", "保险", "证券", "券商", "非银行金融", "多元金融", "banks", "insurance", "capital markets")),
+        ("国防军工", ("国防", "航空装备", "航天装备", "船舶", "军工", "防务", "aerospace & defense")),
         ("交运与公用事业", ("机场",)),
-        ("航空运输", ("航空", "民航")),
-        ("房地产与工程建筑", ("房地产", "地产", "建筑", "基建", "装饰", "工程")),
-        ("建筑材料", ("建材", "水泥", "玻璃", "防水", "管材")),
-        ("农林牧渔与大宗加工", ("农林牧渔", "农产品加工", "农业", "养殖", "饲料", "种植", "畜牧", "粮油")),
-        ("半导体与电子", ("半导体", "集成电路", "芯片", "电子", "光学", "元件", "显示", "消费电子", "PCB")),
+        ("航空运输", ("航空", "民航", "passenger airlines", "airlines")),
+        ("住宅建筑与轻资产开发", ("homebuilding", "residential construction", "住宅建筑")),
+        ("房地产与工程建筑", ("房地产", "地产", "建筑", "基建", "装饰", "工程", "real estate", "construction & engineering")),
+        ("建筑材料", ("建材", "水泥", "玻璃", "防水", "管材", "construction materials")),
+        ("农林牧渔与大宗加工", ("农林牧渔", "农产品加工", "农业", "养殖", "饲料", "种植", "畜牧", "粮油", "agricultural products")),
+        ("半导体与电子", ("半导体", "集成电路", "芯片", "电子", "光学", "元件", "显示", "消费电子", "pcb", "semiconductors")),
+        ("云软件与SaaS平台", ("application software", "systems software", "saas", "cloud software", "软件开发")),
         ("软件AI与通信", ("软件", "计算机", "信息技术", "通信", "互联网", "人工智能", "云计算")),
-        ("医药生物", ("医药", "生物", "医疗", "中药", "制药", "器械", "疫苗", "CXO")),
-        ("电力设备与新能源", ("电气设备", "电力设备", "光伏", "太阳能", "储能", "电池", "电网", "风电", "电源设备")),
-        ("汽车与高端机械", ("汽车", "机械", "通用设备", "专用设备", "自动化", "工控", "轨交", "轨道交通", "交运设备", "重工", "液压")),
-        ("食品饮料与家电消费", ("食品", "饮料", "白酒", "啤酒", "乳品", "家电", "轻工", "美容", "纺织")),
-        ("化工有色与能源资源", ("化工", "化学", "有色", "煤炭", "石油", "石化", "钢铁", "采掘", "化石能源", "黄金", "铝", "铜", "锂")),
-        ("交运与公用事业", ("交通运输", "航运", "港口", "铁路", "机场", "物流", "快递", "公用事业", "电力", "水电", "核电", "火电", "水务")),
-        ("商贸传媒与综合服务", ("商贸", "零售", "超市", "百货", "传媒", "影视", "动漫", "游戏", "旅游", "免税", "酒店", "休闲服务", "专业服务", "景区", "餐饮", "会展", "人服")),
+        ("创新药与未盈利Biotech", ("biotechnology", "pharmaceuticals", "创新药", "生物制品")),
+        ("医药生物", ("医药", "生物", "医疗", "中药", "制药", "器械", "疫苗", "cxo", "health care", "life sciences")),
+        ("电力设备与新能源", ("电气设备", "电力设备", "光伏", "太阳能", "储能", "电池", "电网", "风电", "电源设备", "renewable electricity")),
+        ("汽车与高端机械", ("汽车", "机械", "通用设备", "专用设备", "自动化", "工控", "轨交", "轨道交通", "交运设备", "重工", "液压", "automobiles", "industrial machinery")),
+        ("食品饮料与家电消费", ("食品", "饮料", "白酒", "啤酒", "乳品", "家电", "轻工", "美容", "纺织", "packaged foods", "beverages", "household appliances")),
+        ("化工有色与能源资源", ("化工", "化学", "有色", "煤炭", "石油", "石化", "钢铁", "采掘", "化石能源", "黄金", "铝", "铜", "锂", "oil & gas", "metals & mining", "chemicals")),
+        ("交运与公用事业", ("交通运输", "航运", "港口", "铁路", "机场", "物流", "快递", "公用事业", "电力", "水电", "核电", "火电", "水务", "electric utilities", "water utilities")),
+        ("商贸传媒与综合服务", ("商贸", "零售", "超市", "百货", "传媒", "影视", "动漫", "游戏", "旅游", "免税", "酒店", "休闲服务", "专业服务", "景区", "餐饮", "会展", "人服", "综合")),
     ]
     for grp, kws in rules:
-        if any(k in ind for k in kws):
+        if any(k in combined_lower for k in kws):
             return grp
     if prof == "CONTRACT_HEAVY":
         return "房地产与工程建筑"
     return "综合制造与服务"
 
 
-def _midrank_percentile(value: float, values: List[float], higher_is_riskier: bool = True) -> float:
+def _midrank_percentile(value: float, values: list[float], higher_is_riskier: bool = True) -> float:
     """Compute exact mid-rank percentile in [0, 100] where 100 = riskiest in peer group."""
     n = len(values)
     if n <= 1:
@@ -83,7 +137,7 @@ def _midrank_percentile(value: float, values: List[float], higher_is_riskier: bo
     return round(clamp(rank / (n - 1) * 100.0, 0.0, 100.0), 1)
 
 
-def _robust_zscore(value: float, values: List[float], higher_is_riskier: bool = True) -> float:
+def _robust_zscore(value: float, values: list[float], higher_is_riskier: bool = True) -> float:
     """Compute MAD-based robust z-score clipped to [-3, +3] (positive = riskier than peer median)."""
     if len(values) < 3:
         return 0.0
@@ -94,7 +148,7 @@ def _robust_zscore(value: float, values: List[float], higher_is_riskier: bool = 
     if scale < 1e-6:
         try:
             scale = statistics.pstdev(values)
-        except Exception:
+        except statistics.StatisticsError:
             scale = 0.0
     if scale < 1e-6:
         return 0.0
@@ -104,27 +158,103 @@ def _robust_zscore(value: float, values: List[float], higher_is_riskier: bool = 
     return round(max(-3.0, min(3.0, z)), 2)
 
 
-def _extract_val(rec: Dict[str, Any], key: str, source: str) -> Optional[float]:
+def evaluate_peer_percentile_flags(
+    subject_metrics: dict[str, float],
+    peer_group: str,
+    peer_distributions: dict[str, list[float]],
+    *,
+    higher_is_riskier: dict[str, bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Flag peer-relative forensic outliers using dual Mid-Rank percentile + MAD z-score confirmation.
+
+    A metric is flagged only when BOTH conditions hold:
+    - Robust MAD z-score >= 2.5 (confirms genuine statistical separation from peer median)
+    - Mid-Rank percentile >= 90.0% (severity='high') or >= 80.0% (severity='medium')
+    """
+    direction_overrides = higher_is_riskier or {}
+    flags: list[dict[str, Any]] = []
+
+    for metric, raw_val in subject_metrics.items():
+        if raw_val is None:
+            continue
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError):
+            continue
+        if math.isnan(val):
+            continue
+
+        raw_dist = peer_distributions.get(metric)
+        if not raw_dist:
+            continue
+        dist: list[float] = []
+        for item in raw_dist:
+            if item is None:
+                continue
+            try:
+                f = float(item)
+            except (TypeError, ValueError):
+                continue
+            if not math.isnan(f):
+                dist.append(f)
+        if len(dist) < 3:
+            continue
+
+        is_higher_risk = direction_overrides.get(metric, _DEFAULT_HIGHER_IS_RISKIER.get(metric, True))
+        pct = _midrank_percentile(val, dist, higher_is_riskier=is_higher_risk)
+        z = _robust_zscore(val, dist, higher_is_riskier=is_higher_risk)
+
+        if z < 2.5 or pct < 80.0:
+            continue
+
+        severity = "high" if pct >= 90.0 else "medium"
+        threshold_label = "90%" if severity == "high" else "80%"
+        flags.append(
+            {
+                "metric": metric,
+                "peer_group": peer_group,
+                "severity": severity,
+                "value": round(val, 4),
+                "percentile": pct,
+                "robust_zscore": z,
+                "higher_is_riskier": is_higher_risk,
+                "peer_count": len(dist),
+                "peer_median": round(statistics.median(dist), 4),
+                "reason": (
+                    f"{metric} in {peer_group}: mid-rank percentile {pct:.1f}% "
+                    f"(>= {threshold_label}) and robust MAD z-score {z:.2f} (>= 2.5)"
+                ),
+            }
+        )
+
+    severity_rank = {"high": 0, "medium": 1}
+    flags.sort(
+        key=lambda f: (severity_rank.get(f["severity"], 2), -f["percentile"], -f["robust_zscore"], f["metric"])
+    )
+    return flags
+
+
+def _extract_val(rec: dict[str, Any], key: str, source: str) -> float | None:
     container = rec.get(source) or {}
     v = container.get(key)
     if v is None:
         return None
     try:
         f = float(v)
-        return None if f != f else f
+        return None if math.isnan(f) else f
     except (TypeError, ValueError):
         return None
 
 
 def apply_cross_sectional_peer_normalization(
-    records: List[Dict[str, Any]],
+    records: list[dict[str, Any]],
     min_peers: int = 5,
     preset: str = "standard",
-) -> List[Dict[str, Any]]:
+) -> list[dict[str, Any]]:
     """Enrich a batch of evaluated forensics records with industry cross-sectional peer normalization.
 
     Each item in `records` should contain:
-      - `symbol`, `industry_name`, `sector_profile`
+      - `symbol`, `industry_name`, `sector_profile` (and optional `gics_subindustry`)
       - `signals`: raw forensics input signals dict
       - `point_scores`: computed point scores dict
       - `fragility_score`: absolute fragility score
@@ -139,13 +269,17 @@ def apply_cross_sectional_peer_normalization(
         return records
 
     # 1. Assign canonical peer groups & handle small-group fallback
-    raw_groups: Dict[str, List[int]] = {}
+    raw_groups: dict[str, list[int]] = {}
     for idx, rec in enumerate(records):
-        grp = canonical_peer_group(rec.get("industry_name", ""), rec.get("sector_profile", "STANDARD"))
+        grp = canonical_peer_group(
+            rec.get("industry_name", ""),
+            rec.get("sector_profile", "STANDARD"),
+            rec.get("gics_subindustry", ""),
+        )
         raw_groups.setdefault(grp, []).append(idx)
 
-    effective_group: List[Tuple[str, bool]] = [("", False)] * len(records)
-    final_groups: Dict[str, List[int]] = {}
+    effective_group: list[tuple[str, bool]] = [("", False)] * len(records)
+    final_groups: dict[str, list[int]] = {}
     for grp, idxs in raw_groups.items():
         if len(idxs) >= min_peers or grp in ("金融", "航空运输"):
             for i in idxs:
@@ -158,11 +292,11 @@ def apply_cross_sectional_peer_normalization(
                 final_groups.setdefault(fb, []).append(i)
 
     # 2. Pre-collect metric distributions per peer group
-    group_metric_vals: Dict[str, Dict[str, List[float]]] = {}
-    group_abs_scores: Dict[str, List[float]] = {}
+    group_metric_vals: dict[str, dict[str, list[float]]] = {}
+    group_abs_scores: dict[str, list[float]] = {}
     for grp, idxs in final_groups.items():
         group_abs_scores[grp] = [float(records[i].get("fragility_score", 0.0)) for i in idxs]
-        m_dict: Dict[str, List[float]] = {}
+        m_dict: dict[str, list[float]] = {}
         for m_key, m_src, _, _ in PEER_METRICS:
             vals = [v for i in idxs if (v := _extract_val(records[i], m_key, m_src)) is not None]
             m_dict[m_key] = vals
@@ -181,8 +315,8 @@ def apply_cross_sectional_peer_normalization(
         sorted_scores = sorted(abs_scores_grp)
         rank_cleanest = sorted_scores.index(abs_score) + 1
 
-        metric_pcts: Dict[str, float] = {}
-        metric_zs: Dict[str, float] = {}
+        metric_pcts: dict[str, float] = {}
+        metric_zs: dict[str, float] = {}
         weighted_pct_sum = 0.0
         weight_sum = 0.0
 

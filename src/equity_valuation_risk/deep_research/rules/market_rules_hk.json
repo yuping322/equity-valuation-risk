@@ -1,0 +1,82 @@
+{
+  "market": "HK",
+  "rules_version": "3.1.0",
+  "schema_version": "3.1.0",
+  "notes": "TDD v3.1 Hong Kong (HK) market-specific forensic rules: rights issue/consolidation trap, controlling shareholder tunneling, SFC high concentration/low liquidity, and debt-funded dividend trap.",
+  "rules": {
+    "hk_001": {
+      "rule_id": "hk_001",
+      "name": "港股供股/合股/大折价配售陷阱（老千股特征）",
+      "category": "capital_structure_trap",
+      "severity": "critical",
+      "action": "VETO",
+      "description": "检测大折价供股、频繁合股或剧烈股本稀释等港股典型老千股收割特征，直接触发一票否决。",
+      "params": {
+        "rights_issue_discount_pct_gte": 0.30,
+        "rights_issue_count_3y_gte": 2,
+        "share_consolidation_count_3y_gte": 1,
+        "share_dilution_3y_gte": 0.30,
+        "placement_discount_pct_gte": 0.20,
+        "placement_count_3y_gte": 2
+      },
+      "possible_explanations": [
+        "大股东通过大折价供股与合股反复稀释中小股东权益",
+        "公司缺乏真实造血能力，依赖资本运作维持上市壳资源"
+      ]
+    },
+    "hk_002": {
+      "rule_id": "hk_002",
+      "name": "港股控股股东关联交易掏空风险",
+      "category": "governance_tunneling",
+      "severity": "high",
+      "action": "REDUCE",
+      "description": "检测持续性关联交易占收入或净资产比例过高、异常预付款/应收关联方款项或控股股东利益输送信号。",
+      "params": {
+        "connected_transaction_to_revenue_gte": 0.20,
+        "connected_transaction_to_equity_gte": 0.15,
+        "prepayments_to_assets_gte": 0.15,
+        "other_receivables_to_assets_gte": 0.10
+      },
+      "possible_explanations": [
+        "控股股东通过非公允定价关联交易转移上市公司利润",
+        "大额预付款或应收关联方款项构成隐性资金占用"
+      ]
+    },
+    "hk_003": {
+      "rule_id": "hk_003",
+      "name": "香港证监会股权高度集中与极端低流动性陷阱",
+      "category": "market_structure_liquidity",
+      "severity": "critical",
+      "action": "VETO",
+      "description": "检测香港证监会（SFC）点名股权高度集中警示、前20大股东持股超90%，或日均成交额极低导致的流动性枯竭陷阱。",
+      "params": {
+        "top20_shareholder_pct_gte": 90.0,
+        "min_adv_20d_hkd": 1000000.0,
+        "max_zero_volume_days_60d": 10
+      },
+      "possible_explanations": [
+        "被香港证监会列入股权高度集中名单，股价易被操纵且缺乏公允定价",
+        "日均成交额极低，机构资金无法正常进出"
+      ]
+    },
+    "hk_004": {
+      "rule_id": "hk_004",
+      "name": "港股借债分红陷阱（高息股质量校验）",
+      "category": "dividend_sustainability",
+      "severity": "high",
+      "action": "REDUCE",
+      "description": "复用 core.capital_allocation.dividend_quality.evaluate_dividend_quality 校验3年累计FCF分红覆盖率及连续负FCF借债分红行为。",
+      "params": {
+        "min_3y_fcf_dividend_coverage": 1.0,
+        "min_payout_ratio_trigger": 0.50,
+        "consecutive_negative_fcf_years": 2,
+        "min_prior_streak_years": 3,
+        "cut_drop_threshold": 0.40
+      },
+      "possible_explanations": [
+        "账面高股息率由新增举债或消耗现金缓冲维持，不可持续",
+        "自由现金流长期无法覆盖现金分红，存在股息削减与估值双杀风险"
+      ]
+    }
+  }
+}

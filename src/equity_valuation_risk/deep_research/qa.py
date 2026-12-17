@@ -14,6 +14,11 @@ from equity_valuation_risk.common.paths import (
     deep_research_rules_dir,
 )
 from equity_valuation_risk.deep_research.case import ResearchCase, record_module_status
+from equity_valuation_risk.deep_research.red_team import evaluate_red_team_gate
+from equity_valuation_risk.deep_research.source_authority import (
+    audit_case_sources,
+    extract_urls_from_sources,
+)
 
 import argparse
 import json
@@ -1541,6 +1546,345 @@ def _check_evr_cross_consistency(
     return issues
 
 
+
+
+def _check_v3_hard_gates(
+    case_path: Path,
+    constraint_coverage: Dict[str, Any],
+) -> List[Issue]:
+    """Run v3.1 hard-veto and output-sanitization gates on optional v3 artifacts."""
+    from equity_valuation_risk.deep_research.red_team import adjudicate_red_team
+    from equity_valuation_risk.deep_research.variant_perception import (
+        evaluate_catalyst_clock,
+    )
+
+    issues: List[Issue] = []
+    case = ResearchCase(case_path)
+
+    # Read optional rating decision (e.g. integrated/verdict.json)
+    rating_doc: Dict[str, Any] = {}
+    verdict_path = case.integrated_dir / "verdict.json"
+    if verdict_path.exists():
+        try:
+            loaded = _read_json(verdict_path)
+            if isinstance(loaded, dict):
+                rating_doc = loaded
+        except (ValueError, TypeError, OSError):
+            rating_doc = {}
+    rating = str(rating_doc.get("rating") or rating_doc.get("recommendation") or "").strip().upper()
+
+    # 1. DR_V3_VALUATION_RATING_INVERSION
+    val_summary_path = case.raw_valuation_dir / "summary.json"
+    if rating == "BUY" and val_summary_path.exists():
+        try:
+            val_sum = _read_json(val_summary_path)
+            upside = _safe_float(val_sum.get("upside_pct"))
+            if upside is None:
+                upside = _safe_float(val_sum.get("upside"))
+            passed = upside is None or upside > 0.0
+            _record_constraint(constraint_coverage, "DR_V3_VALUATION_RATING_INVERSION", passed)
+            if not passed:
+                issues.append(
+                    Issue(
+                        severity="Critical",
+                        location=str(verdict_path),
+                        description=f"DR_V3_VALUATION_RATING_INVERSION: 评级为 BUY 但估值上行空间为 {upside:.2%} <= 0%",
+                        impact="出现估值方向与投资评级倒挂（如 ICE -69.2% 仍给 BUY）",
+                        suggested_fix="核查估值模型路由与安全边际，若估值无上行空间则降级为 HOLD/WATCH",
+                    )
+                )
+        except (ValueError, TypeError, OSError):
+            pass
+
+    # 2. DR_V3_RED_TEAM_UNREBUTTED
+    if rating == "BUY" and case.red_team_memo_path.exists():
+        try:
+            rt_memo = _read_json(case.red_team_memo_path)
+            adj = adjudicate_red_team(rt_memo)
+            can_buy = bool(adj.get("can_award_buy", False))
+            _record_constraint(constraint_coverage, "DR_V3_RED_TEAM_UNREBUTTED", can_buy)
+            if not can_buy:
+                issues.append(
+                    Issue(
+                        severity="Critical",
+                        location=str(case.red_team_memo_path),
+                        description="DR_V3_RED_TEAM_UNREBUTTED: 红队做空备忘录存在未被 Tier 1 证据击穿的致命质疑，禁止授予 BUY",
+                        impact="多头结论未经对抗式预验尸检验，存在重大价值陷阱或叙事盲区风险",
+                        suggested_fix="补充 Tier 1 权威证据逐条回应红队质疑，或按裁决降级为 WATCH/AVOID",
+                    )
+                )
+        except (ValueError, TypeError, OSError):
+            pass
+
+    # 3. DR_V3_NO_CATALYST_VALUE_TRAP
+    if rating == "BUY" and case.variant_perception_path.exists():
+        try:
+            vp_doc = _read_json(case.variant_perception_path)
+            clock = evaluate_catalyst_clock(vp_doc)
+            has_cat = bool(clock.get("has_valid_catalyst", False))
+            _record_constraint(constraint_coverage, "DR_V3_NO_CATALYST_VALUE_TRAP", has_cat)
+            if not has_cat:
+                issues.append(
+                    Issue(
+                        severity="Critical",
+                        location=str(case.variant_perception_path),
+                        description="DR_V3_NO_CATALYST_VALUE_TRAP: 缺少 6-18 个月内可观测催化剂，禁止授予 BUY",
+                        impact="无明确催化时钟的纯低估值标的易沦为长期趴窝的价值陷阱",
+                        suggested_fix="补充明确的 6-18 个月催化剂与可观测验证指标，或降级为 WATCH",
+                    )
+                )
+        except (ValueError, TypeError, OSError):
+            pass
+
+    # 4. DR_V3_CLIFF_OVERRIDE_REQUIRED
+    if rating == "BUY" and case.cyclical_norm_path.exists():
+        try:
+            cyc_doc = _read_json(case.cyclical_norm_path)
+            cliff = cyc_doc.get("forward_cliff") or {}
+            cliff_detected = bool(cliff.get("cliff_detected", False))
+            override_ok = bool(rating_doc.get("cliff_override_applied", False))
+            passed = (not cliff_detected) or override_ok
+            _record_constraint(constraint_coverage, "DR_V3_CLIFF_OVERRIDE_REQUIRED", passed)
+            if not passed:
+                issues.append(
+                    Issue(
+                        severity="Critical",
+                        location=str(case.cyclical_norm_path),
+                        description="DR_V3_CLIFF_OVERRIDE_REQUIRED: 检测到前瞻性断崖风险（专利悬崖/指引骤降），未执行显式覆盖前禁止授予 BUY",
+                        impact="历史财报外推模型可能高估前瞻盈利能力",
+                        suggested_fix="在估值模型中显式覆盖前瞻预测并记录 cliff_override_applied=true，或降级",
+                    )
+                )
+        except (ValueError, TypeError, OSError):
+            pass
+
+    # 5. DR_V3_MODEL_LABEL_MISMATCH & 6. DR_V3_FORMAT_PRECISION_AND_PCT
+    if case.ic_memo_path.exists():
+        try:
+            memo_text = case.ic_memo_path.read_text(encoding="utf-8")
+            if case.valuation_route_path.exists():
+                route_doc = _read_json(case.valuation_route_path)
+                primary_model = str(route_doc.get("primary_model") or "").upper()
+                has_pb_roe_label = "(P/B-ROE)" in memo_text
+                label_ok = not (has_pb_roe_label and primary_model and primary_model != "PB_ROE")
+                _record_constraint(constraint_coverage, "DR_V3_MODEL_LABEL_MISMATCH", label_ok)
+                if not label_ok:
+                    issues.append(
+                        Issue(
+                            severity="Warning",
+                            location=str(case.ic_memo_path),
+                            description=f"DR_V3_MODEL_LABEL_MISMATCH: 主估值路由为 {primary_model}，但报告中出现错误的 (P/B-ROE) 标签",
+                            impact="报告模板标签与实际估值引擎不一致，误导投委审阅",
+                            suggested_fix="使用 valuation_route.primary_model 动态渲染估值模型标签",
+                        )
+                    )
+
+            unrounded = re.findall(r"\b\d+\.\d{6,}\b", memo_text)
+            fmt_ok = len(unrounded) == 0
+            _record_constraint(constraint_coverage, "DR_V3_FORMAT_PRECISION_AND_PCT", fmt_ok)
+            if not fmt_ok:
+                issues.append(
+                    Issue(
+                        severity="Warning",
+                        location=str(case.ic_memo_path),
+                        description=f"DR_V3_FORMAT_PRECISION_AND_PCT: 报告中发现未四舍五入的长小数浮点串（示例：{unrounded[:3]}）",
+                        impact="报告存在原始浮点精度泄漏，影响专业可读性",
+                        suggested_fix="统一使用 2 位小数或百分比格式化输出数值",
+                    )
+                )
+        except (ValueError, TypeError, OSError):
+            pass
+
+    return issues
+
+
+_BULL_IC_RATINGS = frozenset({"BUY", "STRONG BUY", "STRONG_BUY", "ACCUMULATE", "OUTPERFORM", "OVERWEIGHT"})
+
+
+def _resolve_first_existing(case_path: Path, explicit: Optional[str | Path], candidates: Tuple[str, ...]) -> Optional[Path]:
+    if explicit is not None:
+        p = Path(explicit)
+        return p if p.exists() else None
+    for rel in candidates:
+        cand = case_path / rel
+        if cand.exists():
+            return cand
+    return None
+
+
+def _check_valuation_and_thesis_consistency(
+    case_path: Path,
+    *,
+    valuation_result: Optional[Dict[str, Any]],
+    valuation_loc: str,
+    subjective_thesis: Optional[Dict[str, Any]],
+    thesis_loc: str,
+    red_team_memo: Optional[Dict[str, Any]],
+    red_team_loc: str,
+    quarterly_drift: Optional[Dict[str, Any]],
+    drift_loc: str,
+) -> List[Issue]:
+    """Cross-check v10.4 valuation QC, IC recommendation, source authority, quarterly drift, and Red-Team gate."""
+    issues: List[Issue] = []
+
+    # 1. Propagate valuation engine errors & warnings into DeepResearch QA (eliminate false '0 Warning' passes)
+    if isinstance(valuation_result, dict) and valuation_result:
+        val_issues = valuation_result.get("issues") or {}
+        if isinstance(val_issues, dict):
+            for err in val_issues.get("errors") or []:
+                issues.append(
+                    Issue(
+                        severity="Critical",
+                        location=valuation_loc,
+                        description=f"估值引擎致命错误（VALUATION_ERROR）：{err}",
+                        impact="底层估值模型未通过质量门禁，报告不得宣称 QA Pass",
+                        suggested_fix="修复估值输入或模型路由后重新运行估值引擎并复核目标价",
+                    )
+                )
+            for warn in val_issues.get("warnings") or []:
+                issues.append(
+                    Issue(
+                        severity="Warning",
+                        location=valuation_loc,
+                        description=f"估值引擎质量警告（VALUATION_WARNING）：{warn}",
+                        impact="估值结果存在方法分歧、历史分位偏离或高涨幅风险，需在投研总报告中显式披露",
+                        suggested_fix="核验估值假设、可比样本与历史锚点，避免将 PASS_WITH_ISSUES 包装为无警告通过",
+                    )
+                )
+
+    # 2. Subjective thesis vs. valuation direction & historical anchor & source authority
+    ic_rec = ""
+    conviction = ""
+    if isinstance(subjective_thesis, dict) and subjective_thesis:
+        ic_rec = str(subjective_thesis.get("ic_recommendation") or "").strip().upper()
+        conviction = str(subjective_thesis.get("conviction") or "").strip().lower()
+        is_bull = ic_rec in _BULL_IC_RATINGS
+
+        if isinstance(valuation_result, dict) and valuation_result:
+            mo = valuation_result.get("market_outputs") or {}
+            upside = _safe_float(mo.get("upside")) if isinstance(mo, dict) else None
+            tp = _safe_float(mo.get("target_price")) if isinstance(mo, dict) else None
+
+            # 2a. IC rating vs. valuation upside inversion (e.g. ICE -69.2% yet High-Conviction BUY)
+            model_override = subjective_thesis.get("model_override")
+            has_valid_override = (
+                isinstance(model_override, dict)
+                and bool(str(model_override.get("reason") or "").strip())
+                and _safe_float(model_override.get("override_target_price")) is not None
+            )
+            if is_bull and upside is not None and upside < 0.0 and not has_valid_override:
+                issues.append(
+                    Issue(
+                        severity="Critical",
+                        location=thesis_loc,
+                        description=(
+                            f"IC_VALUATION_INVERSION: 主观评级为 {ic_rec}，但估值模型隐含空间为 {upside * 100:+.1f}%（负空间），"
+                            "且未提供结构化 model_override 覆写说明与替代目标价"
+                        ),
+                        impact="评级方向与模型目标价严重倒挂，导致报告自相矛盾",
+                        suggested_fix="修正底层模型路由（如交易所/金融基础设施禁用 P/B-ROE），或提供经审批的结构化 model_override",
+                    )
+                )
+
+            # 2b. High-conviction BUY with target price materially exceeding historical P50/P90
+            hist_anchor = valuation_result.get("historical_anchor") or {}
+            comp_range = hist_anchor.get("composite_price_range") if isinstance(hist_anchor, dict) else None
+            hist_p50 = _safe_float(comp_range.get("mid_p50")) if isinstance(comp_range, dict) else None
+            hist_p90 = _safe_float(comp_range.get("high_p90") or comp_range.get("p90")) if isinstance(comp_range, dict) else None
+            if is_bull and conviction == "high" and tp is not None:
+                overshoot_reasons: List[str] = []
+                if hist_p50 is not None and hist_p50 > 0 and tp > 1.8 * hist_p50:
+                    overshoot_reasons.append(f"目标价 {tp:.2f} 超过历史 P50 ({hist_p50:.2f}) 的 {tp / hist_p50:.2f}x (>1.8x)")
+                if hist_p90 is not None and hist_p90 > 0 and tp > 1.25 * hist_p90:
+                    overshoot_reasons.append(f"目标价 {tp:.2f} 超过历史 P90 ({hist_p90:.2f}) 的 {tp / hist_p90:.2f}x (>1.25x)")
+                if overshoot_reasons:
+                    issues.append(
+                        Issue(
+                            severity="Warning",
+                            location=thesis_loc,
+                            description=(
+                                f"HIGH_CONVICTION_HIST_OVERSHOOT: 高信念 {ic_rec} 标的触发历史估值上限预警（"
+                                + "；".join(overshoot_reasons)
+                                + "）"
+                            ),
+                            impact="目标价显著突破历史估值区间却维持高信念买入，存在参数系统性高估风险",
+                            suggested_fix="检查保守情景目标价（WACC +100bp）并下调信念等级或降级至 WATCH/HOLD",
+                        )
+                    )
+
+        # 2c. Source authority audit on key_sources
+        source_urls = extract_urls_from_sources(subjective_thesis.get("key_sources"))
+        if source_urls:
+            src_audit = audit_case_sources(source_urls, action_rating=ic_rec)
+            if src_audit.tier_3_count > 0:
+                issues.append(
+                    Issue(
+                        severity="Warning",
+                        location=thesis_loc,
+                        description=(
+                            f"LOW_AUTHORITY_SOURCES: 检测到 {src_audit.tier_3_count} 条低权威聚合站/博客/门户转载来源："
+                            + ", ".join(src_audit.tier_3_urls[:5])
+                        ),
+                        impact="低权威二次聚合来源不可直接作为核心财务或估值结论背书",
+                        suggested_fix="替换为交易所原文（SEC/HKEXnews/巨潮资讯/上交所/深交所）或公司官方 IR 公告链接",
+                    )
+                )
+            if not src_audit.meets_primary_threshold:
+                issues.append(
+                    Issue(
+                        severity="Warning",
+                        location=thesis_loc,
+                        description=(
+                            f"INSUFFICIENT_PRIMARY_SOURCES: 评级 {ic_rec or 'N/A'} 仅包含 {src_audit.tier_1_count} 条 "
+                            f"Tier-1 官方一手来源（要求 >= {src_audit.min_tier_1_required} 条）"
+                        ),
+                        impact="一手官方证据不足，难以支撑可执行的买入/增持决策",
+                        suggested_fix="补充至少 2 条交易所/监管机构或公司官方 IR 一手公告作为核心证据",
+                    )
+                )
+
+    # 3. Quarterly deterioration & Red-Team adversarial gate
+    q_alerts: List[Dict[str, Any]] = []
+    if isinstance(quarterly_drift, dict):
+        raw_alerts = quarterly_drift.get("alerts")
+        if isinstance(raw_alerts, list):
+            q_alerts = [a for a in raw_alerts if isinstance(a, dict)]
+        for alert in q_alerts:
+            sev = "Warning" if str(alert.get("severity") or "").lower() in {"high", "critical"} else "Info"
+            issues.append(
+                Issue(
+                    severity=sev,
+                    location=drift_loc,
+                    description=f"QUARTERLY_DRIFT ({alert.get('code', 'ALERT')}): {alert.get('message', '')}",
+                    impact="单季基本面边际恶化或深度回撤可能被累计 YTD 数据掩盖",
+                    suggested_fix="在 IC Memo 与红队反方报告中逐条正面回应单季恶化与回撤成因",
+                )
+            )
+
+    if red_team_memo is not None or (ic_rec in _BULL_IC_RATINGS and any(str(a.get("severity") or "").lower() in {"high", "critical"} for a in q_alerts)):
+        rt_gate = evaluate_red_team_gate(
+            red_team_memo,
+            proposed_rating=ic_rec,
+            quarterly_alerts=q_alerts,
+        )
+        if not rt_gate["gate_passed"]:
+            issues.append(
+                Issue(
+                    severity="Critical",
+                    location=red_team_loc if red_team_memo is not None else thesis_loc,
+                    description=(
+                        f"RED_TEAM_GATE_FAILED: {ic_rec} 评级未通过独立红队挑战门禁"
+                        f"（建议封顶至 {rt_gate['effective_rating_cap']}）："
+                        + "；".join(rt_gate["blocking_reasons"])
+                    ),
+                    impact="存在未闭环的高危反方挑战或单季恶化盲区，不得维持 BUY 评级",
+                    suggested_fix="补齐独立红队四大维度核查并用 Tier-1 官方一手证据回应所有高危挑战，否则降级至 HOLD/WATCH",
+                )
+            )
+
+    return issues
+
+
 def run_qa(
     case_dir: str | Path,
     *,
@@ -1548,6 +1892,10 @@ def run_qa(
     skip_cpe: bool = False,
     evr_verdict_path: Optional[str | Path] = None,
     evr_verdict: Optional[Dict[str, Any]] = None,
+    valuation_result_path: Optional[str | Path] = None,
+    subjective_thesis_path: Optional[str | Path] = None,
+    red_team_memo_path: Optional[str | Path] = None,
+    quarterly_drift_path: Optional[str | Path] = None,
     write_report: bool = True,
 ) -> Dict[str, Any]:
     """Audit a research case directory and return the structured QA report dict."""
@@ -1595,30 +1943,21 @@ def run_qa(
             all_issues.extend(cpe_file_issues)
 
             cpe_dir = case_path / "competitive_positioning"
-            if (
-                cpe_dir.exists()
-                and cpe_paths.get("claims")
-                and cpe_paths["claims"].exists()
-            ):
-                claims_obj = _read_json(cpe_paths["claims"])
+            claims_path = cpe_paths.get("claims")
+            if cpe_dir.exists() and claims_path is not None and claims_path.exists():
+                claims_obj = _read_json(claims_path)
                 all_issues.extend(
                     _check_cpe_claims(claims_obj, case_path, constraint_coverage)
                 )
 
-            if (
-                cpe_dir.exists()
-                and cpe_paths.get("peer_clusters")
-                and cpe_paths["peer_clusters"].exists()
-            ):
-                peer_clusters_obj = _read_json(cpe_paths["peer_clusters"])
+            peers_path = cpe_paths.get("peer_clusters")
+            if cpe_dir.exists() and peers_path is not None and peers_path.exists():
+                peer_clusters_obj = _read_json(peers_path)
                 all_issues.extend(_check_cpe_peer_clusters(peer_clusters_obj, case_path))
 
-            if (
-                cpe_dir.exists()
-                and cpe_paths.get("cpe_verdict")
-                and cpe_paths["cpe_verdict"].exists()
-            ):
-                cpe_verdict_obj = _read_json(cpe_paths["cpe_verdict"])
+            verdict_path = cpe_paths.get("cpe_verdict")
+            if cpe_dir.exists() and verdict_path is not None and verdict_path.exists():
+                cpe_verdict_obj = _read_json(verdict_path)
                 all_issues.extend(
                     _check_cpe_verdict(
                         cpe_verdict_obj, claims_obj, case_path, constraint_coverage
@@ -1656,6 +1995,42 @@ def run_qa(
                     case_path,
                 )
             )
+
+        # --- Valuation v10.4 + Subjective Thesis + Source Authority + Quarterly Drift + Red-Team checks ---
+        val_file = _resolve_first_existing(
+            case_path,
+            valuation_result_path,
+            ("valuation_v10_4_result.json", "valuation/valuation_summary.json", "valuation_summary.json"),
+        )
+        thesis_file = _resolve_first_existing(
+            case_path,
+            subjective_thesis_path,
+            ("subjective_thesis.json", "integrated/subjective_thesis.json"),
+        )
+        rt_file = _resolve_first_existing(
+            case_path,
+            red_team_memo_path,
+            ("red_team/memo.json", "integrated/red_team_memo.json"),
+        )
+        drift_file = _resolve_first_existing(
+            case_path,
+            quarterly_drift_path,
+            ("normalized/quarterly_drift.json", "quarterly_drift.json"),
+        )
+        if any(p is not None for p in (val_file, thesis_file, rt_file, drift_file)):
+            all_issues.extend(
+                _check_valuation_and_thesis_consistency(
+                    case_path,
+                    valuation_result=_read_json(val_file) if val_file is not None else None,
+                    valuation_loc=str(val_file or (case_path / "valuation_v10_4_result.json")),
+                    subjective_thesis=_read_json(thesis_file) if thesis_file is not None else None,
+                    thesis_loc=str(thesis_file or (case_path / "subjective_thesis.json")),
+                    red_team_memo=_read_json(rt_file) if rt_file is not None else None,
+                    red_team_loc=str(rt_file or (case_path / "red_team" / "memo.json")),
+                    quarterly_drift=_read_json(drift_file) if drift_file is not None else None,
+                    drift_loc=str(drift_file or (case_path / "normalized" / "quarterly_drift.json")),
+                )
+            )
     except Exception as exc:
         all_issues.append(
             Issue(
@@ -1666,6 +2041,8 @@ def run_qa(
                 suggested_fix="检查输入文件和脚本日志，修复异常后重新运行 QA",
             )
         )
+
+    all_issues.extend(_check_v3_hard_gates(case_path, constraint_coverage))
 
     version_issues, version_check = _run_version_governance_checks(
         fq_verdict, cpe_verdict_obj, case_path

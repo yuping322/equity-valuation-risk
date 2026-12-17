@@ -32,6 +32,7 @@ def evaluate_ledger(
     qualitative_facts: dict[str, Any] | None = None,
     decision_at: str | None = None,
     base_rate_table: BaseRateTable | None = None,
+    fixed_wacc: float | None = None,
 ) -> FundamentalVerdict:
     """Run the deterministic 3-stage fundamental evaluation pipeline.
 
@@ -63,6 +64,7 @@ def evaluate_ledger(
         augmented_gate,
         base_rate_table=base_rate_table,
         decision_at=eff_decision_at,
+        fixed_wacc=fixed_wacc,
     )
 
     pit_periods = (
@@ -72,6 +74,12 @@ def evaluate_ledger(
     )
     latest_report_period = pit_periods[-1].report_period if pit_periods else None
 
+    blocked_metrics = list(normalized.normalization_window.get("blocked_metrics", []))
+    for m in expectations.blocked_metrics:
+        if m not in blocked_metrics:
+            blocked_metrics.append(m)
+    lineage_warnings = list(normalized.normalization_window.get("warnings", []))
+
     data_lineage: dict[str, Any] = {
         "as_of": canonical.as_of,
         "decision_at": eff_decision_at,
@@ -79,6 +87,9 @@ def evaluate_ledger(
         "period_count": len(pit_periods),
         "latest_report_period": latest_report_period,
         "has_qualitative_facts": bool(qualitative_facts),
+        "normalization_window": dict(normalized.normalization_window),
+        "blocked_metrics": blocked_metrics,
+        "warnings": lineage_warnings,
     }
 
     archetype_str = (

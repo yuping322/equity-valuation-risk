@@ -557,6 +557,53 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
                     possible_explanations=["季节性备货/回款节奏", "下游信用收紧或应收账款加速堆积"],
                 )
             )
+        # v10.7: Working-capital surge vs latest FY (AR or Inventory >= +35% YTD)
+        ar_chg = interim.get("ar_vs_fy_pct")
+        inv_chg = interim.get("inv_vs_fy_pct")
+        wc_notes = []
+        if isinstance(ar_chg, (int, float)) and ar_chg >= 35.0:
+            wc_notes.append(f"应收账款较上年末增长 +{ar_chg:.1f}%")
+        if isinstance(inv_chg, (int, float)) and inv_chg >= 35.0:
+            wc_notes.append(f"存货较上年末增长 +{inv_chg:.1f}%")
+        if wc_notes:
+            flags.append(
+                RedFlag(
+                    id=f"rf_interim_wc_surge_{i_per}",
+                    severity="medium",
+                    category="working_capital",
+                    title="最新中报/季报应收或存货大幅攀升（营运资金与减值风险）",
+                    description=f"最新报告期 {i_per} 出现营运资金快速扩张（{'；'.join(wc_notes)}），需核查下游回款周期拉长及原材料降价周期下的存货跌价减值风险，避免单边解读为“主动备货”。",
+                    rule_id="fq_interim_003",
+                    evidence_refs=[f"interim:{i_per}:working_capital"],
+                    possible_explanations=["订单旺季备货与交付错配", "信用放宽冲营收或高价原材料存货跌价风险"],
+                )
+            )
+
+    # v10.7: Single-quarter standalone OCF cliff guard (catches Q3 OCF collapse masked by H1 cumulative OCF)
+    single_q = payload.get("latest_single_quarter")
+    if isinstance(single_q, dict) and archetype != "FINANCIAL":
+        sq_ni = single_q.get("net_income")
+        sq_ocf = single_q.get("operating_cash_flow")
+        sq_per = str(single_q.get("period") or "latest_quarter")
+        if isinstance(sq_ni, (int, float)) and isinstance(sq_ocf, (int, float)) and sq_ni > 0:
+            sq_ratio = sq_ocf / sq_ni
+            if sq_ratio < 0.35:
+                flags.append(
+                    RedFlag(
+                        id=f"rf_single_q_ocf_cliff_{sq_per}",
+                        severity="high",
+                        category="cash_flow",
+                        title="最新单季经营现金流断崖（单季 OCF/NI < 0.35x）",
+                        description=(
+                            f"最新单季 {sq_per} 归母净利润 {sq_ni:,.0f}，但单季经营现金流仅 {sq_ocf:,.0f}"
+                            f"（单季 OCF/NI = {sq_ratio:.2f}x），边际现金回款质量显著弱于历史年报，存在盈利质量滞后失真风险。"
+                        ),
+                        rule_id="fq_interim_002",
+                        evidence_refs=[f"single_quarter:{sq_per}:operating_cash_flow"],
+                        possible_explanations=["单季大额采购/备货或票据贴现节奏变化", "应收账款恶化或下游客户回款延期"],
+                    )
+                )
+
     if len(periods) >= 3 and archetype != "FINANCIAL":
         prior_nis = [p.get("net_income") for p in periods[:-1] if isinstance(p.get("net_income"), (int, float)) and p.get("net_income") > 0]
         latest_ni = periods[-1].get("net_income")
@@ -724,6 +771,12 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
             0.55 * _score_from_ratio(ocf_to_ni, good=(0.9, 1.2), bad=(0.3, 0.7))
             + 0.45 * _score_from_ratio(fcf_to_ni, good=(0.7, 1.0), bad=(0.1, 0.5))
         )
+    rf_rule_ids = {rf.rule_id for rf in red_flags}
+    if "fq_interim_001" in rf_rule_ids:
+        cash_score = min(cash_score - 0.40, 0.55)
+    elif "fq_interim_002" in rf_rule_ids:
+        cash_score = min(cash_score - 0.35, 0.65)
+    cash_score = _clamp(cash_score, 0.0, 1.0)
 
     archetype = str(payload.get("archetype") or "INDUSTRIAL").upper()
     if equity is not None and equity <= 0:

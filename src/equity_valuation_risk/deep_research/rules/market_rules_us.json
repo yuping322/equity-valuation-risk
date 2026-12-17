@@ -1,0 +1,82 @@
+{
+  "market": "US",
+  "rules_version": "3.1.0",
+  "schema_version": "3.1.0",
+  "notes": "TDD v3.1 US market-specific forensic rules: Non-GAAP/SBC magic, SEC NT 10-K/ICFR material weakness, unrebutted short-seller report, and SaaS unbilled AR/cRPO divergence.",
+  "rules": {
+    "us_001": {
+      "rule_id": "us_001",
+      "name": "美股 Non-GAAP 盈利魔术与过高 SBC 股权激励摊薄",
+      "category": "earnings_quality_sbc",
+      "severity": "high",
+      "action": "REDUCE",
+      "description": "检测股权激励费用（SBC）占收入或经营现金流比例过高，或 Non-GAAP 与 GAAP 净利润差异过大导致的真实股东回报失真。",
+      "params": {
+        "sbc_to_revenue_medium": 0.10,
+        "sbc_to_revenue_high": 0.15,
+        "sbc_to_ocf_high": 0.50,
+        "nongaap_gaap_gap_ratio_high": 0.40
+      },
+      "possible_explanations": [
+        "管理层将常态化薪酬（SBC）从 Non-GAAP 利润中剔除，掩盖真实盈利能力",
+        "持续高比例 SBC 导致股本不断稀释或迫使公司用现金回购对冲"
+      ]
+    },
+    "us_002": {
+      "rule_id": "us_002",
+      "name": "SEC 延迟披露（NT 10-K/10-Q）与 ICFR 内控重大缺陷",
+      "category": "regulatory_internal_control",
+      "severity": "critical",
+      "action": "VETO",
+      "description": "检测 SEC Form NT 10-K/NT 10-Q 延迟申报或 SOX 404 财务报告内部控制（ICFR）重大缺陷（Material Weakness）。",
+      "params": {
+        "nt_filing_action": "VETO",
+        "icfr_material_weakness_action": "REDUCE",
+        "keywords": [
+          "NT 10-K",
+          "NT 10-Q",
+          "Form 12b-25",
+          "material weakness",
+          "ICFR"
+        ]
+      },
+      "possible_explanations": [
+        "审计师与管理层就关键会计处理存在分歧导致年报/季报无法按期提交",
+        "财务报告内部控制存在重大缺陷，财报可靠性显著下降"
+      ]
+    },
+    "us_003": {
+      "rule_id": "us_003",
+      "name": "未获有效反驳的做空机构报告",
+      "category": "external_forensic_challenge",
+      "severity": "high",
+      "action": "REDUCE",
+      "description": "检测知名做空机构发布针对性财务/业务质疑报告后，公司尚未给出充分审计证据反驳，或已引发SEC传票/审计师辞职。",
+      "params": {
+        "escalate_to_veto_on_regulatory_or_auditor_exit": true
+      },
+      "possible_explanations": [
+        "做空报告指出的客户真实性、关联交易或收入确认问题尚未被独立审计证伪",
+        "若伴随审计师辞职或SEC传票，实质造假概率大幅上升"
+      ]
+    },
+    "us_004": {
+      "rule_id": "us_004",
+      "name": "SaaS 未开票应收（Unbilled AR）与 cRPO 增速背离",
+      "category": "saas_revenue_quality",
+      "severity": "high",
+      "action": "REDUCE",
+      "description": "检测 SaaS/软件企业未开票应收账款占应收比例过高、未开票应收增速显著快于收入，或确认收入增速大幅高于 cRPO/递延收入增速。",
+      "params": {
+        "unbilled_ar_to_ar_gte": 0.30,
+        "unbilled_ar_minus_rev_yoy_gte": 0.25,
+        "rev_minus_crpo_yoy_gte": 0.15,
+        "contract_assets_to_ar_gte": 0.40
+      },
+      "possible_explanations": [
+        "通过提前确认多年期合同收入（ASC 606）透支未来业绩，现金回款滞后",
+        "新签订单（cRPO/Billings）放缓但表观收入靠存量合同确认维持"
+      ]
+    }
+  }
+}

@@ -27,6 +27,18 @@ def _safe_optional_float(value: Any) -> float | None:
     return num if math.isfinite(num) else None
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    return int(num) if math.isfinite(num) else default
+
+
 def parse_pit_timestamp(value: str, *, end_of_day_if_date_only: bool = False) -> datetime:
     """Parse an ISO-8601 date or datetime string and normalize to UTC.
 
@@ -70,6 +82,11 @@ class AccountingArchetype(str, Enum):
     REAL_ESTATE = "REAL_ESTATE"
     CONTRACT_HEAVY = "CONTRACT_HEAVY"
     DEFENSE_SEASONAL = "DEFENSE_SEASONAL"
+    FINANCIAL_INFRASTRUCTURE = "FINANCIAL_INFRASTRUCTURE"
+    CYCLICAL_COMMODITY = "CYCLICAL_COMMODITY"
+    SAAS_CLOUD = "SAAS_CLOUD"
+    HOMEBUILDER = "HOMEBUILDER"
+    BIOTECH_PRE_REVENUE = "BIOTECH_PRE_REVENUE"
 
 
 class AuditOpinionType(str, Enum):
@@ -130,22 +147,66 @@ class FinancialPeriod:
     restatement_net_profit_diff: float = 0.0
     restatement_equity_diff: float = 0.0
     restatement_reason: str = ""
+    period_type: str = "FY"
+    fiscal_year_end_month: int = 12
+    gross_profit: float | None = None
+    cost_of_revenue: float | None = None
+    sga_expense: float | None = None
+    credit_impairment_loss: float = 0.0
+    asset_impairment_loss: float = 0.0
+    fx_gain_loss: float = 0.0
+    sbc_expense: float = 0.0
+    share_repurchase_spend: float = 0.0
+    cumulative_treasury_stock: float = 0.0
+    clearing_client_deposits: float = 0.0
+    restricted_cash: float = 0.0
+    non_recourse_abs_debt: float = 0.0
+    notes_payable: float = 0.0
+    accounts_payable: float = 0.0
+    cip: float = 0.0
+    fixed_assets: float = 0.0
+    contract_liabilities: float = 0.0
+    rpo_or_crpo: float | None = None
+    minority_equity: float = 0.0
+    minority_profit: float = 0.0
+    operating_profit_after_tax_ins: float | None = None
+    cash_dividend_paid: float = 0.0
+    diluted_shares: float | None = None
+    effective_tax_rate: float | None = None
+    overseas_revenue_ratio: float | None = None
 
     def __post_init__(self) -> None:
         self.report_period = "" if self.report_period is None else str(self.report_period)
         self.published_date = "" if self.published_date is None else str(self.published_date)
         self.known_at = "" if self.known_at is None else str(self.known_at)
         self.restatement_reason = "" if self.restatement_reason is None else str(self.restatement_reason)
+        raw_period_type = "" if self.period_type is None else str(self.period_type).strip()
+        self.period_type = raw_period_type if raw_period_type else "FY"
+        fye_month = _safe_int(self.fiscal_year_end_month, 12)
+        self.fiscal_year_end_month = fye_month if 1 <= fye_month <= 12 else 12
         self.audit_opinion = _coerce_enum(
             self.audit_opinion,
             AuditOpinionType,
             AuditOpinionType.STANDARD_UNQUALIFIED,
         )
-        optional_float_fields = {"top5_customer_ratio", "top5_supplier_ratio"}
+        optional_float_fields = {
+            "top5_customer_ratio",
+            "top5_supplier_ratio",
+            "gross_profit",
+            "cost_of_revenue",
+            "sga_expense",
+            "rpo_or_crpo",
+            "operating_profit_after_tax_ins",
+            "diluted_shares",
+            "effective_tax_rate",
+            "overseas_revenue_ratio",
+        }
         non_float_fields = {
             "report_period",
             "published_date",
             "known_at",
+            "period_type",
+            "fiscal_year_end_month",
             "audit_opinion",
             "restatement_reason",
             *optional_float_fields,
@@ -193,6 +254,14 @@ class GovernanceSnapshot:
     is_st: bool = False
     delist_risk_flags: list[str] = field(default_factory=list)
     price_drawdown_60d_pct: float = 0.0
+    cfo_turnover_count_24m: int = 0
+    auditor_tier_downgrade: bool = False
+    related_party_txn_ratio_pct: float = 0.0
+    ma_earnout_expiring_window: bool = False
+    rights_issue_or_consolidation_5y: int = 0
+    sfc_high_concentration_flag: bool = False
+    sec_late_filing_or_icfr_weakness: bool = False
+    active_short_seller_report_unrebutted: bool = False
 
     def __post_init__(self) -> None:
         self.pledge_ratio_pct = _safe_float(self.pledge_ratio_pct, 0.0)
@@ -207,6 +276,14 @@ class GovernanceSnapshot:
         self.delist_risk_flags = list(self.delist_risk_flags) if self.delist_risk_flags else []
         self.auditor_changed_recently = bool(self.auditor_changed_recently)
         self.is_st = bool(self.is_st)
+        self.cfo_turnover_count_24m = _safe_int(self.cfo_turnover_count_24m, 0)
+        self.auditor_tier_downgrade = bool(self.auditor_tier_downgrade)
+        self.related_party_txn_ratio_pct = _safe_float(self.related_party_txn_ratio_pct, 0.0)
+        self.ma_earnout_expiring_window = bool(self.ma_earnout_expiring_window)
+        self.rights_issue_or_consolidation_5y = _safe_int(self.rights_issue_or_consolidation_5y, 0)
+        self.sfc_high_concentration_flag = bool(self.sfc_high_concentration_flag)
+        self.sec_late_filing_or_icfr_weakness = bool(self.sec_late_filing_or_icfr_weakness)
+        self.active_short_seller_report_unrebutted = bool(self.active_short_seller_report_unrebutted)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -222,6 +299,14 @@ class GovernanceSnapshot:
             "is_st": self.is_st,
             "delist_risk_flags": list(self.delist_risk_flags),
             "price_drawdown_60d_pct": self.price_drawdown_60d_pct,
+            "cfo_turnover_count_24m": self.cfo_turnover_count_24m,
+            "auditor_tier_downgrade": self.auditor_tier_downgrade,
+            "related_party_txn_ratio_pct": self.related_party_txn_ratio_pct,
+            "ma_earnout_expiring_window": self.ma_earnout_expiring_window,
+            "rights_issue_or_consolidation_5y": self.rights_issue_or_consolidation_5y,
+            "sfc_high_concentration_flag": self.sfc_high_concentration_flag,
+            "sec_late_filing_or_icfr_weakness": self.sec_late_filing_or_icfr_weakness,
+            "active_short_seller_report_unrebutted": self.active_short_seller_report_unrebutted,
         }
 
     @classmethod
@@ -251,6 +336,15 @@ class MarketSnapshot:
     risk_free_rate_10y: float = 0.022
     sw_l3_industry: str = ""
     sw_l3_code: str = ""
+    guidance_next_fy_rev_growth: float | None = None
+    guidance_next_fy_eps_growth: float | None = None
+    loe_5y_revenue_at_risk_pct: float | None = None
+    hist_pe_p50: float | None = None
+    hist_pe_p90: float | None = None
+    hist_pb_p50: float | None = None
+    hist_pb_p90: float | None = None
+    consensus_eps_next_fy: float | None = None
+    consensus_target_price: float | None = None
 
     def __post_init__(self) -> None:
         self.as_of = "" if self.as_of is None else str(self.as_of)
@@ -265,6 +359,15 @@ class MarketSnapshot:
         self.risk_free_rate_10y = _safe_float(self.risk_free_rate_10y, 0.022)
         self.sw_l3_industry = "" if self.sw_l3_industry is None else str(self.sw_l3_industry)
         self.sw_l3_code = "" if self.sw_l3_code is None else str(self.sw_l3_code)
+        self.guidance_next_fy_rev_growth = _safe_optional_float(self.guidance_next_fy_rev_growth)
+        self.guidance_next_fy_eps_growth = _safe_optional_float(self.guidance_next_fy_eps_growth)
+        self.loe_5y_revenue_at_risk_pct = _safe_optional_float(self.loe_5y_revenue_at_risk_pct)
+        self.hist_pe_p50 = _safe_optional_float(self.hist_pe_p50)
+        self.hist_pe_p90 = _safe_optional_float(self.hist_pe_p90)
+        self.hist_pb_p50 = _safe_optional_float(self.hist_pb_p50)
+        self.hist_pb_p90 = _safe_optional_float(self.hist_pb_p90)
+        self.consensus_eps_next_fy = _safe_optional_float(self.consensus_eps_next_fy)
+        self.consensus_target_price = _safe_optional_float(self.consensus_target_price)
 
     def to_dict(self) -> dict[str, Any]:
         return {f.name: getattr(self, f.name) for f in fields(self)}
@@ -274,6 +377,9 @@ class MarketSnapshot:
         valid_fields = {f.name for f in fields(cls)}
         kwargs = {k: v for k, v in data.items() if k in valid_fields}
         return cls(**kwargs)
+
+
+MarketDataSnapshot = MarketSnapshot
 
 
 @dataclass

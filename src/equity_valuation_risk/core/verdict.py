@@ -88,9 +88,10 @@ class NormalizedFinancials:
     adjustments: list[AdjustmentAuditEntry]
     archetype_supported: bool = True
     notes: list[str] = field(default_factory=list)
+    normalization_window: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "clean_unrestricted_cash": self.clean_unrestricted_cash,
             "clean_debt": self.clean_debt,
             "clean_net_debt": self.clean_net_debt,
@@ -104,6 +105,11 @@ class NormalizedFinancials:
             "archetype_supported": self.archetype_supported,
             "notes": list(self.notes),
         }
+        if self.normalization_window:
+            payload["normalization_window"] = json.loads(
+                json.dumps(self.normalization_window, allow_nan=False)
+            )
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NormalizedFinancials:
@@ -125,6 +131,7 @@ class NormalizedFinancials:
             adjustments=adjustments,
             archetype_supported=data.get("archetype_supported", True),
             notes=list(data.get("notes", [])),
+            normalization_window=dict(data.get("normalization_window", {})),
         )
 
 
@@ -140,9 +147,10 @@ class ExpectationsValuation:
     wacc_used: float
     margin_of_safety_pct: float | None
     notes: list[str] = field(default_factory=list)
+    blocked_metrics: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "clean_asset_floor_per_share": self.clean_asset_floor_per_share,
             "clean_epv_per_share": self.clean_epv_per_share,
             "clean_epv_band": dict(self.clean_epv_band),
@@ -154,6 +162,9 @@ class ExpectationsValuation:
             "margin_of_safety_pct": self.margin_of_safety_pct,
             "notes": list(self.notes),
         }
+        if self.blocked_metrics:
+            payload["blocked_metrics"] = list(self.blocked_metrics)
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ExpectationsValuation:
@@ -168,6 +179,7 @@ class ExpectationsValuation:
             wacc_used=data["wacc_used"],
             margin_of_safety_pct=data.get("margin_of_safety_pct"),
             notes=list(data.get("notes", [])),
+            blocked_metrics=list(data.get("blocked_metrics", [])),
         )
 
 

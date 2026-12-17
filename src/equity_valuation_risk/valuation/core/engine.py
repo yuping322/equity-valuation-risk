@@ -1121,22 +1121,24 @@ def compute_market_outputs(
             target_equity_trading = target_equity_trading * (1 + adjustment_pct)
 
     target_price = None
+    raw_target_price = None
     if target_equity_trading is not None and diluted_shares:
         raw_tp = target_equity_trading / diluted_shares
+        raw_target_price = raw_tp
         if raw_tp < 0:
             issues.add_error("Weighted equity value is negative; target price floored at 0.0.")
             target_price = 0.0
         else:
-            target_price = raw_tp
+            target_price = round(raw_tp, 2)
     elif weighted_equity is not None and not diluted_shares:
         issues.add_warning("Diluted shares missing; target price cannot be computed.")
 
     upside = None
     if target_price is not None and current_price:
-        upside = target_price / current_price - 1
+        upside = round(target_price / current_price - 1, 4)
 
     return {
-        "current_price": current_price if current_price else None,
+        "current_price": round(current_price, 4) if current_price else None,
         "price_date": price_date,
         "listing_market": listing_market,
         "accounting_standard": accounting_standard,
@@ -1145,9 +1147,43 @@ def compute_market_outputs(
         "fx_to_valuation": safe_float(fx_to_valuation) if fx_to_valuation is not None else None,
         "valuation_adjustment_pct": adjustment_pct,
         "target_equity_trading": target_equity_trading,
+        "raw_target_price": raw_target_price,
         "target_price": target_price,
         "upside": upside,
     }
+
+
+def classify_valuation_method(
+    weights: Dict[str, float],
+    industry_output: Optional[Dict[str, Any]],
+) -> Tuple[str, str]:
+    """Return (primary_method_code, human_readable_label) reflecting active valuation weights."""
+    active = {k: v for k, v in (weights or {}).items() if v is not None and float(v) > 0.0}
+    has_ind = "industry" in active
+    has_dcf = "dcf" in active
+    has_comps = "comps" in active
+    has_hist = "historical" in active
+    ind_type = str((industry_output or {}).get("type") or "").strip().lower()
+
+    if has_ind and ind_type == "financials":
+        if has_comps:
+            return "PB_ROE_BLENDED", "P/B-ROE + Residual Income + Comps"
+        return "PB_ROE_ONLY", "P/B-ROE + Residual Income"
+    if has_ind:
+        if has_comps:
+            return "INDUSTRY_COMPS_BLENDED", f"{ind_type or 'Industry'} + Comps"
+        return "INDUSTRY_ONLY", ind_type or "Industry"
+    if has_dcf and has_comps:
+        return "DCF_COMPS_BLENDED", "DCF + Comps"
+    if has_dcf:
+        return "DCF_ONLY", "DCF"
+    if has_comps and has_hist:
+        return "COMPS_HISTORICAL_BLENDED", "Comps + Historical Anchor"
+    if has_comps:
+        return "COMPS_ONLY", "Comps"
+    if has_hist:
+        return "HISTORICAL_ONLY", "Historical Anchor"
+    return "CUSTOM", "+".join(sorted(active.keys())) or "Unclassified"
 
 
 def build_report(
@@ -1633,6 +1669,27 @@ def run_valuation(
     if _has_limited_history(data):
         scenarios = _apply_limited_history_growth_cap(assumptions, scenarios, assumption_notes, issues)
 
+    # Forward guidance override: prevent stale historical CAGR from overriding explicit downward guidance (>5pct lower)
+    fg_raw = assumptions.get("forward_guidance_revenue_growth")
+    if fg_raw is not None:
+        fg_val = safe_float(fg_raw)
+        rg_list = assumptions.get("revenue_growth")
+        if isinstance(rg_list, list) and rg_list and safe_float(rg_list[0]) > fg_val + 0.05:
+            orig_y1 = safe_float(rg_list[0])
+            updated_rg = [safe_float(x) for x in rg_list]
+            updated_rg[0] = round(fg_val, 4)
+            if len(updated_rg) > 1 and updated_rg[1] > fg_val + 0.05:
+                updated_rg[1] = round(0.5 * fg_val + 0.5 * updated_rg[1], 4)
+            assumptions["revenue_growth"] = updated_rg
+            assumption_notes["forward_guidance_override"] = (
+                f"Year-1 revenue growth overridden from {orig_y1 * 100:.1f}% to {fg_val * 100:.1f}% "
+                "based on explicit forward guidance (>5pct below historical base)."
+            )
+            issues.add_info(
+                f"FORWARD_GUIDANCE_OVERRIDE: Phase-1 revenue growth adjusted from {orig_y1 * 100:.1f}% "
+                f"to {fg_val * 100:.1f}% to align with management/consensus forward guidance."
+            )
+
     raw_weights = data.get("model_weights") or {}
     ind_model_input = data.get("industry_model") or {}
     dcf_excluded = bool(raw_weights and "dcf" not in raw_weights and ind_model_input)
@@ -1818,6 +1875,41 @@ def run_valuation(
     listing_market = market.get("listing_market") if isinstance(market, dict) else None
     check_comps_markets(comps, listing_market, issues)
     market_outputs = compute_market_outputs(meta, model_shares, market, weighted_equity, issues)
+    primary_method, method_label = classify_valuation_method(model_weights, industry_output)
+    market_outputs["primary_method"] = primary_method
+    market_outputs["valuation_method_label"] = method_label
+    ts_val = dcf.get("terminal_share") if isinstance(dcf, dict) else None
+    market_outputs["terminal_share_elevated"] = bool(
+        not dcf_excluded and ts_val is not None and float(ts_val) > 0.75
+    )
+
+    # Conservative stress-tested target price (WACC +100bp, terminal growth -50bp) for DCF-weighted valuations
+    if (
+        not dcf_excluded
+        and not dcf_is_non_positive
+        and diluted_shares > 0.0
+        and isinstance(dcf, dict)
+        and dcf.get("wacc") is not None
+    ):
+        cons_assump = dict(assumptions)
+        cons_wacc = safe_float(dcf.get("wacc"), 0.09) + 0.01
+        cons_tg = max(0.0, safe_float(dcf.get("terminal_growth"), 0.02) - 0.005)
+        if cons_tg < cons_wacc:
+            cons_assump["wacc"] = cons_wacc
+            cons_assump["terminal_growth"] = cons_tg
+            cons_dcf = calc_dcf(model_financials, model_balance_sheet, cons_assump, Issues())
+            cons_dcf_eq = cons_dcf.get("equity_value")
+            if cons_dcf_eq is not None and float(cons_dcf_eq) > 0.0:
+                cons_weighted_eq = compute_weighted_value(
+                    model_weights,
+                    {"dcf": float(cons_dcf_eq), "comps": comps_equity, "industry": industry_equity},
+                )
+                if cons_weighted_eq is not None and cons_weighted_eq > 0.0:
+                    cons_mkt = compute_market_outputs(meta, model_shares, market, cons_weighted_eq, Issues())
+                    if cons_mkt.get("target_price") is not None:
+                        market_outputs["conservative_target_price"] = round(float(cons_mkt["target_price"]), 2)
+                    if cons_mkt.get("upside") is not None:
+                        market_outputs["conservative_upside"] = round(float(cons_mkt["upside"]), 4)
     if market_outputs.get("target_price") is None or (
         market_outputs.get("current_price") is None and listing_market in ("A", "HK", "US")
     ):
@@ -1840,7 +1932,7 @@ def run_valuation(
         eff_div_ratio = max(dcf_eq_v, eff_comps_v) / min(dcf_eq_v, eff_comps_v)
         market_outputs["method_divergence_ratio"] = round(raw_div_ratio, 4)
 
-        ratio_divergent = (raw_div_ratio > 2.5) or (eff_div_ratio > 2.5)
+        ratio_divergent = (raw_div_ratio > 2.0) or (eff_div_ratio > 2.0)
         direction_divergent = False
         dcf_up = None
         raw_comps_up = None
@@ -1858,7 +1950,7 @@ def run_valuation(
         if ratio_divergent or direction_divergent:
             div_reasons = []
             if ratio_divergent:
-                div_reasons.append(f"ratio={raw_div_ratio:.2f}x > 2.5x")
+                div_reasons.append(f"ratio={raw_div_ratio:.2f}x > 2.0x")
             if direction_divergent and dcf_up is not None and raw_comps_up is not None:
                 div_reasons.append(f"DCF ({dcf_up * 100:+.1f}%) vs Comps ({raw_comps_up * 100:+.1f}%) disagree sharply on direction")
             issues.add_warning(

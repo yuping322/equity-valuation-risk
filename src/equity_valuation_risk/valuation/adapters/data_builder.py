@@ -194,6 +194,19 @@ def _is_cyclical_industry(industry_name: str) -> bool:
     )
 
 
+def _is_utility_industry(industry_name: str) -> bool:
+    ind = (industry_name or "").lower()
+    if any(ex in ind for ex in ("电力设备", "电气设备", "电池", "光伏设备", "风电设备", "electrical equipment", "battery")):
+        return False
+    return any(
+        k in ind
+        for k in (
+            "公用", "电力", "水务", "燃气", "高速", "铁路", "港口",
+            "utility", "utilities", "electric utility", "water utility", "gas utility", "power generation",
+        )
+    )
+
+
 def infer_industry_routing(
     industry_name: str,
     company_name: str = "",
@@ -209,8 +222,16 @@ def infer_industry_routing(
     sym_u = str(symbol or "").strip().upper()
     sym_base = sym_u.split(".")[0] if sym_u else ""
     comp_l = str(company_name or "").lower()
-    exch_tickers = {"ICE", "CME", "NDAQ", "CBOE", "MKTX", "SPGI", "MCO", "MSCI", "FDS", "V", "MA", "00388", "0388"}
-    exch_kw = ("exchange", "交易所", "clearing", "credit rating", "ratings", "credit bureau", "financial data", "market data", "payment")
+    exch_tickers = {
+        "ICE", "CME", "NDAQ", "CBOE", "MKTX", "SPGI", "MCO", "MSCI", "FDS", "V", "MA",
+        "00388", "0388", "388", "LSEG", "DB1", "TW",
+    }
+    exch_kw = (
+        "exchange", "交易所", "clearing", "credit rating", "rating agency", "ratings",
+        "credit bureau", "financial data", "market data", "payment",
+        "financial infrastructure", "financial information",
+        "金融基础设施", "金融信息", "清算", "支付", "评级",
+    )
     if sym_u in exch_tickers or sym_base in exch_tickers or any(k in comp_l or k in ind for k in exch_kw):
         return None, {"dcf": 0.6, "comps": 0.4}, [
             f"检测到交易所/金融信息基础设施（{symbol or company_name or industry_name}），按轻资本现金流 DCF + 可比估值处理，避免误入银行/保险 P/B-ROE 模型。"
@@ -397,16 +418,25 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
                 f"采用渐进修复路径（{yr1_margin*100:.1f}% -> {target_recovery*100:.1f}%）并收紧增速上限。"
             )
     elif is_cyclical:
-        # Cyclical mean-reversion: tighten shipping cap (10%) to avoid COVID freight super-cycle distortion
+        # Cyclical mean-reversion + v10.7 trough-cycle 25th-percentile stress when LTM is near peak
         is_shipping = any(k in (industry_name or "") for k in ("航运", "海运", "远洋"))
-        cyc_cap = 0.10 if is_shipping else 0.18
-        mid_cycle = max(0.005, min(cyc_cap, hist_med_margin))
-        cur_m = ltm_margin if ltm_margin is not None else mid_cycle
-        yr1_margin = max(0.005, min(cyc_cap + 0.04, 0.45 * cur_m + 0.55 * mid_cycle))
+        cyc_cap = 0.10 if is_shipping else 0.16
+        sorted_hm = sorted(hist_margins) if hist_margins else [hist_med_margin]
+        p25_idx = max(0, int(len(sorted_hm) * 0.25))
+        trough_p25 = sorted_hm[p25_idx]
+        cur_m = ltm_margin if ltm_margin is not None else hist_med_margin
+        peak_detected = bool(
+            (hist_med_margin > 0 and cur_m > hist_med_margin * 1.15)
+            or (trough_p25 > 0 and cur_m > trough_p25 * 1.50)
+        )
+        raw_mid = (0.60 * hist_med_margin + 0.40 * trough_p25) if peak_detected else hist_med_margin
+        mid_cycle = max(0.005, min(cyc_cap, raw_mid))
+        yr1_margin = max(0.005, min(cyc_cap + 0.03, 0.35 * cur_m + 0.65 * mid_cycle))
         m_schedule = [round(yr1_margin + (mid_cycle - yr1_margin) * (i / 4.0), 4) for i in range(5)]
-        hist_cagr = max(-0.03, min(0.08 if is_shipping else 0.10, hist_cagr))
+        hist_cagr = max(-0.03, min(0.06 if peak_detected else (0.08 if is_shipping else 0.10), hist_cagr))
+        stress_tag = f"（检测到景气高点，已纳入历史25分位低谷压测 {trough_p25*100:.1f}%）" if peak_detected else ""
         modeling_notes.append(
-            f"强周期/航运/资源行业利润率均值回归（LTM {cur_m*100:.1f}% -> 稳态中枢 {mid_cycle*100:.1f}%）。"
+            f"强周期/航运/资源行业利润率均值回归（LTM {cur_m*100:.1f}% -> 稳态中枢 {mid_cycle*100:.1f}%）{stress_tag}。"
         )
     else:
         # Normal steady business: blend LTM (40%) and 5Y median (60%), preserving thin-margin traders (>0.2%)
@@ -517,6 +547,27 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
         credit_spread += 0.020
     cost_of_debt = round(min(0.10, rf + credit_spread), 4)
     cost_of_equity = round(rf + beta * erp, 4)
+
+    # Market WACC floor for non-financial firms to prevent low-rate spot deflation from systematically inflating DCF targets
+    if industry_model_type != "financials":
+        if _is_utility_industry(industry_name):
+            wacc_floor = 0.070
+        elif market == "HK":
+            wacc_floor = 0.090
+        elif market in ("CN", "US"):
+            wacc_floor = 0.085
+        else:
+            wacc_floor = 0.085
+        equity_weight = 1.0 - target_debt_weight
+        est_wacc = cost_of_equity * equity_weight + cost_of_debt * (1.0 - eff_tax) * target_debt_weight
+        if equity_weight > 0 and est_wacc < wacc_floor:
+            req_ke = (wacc_floor - cost_of_debt * (1.0 - eff_tax) * target_debt_weight) / equity_weight
+            cost_of_equity = round(max(cost_of_equity, req_ke), 4)
+            if erp > 0:
+                beta = round(max(beta, (cost_of_equity - rf) / erp), 3)
+            modeling_notes.append(
+                f"触发跨市场 WACC 下限护栏（{market} 最低 {wacc_floor * 100:.1f}%），将隐含 Ke 上调至 {cost_of_equity * 100:.2f}%，避免低利率环境下 DCF 终值系统性高估。"
+            )
 
     currency = "CNY" if market == "CN" else ("HKD" if market == "HK" else "USD")
     acct_std = "PRC GAAP" if market == "CN" else ("HKFRS" if market == "HK" else "US GAAP")
@@ -669,6 +720,8 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             },
         },
     }
+    if bundle.get("forward_guidance_revenue_growth") is not None:
+        payload["assumptions"]["forward_guidance_revenue_growth"] = float(bundle["forward_guidance_revenue_growth"])
     if industry_model_payload:
         payload["industry_model"] = industry_model_payload
     return payload

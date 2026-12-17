@@ -19,11 +19,13 @@ from .protocol import (
     normalize_audit_opinion,
     normalize_cn_symbol,
 )
+from .tushare_provider import TUSHARE_API_URL, TushareAPIError, TushareProvider
 
 __all__ = [
     "ALLOWED_FS_TYPES",
     "COMPANY_TYPE_TO_FS_TYPE",
     "LIXINGER_FS_METRICS",
+    "TUSHARE_API_URL",
     "CorpusProvider",
     "DataProvider",
     "EastMoneyProvider",
@@ -31,6 +33,8 @@ __all__ = [
     "QDataProvider",
     "RateLimiter",
     "TTLCache",
+    "TushareAPIError",
+    "TushareProvider",
     "compute_restatement_diff",
     "format_report_period",
     "infer_archetype",

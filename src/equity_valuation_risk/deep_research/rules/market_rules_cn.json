@@ -1,0 +1,95 @@
+{
+  "market": "CN",
+  "rules_version": "3.1.0",
+  "schema_version": "3.1.0",
+  "notes": "TDD v3.1 A-share (CN) market-specific forensic rules: related-party fund occupation, goodwill earnout clock, ST/delisting redlines, and refinancing dilution/pledge resonance.",
+  "rules": {
+    "cn_001": {
+      "rule_id": "cn_001",
+      "name": "A股关联方资金占用与非经营性往来风险",
+      "category": "governance_tunneling",
+      "severity": "critical",
+      "action": "VETO",
+      "description": "检测大股东/关联方非经营性资金占用、违规担保或其他应收款占总资产比例异常偏高。",
+      "params": {
+        "other_receivables_to_assets_high": 0.08,
+        "other_receivables_to_assets_critical": 0.15,
+        "keywords": [
+          "资金占用",
+          "非经营性资金占用",
+          "违规担保",
+          "关联方占用",
+          "related_party_occupation",
+          "illegal_guarantee"
+        ]
+      },
+      "possible_explanations": [
+        "控股股东或关联方通过往来款变相占用上市公司资金",
+        "存在未披露的关联方担保或通道业务",
+        "行业特殊保证金/押金需核验附注账龄与对手方"
+      ]
+    },
+    "cn_002": {
+      "rule_id": "cn_002",
+      "name": "并购商誉业绩承诺（对赌）到期减值窗口",
+      "category": "balance_sheet_goodwill",
+      "severity": "high",
+      "action": "REDUCE",
+      "description": "商誉占归母净资产超过25%且处于并购业绩承诺到期前后12个月窗口期（如华润三九/昆药集团案例），商誉减值悬崖风险显著上升。",
+      "params": {
+        "goodwill_to_equity_gt": 0.25,
+        "earnout_window_months": 12,
+        "standalone_goodwill_to_equity_high": 0.45
+      },
+      "possible_explanations": [
+        "并购标的业绩承诺期届满后盈利惯性下滑引发大额商誉减值",
+        "并购整合协同效应不及预期",
+        "历史高溢价并购形成的商誉减值测试假设偏乐观"
+      ]
+    },
+    "cn_003": {
+      "rule_id": "cn_003",
+      "name": "ST/*ST退市红线与监管立案调查",
+      "category": "regulatory_delisting",
+      "severity": "critical",
+      "action": "VETO",
+      "description": "触发ST/*ST风险警示、净资产为负、退市风险标识或证监会立案调查/公开谴责等一票否决红线。",
+      "params": {
+        "min_parent_equity": 0.0,
+        "veto_keywords": [
+          "立案调查",
+          "退市风险",
+          "公开谴责",
+          "财务造假",
+          "行政处罚",
+          "csrc_investigation",
+          "delist"
+        ]
+      },
+      "possible_explanations": [
+        "公司触发交易所财务类或规范类退市风险警示",
+        "存在重大信息披露违法违规被监管立案调查"
+      ]
+    },
+    "cn_004": {
+      "rule_id": "cn_004",
+      "name": "A股再融资摊薄与高质押减持共振",
+      "category": "capital_dilution_governance",
+      "severity": "high",
+      "action": "REDUCE",
+      "description": "近3年频繁定增/配股/可转债融资导致显著股本摊薄，或叠加控股股东高比例质押/临近平仓线与大额减持。",
+      "params": {
+        "share_dilution_3y_gt": 0.15,
+        "refinancing_count_3y_gte": 2,
+        "equity_financing_to_mcap_gt": 0.15,
+        "pledge_ratio_pct_high": 50.0,
+        "pledge_near_liquidation_pct_veto": 5.0,
+        "major_holder_reduction_pct_high": 5.0
+      },
+      "possible_explanations": [
+        "内生现金流不足以支撑扩张，持续依赖股权再融资摊薄中小股东权益",
+        "大股东高质押叠加减持反映流动性压力或信心不足"
+      ]
+    }
+  }
+}

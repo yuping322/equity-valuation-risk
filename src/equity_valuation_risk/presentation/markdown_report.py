@@ -376,4 +376,43 @@ def render_verdict_markdown(verdict: dict[str, Any] | Any) -> str:
         ]
     )
 
+    # 5. Period Window, Warnings & Blocked Metrics (P0 Task 05 disclosure)
+    lineage_sec = _as_dict_or_empty(data.get("data_lineage"))
+    norm_sec = _as_dict_or_empty(data.get("normalized"))
+    norm_win = _as_dict_or_empty(
+        _first_present([norm_sec, lineage_sec], ("normalization_window",))
+    )
+    blocked_list = _as_str_list(
+        _first_present([lineage_sec, val_sec, norm_win], ("blocked_metrics",))
+    )
+    warn_list = _as_str_list(
+        _first_present([lineage_sec, norm_win], ("warnings",))
+    )
+    if norm_win or blocked_list or warn_list:
+        fy_periods = _as_str_list(norm_win.get("fy_periods"))
+        excluded_interim = _as_str_list(norm_win.get("excluded_interim_periods"))
+        bs_period = norm_win.get("balance_sheet_period")
+        ttm_op = norm_win.get("latest_ttm_operating_profit")
+        ttm_end = norm_win.get("latest_ttm_period_end")
+        ttm_text = (
+            f"{_fmt_num(ttm_op)} (as of {_escape_cell(ttm_end)})"
+            if ttm_op is not None
+            else "N/A"
+        )
+        lines.extend(
+            [
+                "",
+                "## Period Window & Data Quality",
+                "",
+                "| Field | Value |",
+                "| :--- | :--- |",
+                f"| **Balance Sheet Snapshot** | {_escape_cell(bs_period)} |",
+                f"| **FY Normalization Window** | {_escape_cell(', '.join(fy_periods) if fy_periods else 'None')} |",
+                f"| **Excluded Interim YTD Periods** | {_escape_cell(', '.join(excluded_interim) if excluded_interim else 'None')} |",
+                f"| **Latest TTM Operating Profit** | {ttm_text} |",
+                f"| **Blocked Metrics** | {_escape_cell(', '.join(blocked_list) if blocked_list else 'None')} |",
+                f"| **Warnings** | {_escape_cell('; '.join(warn_list) if warn_list else 'None')} |",
+            ]
+        )
+
     return "\n".join(lines) + "\n"

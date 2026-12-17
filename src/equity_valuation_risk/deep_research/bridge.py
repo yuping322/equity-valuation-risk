@@ -28,8 +28,26 @@ from equity_valuation_risk.deep_research.case import (
 )
 from equity_valuation_risk.deep_research.cpe import scaffold_cpe, seed_cpe_from_ledgers
 from equity_valuation_risk.deep_research.fqe import run_fqe
+from equity_valuation_risk.deep_research.kill_switch import aggregate_kill_switch
+from equity_valuation_risk.deep_research.market_forensics import (
+    evaluate_market_and_offbs_forensics,
+)
 from equity_valuation_risk.deep_research.qa import run_qa
+from equity_valuation_risk.deep_research.qoe_bridge import build_automated_qoe_bridge
+from equity_valuation_risk.deep_research.quarterly_drift import (
+    evaluate_quarterly_drift,
+    extract_quarterly_drift_from_ledger,
+)
+from equity_valuation_risk.deep_research.red_team import scaffold_red_team_memo
+from equity_valuation_risk.deep_research.variant_perception import (
+    build_variant_perception,
+)
 from equity_valuation_risk.forensics.adapters.financial_fetcher import merge_risk_monitor_signals
+from equity_valuation_risk.valuation.core.cyclical_normalizer import (
+    evaluate_forward_cliff,
+    normalize_cyclical_earnings,
+)
+from equity_valuation_risk.valuation.core.model_router import resolve_valuation_route
 from equity_valuation_risk.forensics.cli import run_single_payload as run_forensics_payload
 from equity_valuation_risk.forensics.engine.scoring import (
     classify_financial_subtype,
@@ -131,9 +149,49 @@ def ledger_to_fqe_facts(
     canonical = _ensure_ledger(ledger)
     eff_as_of, periods, annual_periods = _select_pit_periods(canonical, decision_at)
     latest_interim_dict: dict[str, Any] | None = None
+    latest_single_q_dict: dict[str, Any] | None = None
     if annual_only and len(annual_periods) >= 2:
         if periods[-1].report_period > annual_periods[-1].report_period:
-            latest_interim_dict = _period_to_fqe_dict(periods[-1])
+            lat_int = periods[-1]
+            latest_interim_dict = _period_to_fqe_dict(lat_int)
+            # Compute YTD AR / Inventory change vs latest full fiscal year
+            fy_ref = annual_periods[-1]
+            if fy_ref.accounts_receivable > 0:
+                latest_interim_dict["ar_vs_fy_pct"] = round(
+                    (lat_int.accounts_receivable - fy_ref.accounts_receivable) / fy_ref.accounts_receivable * 100.0, 2
+                )
+            if fy_ref.inventory > 0:
+                latest_interim_dict["inv_vs_fy_pct"] = round(
+                    (lat_int.inventory - fy_ref.inventory) / fy_ref.inventory * 100.0, 2
+                )
+            # Derive standalone single-quarter delta (Q1 standalone, Q2=H1-Q1, Q3=9M-H1)
+            rp = str(lat_int.report_period)
+            if rp.endswith("-03-31"):
+                latest_single_q_dict = {
+                    "period": f"{rp[:4]}Q1",
+                    "report_period": rp,
+                    "revenue": lat_int.revenue,
+                    "net_income": lat_int.net_profit_parent,
+                    "operating_cash_flow": lat_int.ocf,
+                }
+            else:
+                prev_target = (
+                    f"{rp[:4]}-06-30" if rp.endswith("-09-30")
+                    else (f"{rp[:4]}-03-31" if rp.endswith("-06-30") else None)
+                )
+                if prev_target:
+                    prev_same_yr = [p for p in periods if str(p.report_period) == prev_target]
+                    if prev_same_yr:
+                        p0 = prev_same_yr[-1]
+                        q_label = f"{rp[:4]}Q3" if rp.endswith("-09-30") else f"{rp[:4]}Q2"
+                        latest_single_q_dict = {
+                            "period": q_label,
+                            "report_period": rp,
+                            "prior_period": prev_target,
+                            "revenue": round(lat_int.revenue - p0.revenue, 2),
+                            "net_income": round(lat_int.net_profit_parent - p0.net_profit_parent, 2),
+                            "operating_cash_flow": round(lat_int.ocf - p0.ocf, 2),
+                        }
         periods = annual_periods
 
     latest = periods[-1]
@@ -199,6 +257,8 @@ def ledger_to_fqe_facts(
     }
     if latest_interim_dict is not None:
         payload_out["latest_interim_period"] = latest_interim_dict
+    if latest_single_q_dict is not None:
+        payload_out["latest_single_quarter"] = latest_single_q_dict
     return payload_out
 
 
@@ -588,6 +648,13 @@ def run_research_workbench(
     run_qa_audit: bool = True,
     skip_cpe_in_qa: bool = False,
     render_memo: bool = False,
+    run_v3_forensics: bool = False,
+    run_valuation_routing: bool = False,
+    init_red_team_scaffold: bool = False,
+    variant_perception_input: dict[str, Any] | None = None,
+    include_quarterly_drift: bool = False,
+    current_price: float | None = None,
+    high_52w: float | None = None,
 ) -> dict[str, Any]:
     """Unified subjective research workbench entry point.
 
@@ -769,6 +836,140 @@ def run_research_workbench(
             )
             results["modules"]["fqe"] = fqe_res["verdict"]
 
+    # 4b. Optional v3.1 L1 Forensics (Quarterly Drift + QoE Bridge + Market Forensics + KillSwitch)
+    if canonical is not None and run_v3_forensics:
+        qd_res = evaluate_quarterly_drift(canonical, decision_at=resolved_as_of)
+        case.fq_quarterly_drift_path.write_text(
+            json.dumps(qd_res, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        qoe_obj = build_automated_qoe_bridge(
+            canonical,
+            decision_at=resolved_as_of,
+            manual_adjustments=manual_adjustments,
+        )
+        qoe_dict = qoe_obj.to_dict() if hasattr(qoe_obj, "to_dict") else dict(qoe_obj.__dict__)
+        case.fq_qoe_bridge_path.write_text(
+            json.dumps(qoe_dict, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        mf_res = evaluate_market_and_offbs_forensics(
+            canonical,
+            qoe_result=qoe_dict,
+            decision_at=resolved_as_of,
+        )
+        case.fq_market_forensics_path.write_text(
+            json.dumps(mf_res, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        evr_aug_gate = (
+            evr_verdict_dict.get("augmented_gate")
+            if isinstance(evr_verdict_dict, dict)
+            else None
+        )
+        ks_res = aggregate_kill_switch(
+            evr_gate=evr_aug_gate,
+            fqe_verdict=results["modules"].get("fqe"),
+            quarterly_drift=qd_res,
+            market_forensics=mf_res,
+        )
+        case.kill_switch_path.write_text(
+            json.dumps(ks_res, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        record_module_status(
+            case.root,
+            "v3_forensics",
+            status="completed",
+            artifacts={
+                "quarterly_drift": str(case.fq_quarterly_drift_path),
+                "qoe_bridge": str(case.fq_qoe_bridge_path),
+                "market_forensics": str(case.fq_market_forensics_path),
+                "kill_switch": str(case.kill_switch_path),
+            },
+            summary={
+                "kill_switch_action": ks_res.get("action"),
+                "quarterly_drift_status": qd_res.get("status"),
+                "market_forensics_action": mf_res.get("action"),
+            },
+        )
+        results["modules"]["v3_forensics"] = {
+            "quarterly_drift": qd_res,
+            "qoe_bridge": qoe_dict,
+            "market_forensics": mf_res,
+            "kill_switch": ks_res,
+        }
+
+    # 4c. Optional v3.1 Valuation Model Routing & Cyclical Normalization
+    if canonical is not None and run_valuation_routing:
+        case.raw_valuation_dir.mkdir(parents=True, exist_ok=True)
+        route = resolve_valuation_route(
+            {
+                "symbol": canonical.symbol,
+                "name": canonical.name,
+                "market": canonical.market,
+                "archetype": canonical.archetype.value,
+            },
+            ledger=canonical,
+        )
+        route_dict = route.to_dict() if hasattr(route, "to_dict") else dict(route.__dict__)
+        case.valuation_route_path.write_text(
+            json.dumps(route_dict, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        cyc_norm = normalize_cyclical_earnings(canonical, decision_at=resolved_as_of)
+        fwd_cliff = evaluate_forward_cliff(canonical, decision_at=resolved_as_of)
+        cyc_payload = {
+            "cyclical_normalization": cyc_norm,
+            "forward_cliff": fwd_cliff,
+        }
+        case.cyclical_norm_path.write_text(
+            json.dumps(cyc_payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        record_module_status(
+            case.root,
+            "valuation_routing",
+            status="completed",
+            artifacts={
+                "route": str(case.valuation_route_path),
+                "cyclical_norm": str(case.cyclical_norm_path),
+            },
+            summary={
+                "primary_model": route_dict.get("primary_model"),
+                "cliff_detected": bool(fwd_cliff.get("cliff_detected")),
+            },
+        )
+        results["modules"]["valuation_routing"] = {
+            "route": route_dict,
+            "cyclical_normalization": cyc_norm,
+            "forward_cliff": fwd_cliff,
+        }
+
+    # 4d. Optional v3.1 Red-Team scaffold & Variant Perception card
+    if init_red_team_scaffold:
+        rt_path = scaffold_red_team_memo(
+            case.root,
+            ticker=str(resolved_ticker),
+            company_name=resolved_name,
+            as_of_date=resolved_as_of,
+            overwrite=False,
+        )
+        results["modules"]["red_team"] = {"memo_path": str(rt_path)}
+
+    if variant_perception_input is not None:
+        vp_doc = build_variant_perception(
+            ticker=str(resolved_ticker),
+            company_name=resolved_name,
+            as_of_date=resolved_as_of,
+            priced_in_assumptions=variant_perception_input.get("priced_in_assumptions"),
+            variant_view=variant_perception_input.get("variant_view"),
+            catalysts=variant_perception_input.get("catalysts"),
+            case_dir=case.root,
+            overwrite=True,
+        )
+        results["modules"]["variant_perception"] = vp_doc
+
     # 5. Optional CPE scaffolding or peer seeding
     if peer_ledgers and canonical is not None:
         seed_res = seed_cpe_from_ledgers(
@@ -787,6 +988,21 @@ def run_research_workbench(
             overwrite=False,
         )
         results["modules"]["cpe"] = {k: str(v) for k, v in paths.items()}
+
+    # 5b. Optional Single-Quarter Deterioration & Drawdown Drift Check
+    if include_quarterly_drift and canonical is not None:
+        drift_summary = extract_quarterly_drift_from_ledger(
+            canonical,
+            decision_at=resolved_as_of,
+            current_price=current_price,
+            high_52w=high_52w,
+        )
+        drift_path = case.normalized_dir / "quarterly_drift.json"
+        drift_path.write_text(
+            json.dumps(drift_summary, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        results["modules"]["quarterly_drift"] = drift_summary
 
     # 6. Optional Deep Research QA (automatically cross-checks EVR, Forensics, and Risk Monitor)
     if run_qa_audit and case.fq_verdict_path.exists():

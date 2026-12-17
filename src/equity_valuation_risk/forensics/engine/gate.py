@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Dict, List
+from typing import Any
 
 from .scoring import SPECIALIZED_FINANCIAL_POINTS, band
 
-
-PRESETS: Dict[str, Dict[str, float]] = {
+PRESETS: dict[str, dict[str, float]] = {
     "standard": {
         "veto_score": 70.0,
         "reduce_score": 55.0,
@@ -27,7 +26,7 @@ PRESETS: Dict[str, Dict[str, float]] = {
 
 
 
-def is_cash_fortress(signals: Dict[str, Any]) -> bool:
+def is_cash_fortress(signals: dict[str, Any]) -> bool:
     """Return True when balance-sheet liquidity & leverage are indisputably fortress-grade."""
     if not signals:
         return False
@@ -46,19 +45,19 @@ def is_cash_fortress(signals: Dict[str, Any]) -> bool:
 
 
 def build_forensics_gate(
-    payload: Dict[str, Any],
+    payload: dict[str, Any],
     score: float,
-    details: Dict[str, Any],
+    details: dict[str, Any],
     preset: str = "standard",
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Translate fragility score & combo triggers into an actionable downstream gate contract."""
     cfg = PRESETS.get(preset, PRESETS["standard"])
     preset_name = preset if preset in PRESETS else "standard"
 
     as_of = payload.get("as_of_date") or date.today().isoformat()
     points = details["point_scores"]
-    combos: List[str] = list(details["combo_triggers"])
-    veto_reasons: List[str] = []
+    combos: list[str] = list(details["combo_triggers"])
+    veto_reasons: list[str] = []
 
     st_score = float(points.get("st_risk", 0.0))
     if st_score >= 70.0:
@@ -69,10 +68,18 @@ def build_forensics_gate(
         veto_reasons.append(f"multi_combo_resonance ({', '.join(combos)})")
     signals_raw = payload.get("signals") or {}
     spread_v = signals_raw.get("interest_yield_spread_pct")
-    if "cash_debt_paradox_combo" in combos and score >= cfg["watch_score"] and (
-        score >= cfg["reduce_score"]
-        or (spread_v is not None and float(spread_v) >= 2.0)
-        or float(points.get("ocf_ni_risk", 0.0)) >= 65.0
+    ocf_ni_pt = float(points.get("ocf_ni_risk", 0.0))
+    ocf_unverified_strict = preset_name == "strict_smallcap" and "ocf_ni_risk" not in points
+    ocf_deteriorated = ocf_ni_pt >= 45.0 or ocf_unverified_strict
+    if "cash_debt_paradox_combo" in combos and (
+        (score >= cfg["reduce_score"] and ocf_deteriorated)
+        or (
+            score >= cfg["watch_score"]
+            and spread_v is not None
+            and float(spread_v) >= 2.5
+            and ocf_deteriorated
+        )
+        or (score >= 45.0 and ocf_ni_pt >= 65.0)
     ):
         veto_reasons.append("combo: cash_debt_paradox_combo")
 
@@ -111,7 +118,7 @@ def build_forensics_gate(
     else:
         forensics_scope = "FULL_INDUSTRIAL"
 
-    gate_out: Dict[str, Any] = {
+    gate_out: dict[str, Any] = {
         "schema_version": "2.0.0",
         "as_of_date": as_of,
         "symbol": payload.get("symbol", "UNKNOWN"),

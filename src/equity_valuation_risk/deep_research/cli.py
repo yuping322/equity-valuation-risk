@@ -35,7 +35,12 @@ Unified Subjective Research Workbench Commands:
   cpe-init   Scaffold Competitive Positioning Engine four-file templates
   cpe-seed   Seed quantitative peer-comparison claims from EVR ledgers
   qa         Run Deep Research QA (FQE + CPE + EVR cross-engine consistency)
-  memo       Render unified subjective IC Memo Markdown from case artifacts
+  memo             Render unified subjective IC Memo Markdown from case artifacts
+  fqe-deep         Run v3.1 quarterly drift + automated QoE bridge + market forensics + kill-switch
+  red-team         Scaffold or adjudicate an isolated Red-Team short-seller memo
+  funnel           Run v3.1 three-track alpha funnel (+ optional portfolio decorrelation overlay)
+  thesis-review    Review a case's Thesis Ledger against new quarterly actual observations
+  benchmark-global Run the 60-case CN/HK/US global PIT forensics benchmark and CI gates
 
 Examples:
   evr research init 600519 --name 贵州茅台 --as-of 2026-04-12
@@ -255,7 +260,10 @@ def _cmd_memo(args: list[str]) -> int:
     ap.add_argument("--stdout", action="store_true", help="Print rendered Markdown to stdout.")
     ns = ap.parse_args(args)
 
-    from equity_valuation_risk.deep_research.case import ResearchCase, record_module_status
+    from equity_valuation_risk.deep_research.case import (
+        ResearchCase,
+        record_module_status,
+    )
     from equity_valuation_risk.presentation.research_memo import render_case_memo
 
     dest = Path(ns.out) if ns.out else ResearchCase(Path(ns.case)).ic_memo_path
@@ -274,6 +282,172 @@ def _cmd_memo(args: list[str]) -> int:
     return 0
 
 
+
+
+def _cmd_fqe_deep(args: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="evr research fqe-deep")
+    ap.add_argument("--ledger", required=True, help="Path to CanonicalFinancialLedger JSON.")
+    ap.add_argument("--as-of", default=None, help="Optional PIT decision date (YYYY-MM-DD).")
+    ap.add_argument("--case", default=None, help="Optional case directory to persist outputs.")
+    ns = ap.parse_args(args)
+
+    from equity_valuation_risk.core.ledger import CanonicalFinancialLedger
+    from equity_valuation_risk.deep_research.case import ResearchCase
+    from equity_valuation_risk.deep_research.kill_switch import aggregate_kill_switch
+    from equity_valuation_risk.deep_research.market_forensics import (
+        evaluate_market_and_offbs_forensics,
+    )
+    from equity_valuation_risk.deep_research.qoe_bridge import (
+        build_automated_qoe_bridge,
+    )
+    from equity_valuation_risk.deep_research.quarterly_drift import (
+        evaluate_quarterly_drift,
+    )
+
+    ledger = CanonicalFinancialLedger.from_dict(_load_json(ns.ledger))
+    qd = evaluate_quarterly_drift(ledger, decision_at=ns.as_of)
+    qoe_obj = build_automated_qoe_bridge(ledger, decision_at=ns.as_of)
+    qoe = qoe_obj.to_dict() if hasattr(qoe_obj, "to_dict") else dict(qoe_obj.__dict__)
+    mf = evaluate_market_and_offbs_forensics(ledger, qoe_result=qoe, decision_at=ns.as_of)
+    ks = aggregate_kill_switch(quarterly_drift=qd, market_forensics=mf)
+
+    if ns.case:
+        case = ResearchCase(Path(ns.case))
+        case.ensure_base_dirs()
+        case.fq_quarterly_drift_path.write_text(
+            json.dumps(qd, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        case.fq_qoe_bridge_path.write_text(
+            json.dumps(qoe, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        case.fq_market_forensics_path.write_text(
+            json.dumps(mf, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        case.kill_switch_path.write_text(
+            json.dumps(ks, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+
+    out = {
+        "symbol": ledger.symbol,
+        "kill_switch_action": ks.get("action"),
+        "quarterly_drift_status": qd.get("status"),
+        "market_forensics_action": mf.get("action"),
+        "owner_earnings": qoe.get("owner_earnings"),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2, allow_nan=False))
+    return 0
+
+
+def _cmd_red_team(args: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="evr research red-team")
+    ap.add_argument("--case", required=True, help="Case directory path.")
+    ap.add_argument("--ticker", default="UNKNOWN", help="Target ticker (when scaffolding).")
+    ap.add_argument("--name", default="", help="Optional company name.")
+    ap.add_argument("--as-of", default=None, help="As-of date (YYYY-MM-DD).")
+    ap.add_argument("--adjudicate", action="store_true", help="Adjudicate existing red_team/memo.json.")
+    ap.add_argument("--overwrite", action="store_true", help="Overwrite existing scaffold.")
+    ns = ap.parse_args(args)
+
+    from equity_valuation_risk.deep_research.case import ResearchCase
+    from equity_valuation_risk.deep_research.red_team import (
+        adjudicate_red_team,
+        scaffold_red_team_memo,
+    )
+
+    case = ResearchCase(Path(ns.case))
+    if ns.adjudicate:
+        if not case.red_team_memo_path.exists():
+            print(f"Red-team memo not found: {case.red_team_memo_path}", file=sys.stderr)
+            return 2
+        res = adjudicate_red_team(_load_json(case.red_team_memo_path))
+        print(json.dumps(res, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0 if res.get("can_award_buy") else 2
+
+    path = scaffold_red_team_memo(
+        case.root,
+        ticker=ns.ticker,
+        company_name=ns.name,
+        as_of_date=ns.as_of,
+        overwrite=ns.overwrite,
+    )
+    print(json.dumps({"memo_path": str(path)}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _cmd_funnel(args: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="evr research funnel")
+    ap.add_argument("--input", required=True, help="JSON list of FunnelCandidateInput dicts.")
+    ap.add_argument("--overlay", action="store_true", help="Apply portfolio decorrelation overlay.")
+    ap.add_argument("--target-n", type=int, default=20, help="Target portfolio size when --overlay is set.")
+    ns = ap.parse_args(args)
+
+    from equity_valuation_risk.deep_research.multi_track_funnel import (
+        FunnelCandidateInput,
+        run_multi_track_funnel,
+    )
+    from equity_valuation_risk.deep_research.portfolio_overlay import (
+        construct_decorrelated_portfolio,
+    )
+
+    raw_items = _load_json(ns.input)
+    cands = [FunnelCandidateInput(**item) for item in raw_items]
+    funnel_res = run_multi_track_funnel(cands)
+    if ns.overlay:
+        selected_pool = funnel_res.get("selected_candidates") or []
+        overlay_res = construct_decorrelated_portfolio(selected_pool, target_n=ns.target_n)
+        funnel_res["portfolio_overlay"] = overlay_res
+    print(json.dumps(funnel_res, ensure_ascii=False, indent=2, allow_nan=False))
+    return 0
+
+
+def _cmd_thesis_review(args: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="evr research thesis-review")
+    ap.add_argument("--case", required=True, help="Case directory containing integrated/thesis_ledger.json.")
+    ap.add_argument("--actuals", required=True, help="JSON file of IndicatorObservation dicts.")
+    ap.add_argument("--as-of", default="", help="Review date (YYYY-MM-DD).")
+    ns = ap.parse_args(args)
+
+    from equity_valuation_risk.research.monitoring import (
+        IndicatorObservation,
+        load_thesis_ledger,
+        review_thesis_state,
+    )
+
+    record = load_thesis_ledger(ns.case)
+    raw_obs = _load_json(ns.actuals)
+    obs = [IndicatorObservation(**o) for o in raw_obs]
+    review = review_thesis_state(record, obs, as_of_date=ns.as_of)
+    print(json.dumps(review, ensure_ascii=False, indent=2, allow_nan=False))
+    return 0
+
+
+def _cmd_benchmark_global(args: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="evr research benchmark-global")
+    ap.add_argument("--corpus", default=None, help="Optional path to global_blowup_corpus.json.")
+    ap.add_argument("--strict", action="store_true", help="Exit non-zero if any CI gate fails.")
+    ns = ap.parse_args(args)
+
+    from benchmarks.global_evaluator import (
+        assert_global_ci_thresholds,
+        evaluate_global_corpus,
+    )
+
+    summary = evaluate_global_corpus(Path(ns.corpus) if ns.corpus else None)
+    compact = {k: v for k, v in summary.items() if k != "per_case_results"}
+    print(json.dumps(compact, ensure_ascii=False, indent=2, allow_nan=False))
+    if ns.strict:
+        try:
+            assert_global_ci_thresholds(summary)
+        except AssertionError as exc:
+            print(f"CI gate failed: {exc}", file=sys.stderr)
+            return 2
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in {"-h", "--help"}:
@@ -288,6 +462,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "cpe-seed": _cmd_cpe_seed,
         "qa": _cmd_qa,
         "memo": _cmd_memo,
+        "fqe-deep": _cmd_fqe_deep,
+        "red-team": _cmd_red_team,
+        "funnel": _cmd_funnel,
+        "thesis-review": _cmd_thesis_review,
+        "benchmark-global": _cmd_benchmark_global,
     }
     handler = dispatch.get(sub)
     if handler is None:

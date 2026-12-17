@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -138,6 +138,66 @@ class ResearchCase:
     def ic_memo_path(self) -> Path:
         return self.integrated_dir / "ic_memo.md"
 
+    @property
+    def raw_forensics_dir(self) -> Path:
+        return self.raw_dir / "forensics"
+
+    @property
+    def raw_risk_monitor_dir(self) -> Path:
+        return self.raw_dir / "risk_monitor"
+
+    @property
+    def raw_valuation_dir(self) -> Path:
+        return self.raw_dir / "valuation"
+
+    @property
+    def raw_earnings_dir(self) -> Path:
+        return self.raw_dir / "earnings"
+
+    @property
+    def fq_quarterly_drift_path(self) -> Path:
+        return self.financial_quality_dir / "quarterly_drift.json"
+
+    @property
+    def fq_qoe_bridge_path(self) -> Path:
+        return self.financial_quality_dir / "qoe_bridge.json"
+
+    @property
+    def fq_market_forensics_path(self) -> Path:
+        return self.financial_quality_dir / "market_forensics.json"
+
+    @property
+    def red_team_dir(self) -> Path:
+        return self.root / "red_team"
+
+    @property
+    def red_team_memo_path(self) -> Path:
+        return self.red_team_dir / "memo.json"
+
+    @property
+    def red_team_packet_path(self) -> Path:
+        return self.red_team_dir / "packet.json"
+
+    @property
+    def variant_perception_path(self) -> Path:
+        return self.integrated_dir / "variant_perception.json"
+
+    @property
+    def thesis_ledger_path(self) -> Path:
+        return self.integrated_dir / "thesis_ledger.json"
+
+    @property
+    def kill_switch_path(self) -> Path:
+        return self.integrated_dir / "kill_switch.json"
+
+    @property
+    def valuation_route_path(self) -> Path:
+        return self.raw_valuation_dir / "route.json"
+
+    @property
+    def cyclical_norm_path(self) -> Path:
+        return self.raw_valuation_dir / "cyclical_norm.json"
+
     def ensure_base_dirs(self) -> None:
         """Create base case directories without creating competitive_positioning/ prematurely."""
         for path in (
@@ -195,7 +255,7 @@ def init_case(
     case = ResearchCase(target)
     case.ensure_base_dirs()
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     manifest = load_manifest(target)
     if not manifest:
         manifest = {
@@ -236,7 +296,7 @@ def record_module_status(
     case = ResearchCase(Path(case_dir))
     case.integrated_dir.mkdir(parents=True, exist_ok=True)
     manifest = load_manifest(case.root)
-    now_iso = datetime.now(timezone.utc).isoformat()
+    now_iso = datetime.now(UTC).isoformat()
     if not manifest:
         manifest = {
             "schema_version": MANIFEST_SCHEMA_VERSION,

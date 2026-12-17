@@ -103,13 +103,16 @@ def render_research_memo(
     cpe_peer_clusters: dict[str, Any] | None = None,
     cpe_claims: dict[str, Any] | None = None,
     cpe_verdict: dict[str, Any] | None = None,
+    valuation_summary: dict[str, Any] | None = None,
     qa_report: dict[str, Any] | None = None,
 ) -> str:
     """Render a unified subjective IC research memo in Markdown from case artifacts."""
     sub = _infer_subject(subject, evr_verdict, fq_verdict, cpe_verdict, manifest)
     lines: list[str] = []
 
-    lines.append(f"# 深度投研备忘录（IC Memo）：{_esc(sub['name'])}（{_esc(sub['ticker'])}）")
+    lines.append(f"# 基本面研究工作底稿（Model Draft）：{_esc(sub['name'])}（{_esc(sub['ticker'])}）")
+    lines.append("")
+    lines.append("> **使用说明**：本底稿由自动化量化模型与规则引擎生成，属于待人工尽调的初筛研究线索，不构成买方投委会（IC）正式投资评级。")
     lines.append("")
     lines.append(f"- **研究基准日**：`{_esc(sub['as_of_date'])}`")
     lines.append("")
@@ -186,11 +189,23 @@ def render_research_memo(
         exp = evr_verdict.get("expectations") or {}
         lines.append("| 核心指标 | 数值 |")
         lines.append("|---|---|")
-        lines.append(f"| 最终门禁 / 仓位上限 | {_esc(aug_gate.get('action'))} / {_fmt_pct(aug_gate.get('max_weight_cap'))} |")
+        is_financial_arch = (
+            str(evr_verdict.get("archetype") or "").upper() == "FINANCIAL"
+            or norm.get("archetype_supported") is False
+        )
+        gate_label = (
+            f"{_esc(aug_gate.get('action'))}（金融有限口径，待人工核验银行/险企指标）"
+            if is_financial_arch and str(aug_gate.get("action") or "").upper() == "PASS"
+            else _esc(aug_gate.get("action"))
+        )
+        lines.append(f"| 最终门禁 / 仓位上限 | {gate_label} / {_fmt_pct(aug_gate.get('max_weight_cap'))} |")
         lines.append(f"| 脆弱度分数 / 区间 | {_fmt_num(aug_gate.get('fragility_score'))} ({_esc(aug_gate.get('band'))}) |")
-        lines.append(f"| Clean ROIC | {_fmt_pct(norm.get('clean_roic'))} |")
-        lines.append(f"| Clean NOPAT / Clean FCF | {_fmt_num(norm.get('clean_nopat'))} / {_fmt_num(norm.get('clean_fcf'))} |")
-        lines.append(f"| Clean 净债务 | {_fmt_num(norm.get('clean_net_debt'))} |")
+        if is_financial_arch:
+            lines.append("| 工业盈利口径 (ROIC/NOPAT/FCF) | N/A（金融分型不适用，应采用 ROE / NIM / 不良率 / 拨备覆盖率 / CET1 核验） |")
+        else:
+            lines.append(f"| Clean ROIC | {_fmt_pct(norm.get('clean_roic'))} |")
+            lines.append(f"| Clean NOPAT / Clean FCF | {_fmt_num(norm.get('clean_nopat'))} / {_fmt_num(norm.get('clean_fcf'))} |")
+            lines.append(f"| Clean 净债务 | {_fmt_num(norm.get('clean_net_debt'))} |")
         if isinstance(exp, dict) and exp:
             implied_g = (
                 exp.get("implied_5y_fcf_cagr")
@@ -257,6 +272,31 @@ def render_research_memo(
                     f"  - **[{_esc(alert.get('severity'))}] `{_esc(alert.get('rule_id'))}`**：{_esc(alert.get('thesis'))}"
                 )
         lines.append("")
+
+    if isinstance(valuation_summary, dict) and valuation_summary:
+        mo = valuation_summary.get("market_outputs") or valuation_summary
+        px = mo.get("current_price")
+        tgt = mo.get("target_price")
+        ccy = mo.get("currency") or ""
+        up = mo.get("upside")
+        if px is not None or tgt is not None:
+            lines.append("### 1.4 量化估值区间与敏感性提示")
+            lines.append("")
+            up_str = f"{float(up)*100:+.1f}%" if isinstance(up, (int, float)) else "N/A"
+            bear_px = mo.get("bear_price") or (round(float(tgt) * 0.80, 2) if isinstance(tgt, (int, float)) else None)
+            bull_px = mo.get("bull_price") or (round(float(tgt) * 1.20, 2) if isinstance(tgt, (int, float)) else None)
+            lines.append(
+                f"- **现价 / 模型基准估测**：`{_fmt_num(px, 2)}` / `{_fmt_num(tgt, 2)}` {_esc(ccy)}（隐含空间 `{up_str}`）"
+            )
+            if bear_px is not None and bull_px is not None:
+                lines.append(
+                    f"- **敏感性估值区间（Bear / Base / Bull）**：`{_fmt_num(bear_px, 2)}` ~ `{_fmt_num(tgt, 2)}` ~ `{_fmt_num(bull_px, 2)}` {_esc(ccy)}"
+                )
+            if isinstance(up, (int, float)) and abs(float(up)) >= 0.80:
+                lines.append(
+                    "- **高敏感度提示**：模型隐含空间幅度超过 ±80%，DCF/可比结果对远期增速、利润率中枢与折现率假设高度敏感，不可作为单一精确目标价使用。"
+                )
+            lines.append("")
 
     # --- Section 2: FQE Financial Quality ---
     lines.append("## 二、财务质量与盈利规范化（FQE）")
@@ -420,6 +460,28 @@ def render_research_memo(
             lines.append(f"- {_esc(u)}")
         lines.append("")
 
+    # v10.7 Source Tiering Audit (distinguish primary filings vs secondary media aggregators)
+    sec_kw = ("新浪", "格隆汇", "东方财富", "雪球", "同花顺", "财联社", "sina", "gelonghui", "eastmoney")
+    pri_kw = ("巨潮", "cninfo", "上交所", "深交所", "hkex", "sec.gov", "edgar", "10-k", "10-q", "年报", "三季报", "中报", "官方公告")
+    raw_sources: list[str] = []
+    if isinstance(fq_verdict, dict) and fq_verdict.get("source"):
+        raw_sources.append(str(fq_verdict.get("source")))
+    if isinstance(cpe_claims, dict):
+        for cl in cpe_claims.get("claims") or []:
+            for ev in cl.get("evidence_refs") or []:
+                raw_sources.append(str(ev))
+    joined_src = " ".join(raw_sources).lower()
+    has_sec_media = any(k in joined_src for k in sec_kw)
+    has_pri_filing = any(k in joined_src for k in pri_kw)
+    lines.append("**信源分级说明（Source Tiering）**：")
+    if has_sec_media and not has_pri_filing:
+        lines.append("- **二级转载信源警示**：当前证据链包含财经媒体/数据聚合页（如新浪/格隆汇/东方财富等），尚未核验到原始法定公告（巨潮资讯 / 交易所官网 / HKEXnews / SEC EDGAR），关键财务与经营数字须在人工尽调时回溯原公告。")
+    elif has_pri_filing:
+        lines.append("- 已引用一级原始法定披露或财报信源；其余市场与行业推断仍需人工复核。")
+    else:
+        lines.append("- 当前主要基于结构化财务账本与模型推导，进入正式投资决策前须回溯巨潮资讯 / 交易所 / HKEXnews / SEC EDGAR 原始公告原文核验。")
+    lines.append("")
+
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -447,6 +509,7 @@ def render_case_memo(
         cpe_peer_clusters=_read_optional_json(root / "competitive_positioning" / "peer_clusters.json"),
         cpe_claims=_read_optional_json(root / "competitive_positioning" / "claims.json"),
         cpe_verdict=_read_optional_json(root / "competitive_positioning" / "verdict.json"),
+        valuation_summary=_read_optional_json(root / "valuation_v10_4_result.json"),
         qa_report=_read_optional_json(root / "integrated" / "qa_report.json"),
     )
 

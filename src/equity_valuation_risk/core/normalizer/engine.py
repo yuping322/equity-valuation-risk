@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from typing import Any
 
@@ -9,6 +10,10 @@ from equity_valuation_risk.core.ledger import (
     CanonicalFinancialLedger,
     FinancialPeriod,
     is_pit_available,
+)
+from equity_valuation_risk.core.periods import (
+    PeriodObservation,
+    build_fy_normalization_window,
 )
 from equity_valuation_risk.core.verdict import (
     AdjustmentAuditEntry,
@@ -162,6 +167,166 @@ def _compute_ar_bad_debt_shortfall(
     return excess_ar * _AR_BAD_DEBT_PROVISION_RATE
 
 
+
+_PERIOD_LABEL_RE = re.compile(r"^(\d{4})(?:[-/]?(03-31|06-30|09-30|12-31)|[-/]?(Q1|H1|Q2|Q3|Q4|FY))?$", re.IGNORECASE)
+
+
+def _infer_period_end_and_basis(report_period: str) -> tuple[str | None, str]:
+    """Infer ``(YYYY-MM-DD period_end, basis)`` from canonical or legacy report_period labels."""
+    text = str(report_period or "").strip().upper()
+    m = _PERIOD_LABEL_RE.match(text)
+    if not m:
+        return None, "UNKNOWN"
+    year = m.group(1)
+    md = m.group(2)
+    tag = m.group(3)
+    if md == "12-31" or tag in (None, "FY", "Q4"):
+        return f"{year}-12-31", "FY"
+    if md == "03-31" or tag == "Q1":
+        return f"{year}-03-31", "YTD"
+    if md == "06-30" or tag in ("H1", "Q2"):
+        return f"{year}-06-30", "YTD"
+    if md == "09-30" or tag == "Q3":
+        return f"{year}-09-30", "YTD"
+    return None, "UNKNOWN"
+
+
+def _to_tz_iso(ts: str | None, *, end_of_day: bool = False) -> str:
+    """Normalize a date-only or ISO timestamp to timezone-aware UTC ISO-8601."""
+    text = str(ts or "").strip()
+    if not text:
+        return "1970-01-01T00:00:00+00:00"
+    if text.endswith(("Z", "z")):
+        return text[:-1] + "+00:00"
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        return f"{text}T23:59:59+00:00" if end_of_day else f"{text}T00:00:00+00:00"
+    if "+" in text[10:] or "-" in text[10:]:
+        return text
+    return f"{text}+00:00"
+
+
+def _select_normalization_windows(
+    periods: list[FinancialPeriod],
+    instrument_id: str,
+    effective_as_of: str | None,
+) -> tuple[list[FinancialPeriod], dict[str, Any], list[str], FinancialPeriod]:
+    """Separate point-in-time balance sheet, FY normalization window, and latest TTM.
+
+    Fixes design-doc §2.2 gap #1 & §9.1 regression: interim YTD periods (Q1/H1/Q3)
+    are never averaged together with complete FY periods.
+    """
+    notes: list[str] = []
+
+    def _chrono_key(p: FinancialPeriod) -> tuple[str, str, str]:
+        pe, _ = _infer_period_end_and_basis(p.report_period)
+        return (pe or p.report_period, _to_tz_iso(p.known_at or p.published_date), p.report_period)
+
+    ordered_periods = sorted(periods, key=_chrono_key)
+    latest = ordered_periods[-1]
+
+    fy_by_year: dict[str, FinancialPeriod] = {}
+    interim_periods: list[FinancialPeriod] = []
+    unknown_periods: list[FinancialPeriod] = []
+    op_observations: list[PeriodObservation] = []
+
+    for idx, p in enumerate(ordered_periods):
+        period_end, basis = _infer_period_end_and_basis(p.report_period)
+        known_iso = _to_tz_iso(p.known_at or p.published_date, end_of_day=False)
+        if period_end is not None and basis in {"FY", "YTD"}:
+            year = period_end[:4]
+            op_observations.append(
+                PeriodObservation(
+                    observation_id=f"ledger:{instrument_id}:{p.report_period}:{idx}",
+                    instrument_id=instrument_id or "UNKNOWN",
+                    metric="operating_profit",
+                    scope="consolidated",
+                    period_start=f"{year}-01-01",
+                    period_end=period_end,
+                    basis=basis,
+                    value=float(p.operating_profit),
+                    unit="CNY",
+                    status="reported",
+                    published_at=known_iso,
+                    known_at=known_iso,
+                    source_ref="canonical_ledger",
+                    revision=idx + 1,
+                )
+            )
+            if basis == "FY":
+                prev = fy_by_year.get(year)
+                if prev is None or _to_tz_iso(prev.known_at or prev.published_date) <= known_iso:
+                    fy_by_year[year] = p
+            else:
+                interim_periods.append(p)
+        else:
+            unknown_periods.append(p)
+
+    # Derive verified FY window & independent TTM via core.periods
+    decision_iso = (
+        _to_tz_iso(effective_as_of, end_of_day=True)
+        if effective_as_of
+        else max(
+            (_to_tz_iso(p.known_at or p.published_date, end_of_day=True) for p in periods),
+            default="2999-12-31T23:59:59+00:00",
+        )
+    )
+    periods_summary: dict[str, Any] = {}
+    if op_observations:
+        try:
+            periods_summary = build_fy_normalization_window(
+                op_observations,
+                decision_at=decision_iso,
+                max_years=5,
+                scope="consolidated",
+            )
+        except ValueError:
+            periods_summary = {}
+
+    blocked_metrics: list[str] = []
+    window_warnings: list[str] = list(periods_summary.get("warnings", []))
+
+    if fy_by_year:
+        selected_years = sorted(fy_by_year.keys())[-5:]
+        flow_window = [fy_by_year[yr] for yr in selected_years]
+        if interim_periods:
+            notes.append(
+                f"Separated FY normalization window ({len(flow_window)} FY period(s)) "
+                f"from {len(interim_periods)} interim YTD period(s) to prevent YTD/FY mixing."
+            )
+    elif unknown_periods and not interim_periods:
+        flow_window = periods[-5:]
+        window_warnings.append(
+            "Unrecognized period labels; fell back to raw period window for normalization."
+        )
+    else:
+        # Only interim YTD periods exist and zero FY periods exist: never average Q1/H1/Q3 together
+        flow_window = [periods[-1]]
+        blocked_metrics.extend(["annualized_clean_nopat", "annualized_clean_fcf"])
+        msg = (
+            f"No complete FY periods available (only {len(interim_periods)} interim YTD period(s)); "
+            "annualized FY normalization is blocked and latest interim period is used as fallback."
+        )
+        window_warnings.append(msg)
+        notes.append(msg)
+
+    latest_ttm = periods_summary.get("latest_ttm")
+    window_meta: dict[str, Any] = {
+        "balance_sheet_period": latest.report_period,
+        "fy_periods": [p.report_period for p in flow_window],
+        "fy_count": len(fy_by_year) if fy_by_year else 0,
+        "excluded_interim_periods": [p.report_period for p in interim_periods],
+        "latest_ttm_operating_profit": (
+            latest_ttm.get("value") if isinstance(latest_ttm, dict) else None
+        ),
+        "latest_ttm_period_end": (
+            latest_ttm.get("period_end") if isinstance(latest_ttm, dict) else None
+        ),
+        "blocked_metrics": blocked_metrics,
+        "warnings": window_warnings,
+    }
+    return flow_window, window_meta, notes, latest
+
+
 def normalize_ledger(
     ledger: CanonicalFinancialLedger,
     qualitative_facts: dict[str, Any] | None = None,
@@ -234,10 +399,13 @@ def normalize_ledger(
             notes=["No PIT financial periods available for normalization"],
         )
 
-    latest = periods[-1]
-    window = periods[-5:]
+    window, normalization_window, window_notes, latest = _select_normalization_windows(
+        periods,
+        instrument_id=ledger.instrument_id or ledger.symbol,
+        effective_as_of=effective_as_of,
+    )
     adjustments = []
-    notes: list[str] = []
+    notes: list[str] = list(window_notes)
 
     # ------------------------------------------------------------------
     # 1. Clean Unrestricted Cash (slot: "cash_restriction")
@@ -651,4 +819,5 @@ def normalize_ledger(
         adjustments=adjustments,
         archetype_supported=True,
         notes=notes,
+        normalization_window=normalization_window,
     )

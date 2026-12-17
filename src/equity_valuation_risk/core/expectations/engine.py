@@ -170,9 +170,11 @@ def evaluate_expectations(
     fade_years: int = 5,
     terminal_growth: float = 0.02,
     decision_at: str | None = None,
+    fixed_wacc: float | None = None,
 ) -> ExpectationsValuation:
     """Evaluate floor values (Asset & EPV), reverse-DCF implied growth, base rate, and regime."""
     notes: list[str] = []
+    blocked_metrics: list[str] = []
 
     if not normalized.archetype_supported:
         notes.append(f"Archetype {ledger.archetype.value} is not supported by expectations engine")
@@ -214,28 +216,25 @@ def evaluate_expectations(
     if price <= 0.0 and market_cap > 0.0:
         price = market_cap / shares
         notes.append(f"price derived from market_cap / shares_outstanding = {price:.4f}")
-    if price <= 0.0 and market_cap <= 0.0:
-        notes.append("Expectations valuation unsupported: price and market_cap are both <= 0")
-        return ExpectationsValuation(
-            clean_asset_floor_per_share=None,
-            clean_epv_per_share=None,
-            clean_epv_band={},
-            implied_5y_fcf_cagr=None,
-            base_rate_probability=None,
-            base_rate_sample_size=0,
-            regime_label="UNSUPPORTED",
-            wacc_used=0.0,
-            margin_of_safety_pct=None,
-            notes=notes,
+    price_missing = price <= 0.0 and market_cap <= 0.0
+    if price_missing:
+        notes.append(
+            "Market price missing (price and market_cap <= 0): disabled reverse DCF and "
+            "margin of safety while preserving intrinsic Asset Floor and EPV."
         )
+        blocked_metrics.extend(["implied_5y_fcf_cagr", "margin_of_safety_pct"])
 
-    # Transparent deterministic WACC
-    wacc, wacc_note = compute_transparent_wacc(
-        rf_10y=market.risk_free_rate_10y,
-        erp=erp,
-        clean_debt=normalized.clean_debt,
-        market_cap=market_cap,
-    )
+    # Transparent deterministic WACC (or researcher-locked fixed_wacc for price-refresh invariance)
+    if fixed_wacc is not None and fixed_wacc > 0.0:
+        wacc = max(WACC_FLOOR, min(WACC_CEILING, float(fixed_wacc)))
+        wacc_note = f"WACC={wacc:.4f} (fixed researcher-confirmed discount rate)"
+    else:
+        wacc, wacc_note = compute_transparent_wacc(
+            rf_10y=market.risk_free_rate_10y,
+            erp=erp,
+            clean_debt=normalized.clean_debt,
+            market_cap=market_cap,
+        )
     notes.append(wacc_note)
 
     # 1. Clean Asset Floor per share
@@ -280,16 +279,22 @@ def evaluate_expectations(
     }
 
     # 3. Reverse DCF Implied 5Y FCF CAGR
-    enterprise_value = market_cap + normalized.clean_net_debt
-    implied_5y_fcf_cagr, dcf_note = solve_implied_fcf_cagr(
-        target_ev=enterprise_value,
-        base_fcf=normalized.clean_fcf,
-        wacc=wacc,
-        fade_years=fade_years,
-        terminal_growth=terminal_growth,
-    )
-    if dcf_note:
-        notes.append(dcf_note)
+    if price_missing:
+        implied_5y_fcf_cagr = None
+        dcf_note = None
+    else:
+        enterprise_value = market_cap + normalized.clean_net_debt
+        implied_5y_fcf_cagr, dcf_note = solve_implied_fcf_cagr(
+            target_ev=enterprise_value,
+            base_fcf=normalized.clean_fcf,
+            wacc=wacc,
+            fade_years=fade_years,
+            terminal_growth=terminal_growth,
+        )
+        if dcf_note:
+            notes.append(dcf_note)
+        if implied_5y_fcf_cagr is None and "implied_5y_fcf_cagr" not in blocked_metrics:
+            blocked_metrics.append("implied_5y_fcf_cagr")
 
     # 4. Base-Rate Feasibility & Margin of Safety
     table = base_rate_table if base_rate_table is not None else BaseRateTable()
@@ -305,7 +310,7 @@ def evaluate_expectations(
         base_rate_sample_size = resolved.sample_size
 
     margin_of_safety_pct: float | None = None
-    if clean_epv_per_share > 0.0:
+    if not price_missing and clean_epv_per_share > 0.0:
         margin_of_safety_pct = (clean_epv_per_share - price) / clean_epv_per_share
 
     # 5. Regime Labeling
@@ -316,7 +321,9 @@ def evaluate_expectations(
     )
     epv_weak = clean_epv_per_share < price * 0.6
 
-    if looks_cheap and (gate_result.action in (GateAction.REDUCE, GateAction.VETO) or epv_weak) or gate_result.action == GateAction.VETO:
+    if price_missing:
+        regime_label = "PRICE_MISSING"
+    elif looks_cheap and (gate_result.action in (GateAction.REDUCE, GateAction.VETO) or epv_weak) or gate_result.action == GateAction.VETO:
         regime_label = "VALUE_TRAP"
     elif (
         base_rate_probability is not None
@@ -340,4 +347,5 @@ def evaluate_expectations(
         wacc_used=wacc,
         margin_of_safety_pct=margin_of_safety_pct,
         notes=notes,
+        blocked_metrics=blocked_metrics,
     )
