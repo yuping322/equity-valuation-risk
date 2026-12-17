@@ -129,6 +129,13 @@ def _extract_evr_gate(
         veto_reasons.append("[evr_gate] EVR Stage 1 gate action=VETO")
     elif raw_action == "REDUCE":
         reduce_reasons = [f"[evr_gate] {w}" for w in warns] or ["[evr_gate] EVR Stage 1 gate action=REDUCE"]
+    else:
+        cap_val = gate_dict.get("max_weight_cap")
+        if raw_action == "PASS" and isinstance(cap_val, (int, float)) and 0.0 < float(cap_val) <= 0.05:
+            raw_action = "WATCH"
+            warnings.append(
+                f"[evr_gate:limited_scope] EVR 仓位上限受限 ({float(cap_val):.0%})，金融/特殊分型需人工核验专属指标"
+            )
 
     return {
         "present": True,
@@ -336,7 +343,12 @@ def _extract_fqe_verdict(
             action = _max_action(action, "VETO")
             veto_reasons.append(f"[fqe_verdict:{rule_id}] {title}")
         elif sev == "high":
-            high_flags.append(f"[fqe_verdict:{rule_id}] {title}")
+            formatted_h = f"[fqe_verdict:{rule_id}] {title}"
+            if rule_id in {"fq_interim_002", "fq_interim_004", "fq_sbc_001", "fq_qoe_001", "fq_fin_001", "fq_div_001", "fq_dil_001", "fq_imp_001"}:
+                action = _max_action(action, "REDUCE")
+                reduce_reasons.append(formatted_h)
+            else:
+                high_flags.append(formatted_h)
         elif sev == "medium":
             action = _max_action(action, "WATCH")
             warnings.append(f"[fqe_verdict:{rule_id}] {title}")

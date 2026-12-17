@@ -389,3 +389,178 @@ def test_area4_red_team_physical_isolation_and_rating_cap() -> None:
     gate_pass = evaluate_red_team_gate(memo_pass, proposed_rating="BUY")
     assert gate_pass["gate_passed"] is True
     assert gate_pass["effective_rating_cap"] == "BUY"
+
+
+# ---------------------------------------------------------------------------
+# Second-Pass Hardening Regression Tests (Loopholes 1-4)
+# ---------------------------------------------------------------------------
+
+
+def test_second_pass_generic_portal_urls_do_not_satisfy_t1_threshold() -> None:
+    """Generic portal/homepage/search URLs on T1 domains must be flagged and excluded from specific T1 count."""
+    generic_urls = [
+        "https://www.mof.gov.cn/",
+        "https://www1.hkexnews.hk/search/titlesearch.xhtml?lang=zh",
+        "https://www.szse.cn/disclosure/listed/notice/index.html",
+        "https://investor.salesforce.com/",
+    ]
+    for url in generic_urls:
+        cls = classify_source_url(url)
+        assert cls.tier == SourceAuthorityTier.TIER_1_PRIMARY
+        assert cls.is_generic_portal is True
+
+    audit_portal = audit_case_sources(generic_urls, action_rating="BUY")
+    assert audit_portal.tier_1_specific_count == 0
+    assert len(audit_portal.generic_portal_urls) == 4
+    assert audit_portal.meets_primary_threshold is False
+
+    # Specific filing URLs pass
+    specific_urls = [
+        "https://www.sec.gov/Archives/edgar/data/882184/000088218426000197/dhi2026ars.pdf",
+        "https://investor.drhorton.com/news-and-events/press-releases/2026/10-29-2026-103058484",
+    ]
+    audit_spec = audit_case_sources(specific_urls, action_rating="BUY")
+    assert audit_spec.tier_1_specific_count == 2
+    assert audit_spec.generic_portal_urls == ()
+    assert audit_spec.meets_primary_threshold is True
+
+
+def test_second_pass_quarterly_drift_distinguishes_operating_margin_and_no_data() -> None:
+    """Operating margin proxy must not masquerade as gross margin; empty quarters sets NO_QUARTERLY_DATA."""
+    empty_res = detect_quarterly_drift([])
+    assert empty_res["coverage_status"] == "NO_QUARTERLY_DATA"
+
+    quarters = [
+        QuarterlyPoint("2025-12-31", revenue=100.0, gross_profit=20.0),
+        QuarterlyPoint("2026-03-31", revenue=100.0, gross_profit=19.0),
+        QuarterlyPoint("2026-06-30", revenue=100.0, gross_profit=18.0),
+        QuarterlyPoint("2026-09-30", revenue=100.0, gross_profit=12.0),
+    ]
+    opm_res = detect_quarterly_drift(quarters, margin_metric="operating_margin")
+    assert opm_res["latest_gross_margin"] is None
+    assert opm_res["latest_operating_margin"] == pytest.approx(0.12)
+    assert any(a["code"] == "SQ_OPERATING_MARGIN_3Y_LOW" for a in opm_res["alerts"])
+
+
+def test_second_pass_qa_flags_stale_prose_and_rdcf_misalignment(tmp_path: Path) -> None:
+    """run_qa must detect stale target prices/ratings in prose, generic portals, and valuation_aligned=False."""
+    case_dir = tmp_path / "case_stale_prose"
+    (case_dir / "integrated").mkdir(parents=True)
+    (case_dir / "valuation_v10_4_result.json").write_text(
+        json.dumps(
+            {
+                "qc_status": "PASS",
+                "market_outputs": {
+                    "target_price": 36.59,
+                    "current_price": 27.36,
+                    "upside": 0.3374,
+                    "valuation_aligned": False,
+                    "valuation_aligned_reason": "Reverse DCF implied CAGR exceeds base growth by >5pct.",
+                },
+                "issues": {"errors": [], "warnings": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (case_dir / "subjective_thesis.json").write_text(
+        json.dumps(
+            {
+                "symbol": "000999.SZ",
+                "ic_recommendation": "WATCH",
+                "conviction": "Medium",
+                "core_thesis_summary": "维持高信念 BUY，目标价 39.66 元。",
+                "key_sources": [{"url": "https://www.szse.cn/disclosure/listed/notice/index.html"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    report = run_qa(case_dir, skip_cpe=True, write_report=False)
+    descs = [i["description"] for i in report["issues"]]
+    assert any("THESIS_PROSE_STALE_TARGET" in d for d in descs)
+    assert any("THESIS_PROSE_RATING_CONFLICT" in d for d in descs)
+    assert any("VALUATION_RDCF_MISALIGNED" in d for d in descs)
+    assert any("GENERIC_PORTAL_SOURCE" in d for d in descs)
+
+
+def test_ic_portfolio_ranker_separates_core_buy_from_traps(tmp_path: Path) -> None:
+    """Clean high-MOS quality stock ranks TIER_A_CORE_BUY while SQ-deteriorating stock is demoted to TIER_C_WATCH."""
+    from equity_valuation_risk.deep_research.ic_portfolio_ranker import (
+        rank_ic_portfolio,
+    )
+
+    clean_dir = tmp_path / "case_CLEAN"
+    for sub in ("financial_quality", "integrated", "normalized"):
+        (clean_dir / sub).mkdir(parents=True)
+    (clean_dir / "valuation_v10_4_result.json").write_text(
+        json.dumps(
+            {
+                "meta": {"symbol": "CLEAN", "listing_market": "US"},
+                "currency": "USD",
+                "market_outputs": {
+                    "current_price": 100.0,
+                    "target_price": 145.0,
+                    "conservative_target_price": 130.0,
+                    "upside": 0.45,
+                    "conservative_upside": 0.30,
+                    "valuation_aligned": True,
+                },
+                "reverse_dcf": {"implied_revenue_cagr": -0.05, "base_avg_revenue_growth": 0.08},
+                "issues": {"errors": [], "warnings": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (clean_dir / "subjective_thesis.json").write_text(
+        json.dumps({"symbol": "CLEAN", "name": "CleanCo", "ic_recommendation": "BUY", "conviction": "High"}),
+        encoding="utf-8",
+    )
+    (clean_dir / "financial_quality" / "verdict.json").write_text(
+        json.dumps({"grade": "A", "overall_score": 0.88}), encoding="utf-8"
+    )
+    (clean_dir / "integrated" / "qa_report.json").write_text(
+        json.dumps({"qa_verdict": "Pass", "severity_counts": {"Critical": 0, "Warning": 0}}), encoding="utf-8"
+    )
+    (clean_dir / "normalized" / "quarterly_drift.json").write_text(
+        json.dumps({"has_high_severity_alert": False, "alerts": []}), encoding="utf-8"
+    )
+
+    trap_dir = tmp_path / "case_TRAP"
+    for sub in ("financial_quality", "integrated", "normalized"):
+        (trap_dir / sub).mkdir(parents=True)
+    (trap_dir / "valuation_v10_4_result.json").write_text(
+        json.dumps(
+            {
+                "meta": {"symbol": "TRAP", "listing_market": "CN"},
+                "currency": "CNY",
+                "market_outputs": {
+                    "current_price": 100.0,
+                    "target_price": 195.0,
+                    "conservative_target_price": 170.0,
+                    "upside": 0.95,
+                    "conservative_upside": 0.70,
+                    "valuation_aligned": True,
+                },
+                "issues": {"errors": [], "warnings": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (trap_dir / "subjective_thesis.json").write_text(
+        json.dumps({"symbol": "TRAP", "name": "TrapCo", "ic_recommendation": "BUY", "conviction": "High"}),
+        encoding="utf-8",
+    )
+    (trap_dir / "financial_quality" / "verdict.json").write_text(
+        json.dumps({"grade": "A", "overall_score": 0.85}), encoding="utf-8"
+    )
+    (trap_dir / "integrated" / "qa_report.json").write_text(
+        json.dumps({"qa_verdict": "Pass with Issues", "severity_counts": {"Critical": 0, "Warning": 1}}), encoding="utf-8"
+    )
+    (trap_dir / "normalized" / "quarterly_drift.json").write_text(
+        json.dumps({"has_high_severity_alert": True, "alerts": [{"code": "SQ_PROFIT_DECEL_VS_YTD"}]}), encoding="utf-8"
+    )
+
+    ranked = rank_ic_portfolio([trap_dir, clean_dir])
+    assert ranked["ranked_candidates"][0]["symbol"] == "CLEAN"
+    assert ranked["ranked_candidates"][0]["decision_tier"] == "TIER_A_CORE_BUY"
+    assert ranked["ranked_candidates"][1]["symbol"] == "TRAP"
+    assert ranked["ranked_candidates"][1]["decision_tier"] == "TIER_C_WATCH"

@@ -207,11 +207,21 @@ def render_research_memo(
             lines.append(f"| Clean NOPAT / Clean FCF | {_fmt_num(norm.get('clean_nopat'))} / {_fmt_num(norm.get('clean_fcf'))} |")
             lines.append(f"| Clean 净债务 | {_fmt_num(norm.get('clean_net_debt'))} |")
         if isinstance(exp, dict) and exp:
-            implied_g = (
-                exp.get("implied_5y_fcf_cagr")
-                if exp.get("implied_5y_fcf_cagr") is not None
-                else (exp.get("implied_growth_rate") or exp.get("implied_cagr") or exp.get("reverse_dcf_implied_growth"))
-            )
+            implied_g = None
+            for _ig_key in (
+                "implied_5y_fcf_cagr",
+                "implied_revenue_cagr",
+                "implied_growth_rate",
+                "implied_cagr",
+                "reverse_dcf_implied_growth",
+            ):
+                if exp.get(_ig_key) is not None:
+                    implied_g = exp.get(_ig_key)
+                    break
+            if implied_g is None and isinstance(valuation_summary, dict):
+                _rdcf = valuation_summary.get("reverse_dcf")
+                if isinstance(_rdcf, dict) and _rdcf.get("implied_revenue_cagr") is not None:
+                    implied_g = _rdcf.get("implied_revenue_cagr")
             lines.append(f"| 市场隐含增长率 (Reverse DCF) | {_fmt_pct(implied_g)} |")
             if exp.get("clean_epv_per_share") is not None:
                 lines.append(f"| Clean EPV / 资产底线 (每股) | {_fmt_num(exp.get('clean_epv_per_share'))} / {_fmt_num(exp.get('clean_asset_floor_per_share'))} |")

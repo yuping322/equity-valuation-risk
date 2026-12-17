@@ -309,7 +309,20 @@ def render_verdict_markdown(verdict: dict[str, Any] | Any) -> str:
             clean_val = _fmt_num(entry.get("clean_value"))
             source = _escape_cell(entry.get("source"))
             overridden = _fmt_bool_or_str(entry.get("overridden_heuristic"))
-            rationale = _escape_cell(entry.get("rationale"))
+            raw_rationale = str(entry.get("rationale") or "")
+            ev_refs = _as_str_list(entry.get("evidence_refs"))
+            ev_locs = _as_str_list(entry.get("evidence_locators"))
+            replaced_amt = entry.get("replaced_amount")
+            trace_bits: list[str] = []
+            if replaced_amt is not None:
+                trace_bits.append(f"replaced={_fmt_num(replaced_amt)}")
+            if ev_refs:
+                trace_bits.append("refs=" + ",".join(ev_refs))
+            if ev_locs:
+                trace_bits.append("loc=" + ";".join(ev_locs))
+            if trace_bits:
+                raw_rationale = f"{raw_rationale} [{' | '.join(trace_bits)}]"
+            rationale = _escape_cell(raw_rationale)
             lines.append(
                 f"| {slot} | {line_item} | {raw_val} | {adj_val} | {clean_val} "
                 f"| {source} | {overridden} | {rationale} |"
@@ -338,7 +351,7 @@ def render_verdict_markdown(verdict: dict[str, Any] | Any) -> str:
     wacc_band_text = _format_wacc_band(data, val_sec)
     implied_fcf_cagr = _first_present(
         val_sources,
-        ("implied_5y_fcf_cagr", "implied_fcf_cagr", "implied_growth", "g_implied"),
+        ("implied_5y_fcf_cagr", "implied_revenue_cagr", "implied_fcf_cagr", "implied_growth", "g_implied"),
     )
     base_rate_prob = _first_present(
         val_sources,

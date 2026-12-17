@@ -112,6 +112,14 @@ TIER_3_ROOT_DOMAINS: frozenset[str] = frozenset(
         "marketbeat.com",
         "zacks.com",
         "benzinga.com",
+        "gelonghui.com",
+        "futunn.com",
+        "aastocks.com",
+        "etnet.com.hk",
+        "zhitongcaijing.com",
+        "jin10.com",
+        "cailianpress.com",
+        "yahoo.com",
     }
 )
 
@@ -138,6 +146,40 @@ _HIGH_ACTION_RATINGS: frozenset[str] = frozenset(
 )
 
 
+_GENERIC_PORTAL_PATHS: frozenset[str] = frozenset(
+    {
+        "",
+        "/",
+        "/index.html",
+        "/index.htm",
+        "/index.shtml",
+        "/home/default.aspx",
+        "/investors",
+        "/investors/",
+        "/about/investors",
+        "/about/investors/",
+        "/search/titlesearch.xhtml",
+        "/disclosure/listed/notice/index.html",
+        "/new/disclosure/stock",
+        "/assortment/stock/list/info/announcement/index.shtml",
+    }
+)
+
+
+def _is_generic_portal_url(path: str, query: str) -> bool:
+    norm_path = (path or "").strip().lower()
+    norm_query = (query or "").strip().lower()
+    if norm_path in _GENERIC_PORTAL_PATHS:
+        return True
+    if norm_path.endswith(("/index.html", "/index.shtml", "/default.aspx")) and not any(
+        k in norm_query for k in ("seq=", "announcementid=", "docid=", "rptid=")
+    ):
+        return True
+    return "/search/" in norm_path and not any(
+        k in norm_query for k in ("seq=", "announcementid=", "docid=")
+    )
+
+
 @dataclass(frozen=True)
 class SourceClassification:
     """Classification result for a single citation URL."""
@@ -146,6 +188,7 @@ class SourceClassification:
     domain: str
     tier: SourceAuthorityTier
     reason: str
+    is_generic_portal: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -153,6 +196,7 @@ class SourceClassification:
             "domain": self.domain,
             "tier": self.tier.value,
             "reason": self.reason,
+            "is_generic_portal": self.is_generic_portal,
         }
 
 
@@ -169,17 +213,21 @@ class SourceAuditResult:
     meets_primary_threshold: bool
     tier_3_urls: tuple[str, ...]
     classifications: tuple[SourceClassification, ...]
+    generic_portal_urls: tuple[str, ...] = ()
+    tier_1_specific_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "total_urls": self.total_urls,
             "tier_1_count": self.tier_1_count,
+            "tier_1_specific_count": self.tier_1_specific_count,
             "tier_2_count": self.tier_2_count,
             "tier_3_count": self.tier_3_count,
             "unknown_count": self.unknown_count,
             "min_tier_1_required": self.min_tier_1_required,
             "meets_primary_threshold": self.meets_primary_threshold,
             "tier_3_urls": list(self.tier_3_urls),
+            "generic_portal_urls": list(self.generic_portal_urls),
             "classifications": [c.to_dict() for c in self.classifications],
         }
 
@@ -206,6 +254,7 @@ def classify_source_url(url: str) -> SourceClassification:
     host = (parsed.hostname or "").strip().lower()
     host = host.removeprefix("www.")
     path = (parsed.path or "").strip().lower()
+    is_portal = _is_generic_portal_url(path, parsed.query or "")
 
     if not host:
         return SourceClassification(
@@ -222,6 +271,7 @@ def classify_source_url(url: str) -> SourceClassification:
             domain=host,
             tier=SourceAuthorityTier.TIER_1_PRIMARY,
             reason=f"Official exchange/regulator/statutory domain ({matched_t1})",
+            is_generic_portal=is_portal,
         )
 
     matched_t3 = _matches_domain(host, TIER_3_ROOT_DOMAINS)
@@ -249,6 +299,7 @@ def classify_source_url(url: str) -> SourceClassification:
             domain=host,
             tier=SourceAuthorityTier.TIER_1_PRIMARY,
             reason="Official company investor-relations subdomain",
+            is_generic_portal=is_portal,
         )
 
     if any(hint in path for hint in _IR_PATH_HINTS):
@@ -257,6 +308,7 @@ def classify_source_url(url: str) -> SourceClassification:
             domain=host,
             tier=SourceAuthorityTier.TIER_1_PRIMARY,
             reason="Official company investor-relations path",
+            is_generic_portal=is_portal,
         )
 
     if host.endswith((".gov", ".gov.cn", ".gov.hk")):
@@ -265,6 +317,7 @@ def classify_source_url(url: str) -> SourceClassification:
             domain=host,
             tier=SourceAuthorityTier.TIER_1_PRIMARY,
             reason="Official government domain",
+            is_generic_portal=is_portal,
         )
 
     return SourceClassification(
@@ -302,23 +355,35 @@ def audit_case_sources(
     """Audit a collection of citation URLs against institutional primary-source thresholds."""
     classifications = tuple(classify_source_url(u) for u in urls if str(u or "").strip())
     t1 = sum(1 for c in classifications if c.tier == SourceAuthorityTier.TIER_1_PRIMARY)
+    t1_specific = sum(
+        1
+        for c in classifications
+        if c.tier == SourceAuthorityTier.TIER_1_PRIMARY and not c.is_generic_portal
+    )
     t2 = sum(1 for c in classifications if c.tier == SourceAuthorityTier.TIER_2_SECONDARY)
     t3 = sum(1 for c in classifications if c.tier == SourceAuthorityTier.TIER_3_LOW_AUTHORITY)
     unk = sum(1 for c in classifications if c.tier == SourceAuthorityTier.UNKNOWN)
     t3_urls = tuple(c.url for c in classifications if c.tier == SourceAuthorityTier.TIER_3_LOW_AUTHORITY)
+    portal_urls = tuple(
+        c.url
+        for c in classifications
+        if c.tier == SourceAuthorityTier.TIER_1_PRIMARY and c.is_generic_portal
+    )
 
     norm_rating = str(action_rating or "").strip().upper()
     min_t1 = 2 if norm_rating in _HIGH_ACTION_RATINGS else (1 if classifications else 0)
-    meets_threshold = t1 >= min_t1
+    meets_threshold = t1_specific >= min_t1
 
     return SourceAuditResult(
         total_urls=len(classifications),
         tier_1_count=t1,
+        tier_1_specific_count=t1_specific,
         tier_2_count=t2,
         tier_3_count=t3,
         unknown_count=unk,
         min_tier_1_required=min_t1,
         meets_primary_threshold=meets_threshold,
         tier_3_urls=t3_urls,
+        generic_portal_urls=portal_urls,
         classifications=classifications,
     )

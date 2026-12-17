@@ -138,6 +138,17 @@ CYCLICAL_COMMODITY_KEYWORDS: tuple[str, ...] = (
     "化纤",
     "航运",
     "水泥",
+    "聚氨酯",
+    "化学原料",
+    "天然气",
+    "船舶",
+    "船舶制造",
+    "建材",
+    "玻璃",
+    "造纸",
+    "shipbuilding",
+    "homebuilder",
+    "homebuilding",
 )
 
 NON_CYCLICAL_EXCLUSION_KEYWORDS: tuple[str, ...] = (
@@ -552,9 +563,9 @@ def apply_historical_sanity_guardrail(
 
     return {
         "metric_name": metric_name,
-        "raw_target_price": raw_tp,
-        "current_price": curr_px,
-        "prudent_target_price": prudent_target_price,
+        "raw_target_price": round(raw_tp, 2),
+        "current_price": round(curr_px, 4),
+        "prudent_target_price": round(prudent_target_price, 2),
         "metric_per_share": mps,
         "implied_multiple": implied_multiple,
         "current_multiple": current_multiple,

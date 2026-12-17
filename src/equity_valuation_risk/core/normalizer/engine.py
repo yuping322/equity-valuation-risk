@@ -39,13 +39,22 @@ _CASH_RESTRICTION_FACT_TYPES = frozenset({
 _OFF_BALANCE_DEBT_FACT_TYPES = frozenset({
     "overdue_guarantee",
     "off_balance_debt",
+    "off_balance_guarantee",
 })
 _ASSET_HAIRCUT_FACT_TYPES = frozenset({
     "excess_aging_ar",
     "excess_ar_aging",
+    "ar_impairment_confirmed",
     "inventory_impairment_confirmed",
     "ar_inventory_haircut",
 })
+_NON_RECURRING_FACT_TYPES = frozenset({
+    "non_recurring_gain_confirmed",
+    "government_subsidy_non_recurring",
+    "asset_disposal_gain",
+    "non_recurring_item",
+})
+_P1_NORMALIZER_RULE_VERSION = "p1.normalizer.v1"
 
 
 def _is_official_filing(fact: dict[str, Any]) -> bool:
@@ -89,6 +98,89 @@ def _fact_rationale(fact: dict[str, Any]) -> str:
         if isinstance(val, str) and val.strip():
             return val.strip()
     return ""
+
+
+
+
+def _fact_already_provisioned(fact: dict[str, Any]) -> float:
+    for key in ("already_provisioned_amount", "provisioned_amount", "existing_provision"):
+        val = fact.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            num = float(val)
+            if math.isfinite(num):
+                return max(0.0, num)
+    return 0.0
+
+
+def _fact_net_unprovisioned_amount(fact: dict[str, Any]) -> float:
+    """Return uncovered loss amount = max(0, gross_amount - already_provisioned_amount)."""
+    return max(0.0, _fact_amount(fact) - _fact_already_provisioned(fact))
+
+
+def _deduplicate_official_facts(facts: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Deduplicate official facts by evidence_id or economic signature to prevent double deduction."""
+    seen_ids: set[str] = set()
+    seen_sigs: set[tuple[str, str, float, str, str]] = set()
+    unique: list[dict[str, Any]] = []
+    dropped = 0
+    for fact in facts:
+        ev_id = str(fact.get("evidence_id") or "").strip()
+        if ev_id:
+            if ev_id in seen_ids:
+                dropped += 1
+                continue
+            seen_ids.add(ev_id)
+        sig = (
+            _fact_type(fact),
+            str(fact.get("period_end") or "").strip(),
+            round(_fact_amount(fact), 2),
+            str(fact.get("locator") or "").strip(),
+            str(fact.get("source_url") or "").strip(),
+        )
+        if sig in seen_sigs:
+            dropped += 1
+            continue
+        seen_sigs.add(sig)
+        unique.append(fact)
+    return unique, dropped
+
+
+def _filter_latest_balance_sheet_facts(
+    facts: list[dict[str, Any]],
+    latest_period_end: str | None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Exclude balance-sheet facts whose explicit period_end is strictly older than latest_period_end."""
+    if not latest_period_end or not facts:
+        return facts, 0
+    kept: list[dict[str, Any]] = []
+    skipped = 0
+    for f in facts:
+        f_pe = str(f.get("period_end") or "").strip()
+        if f_pe and len(f_pe) >= 10 and f_pe[:10] < latest_period_end[:10]:
+            skipped += 1
+            continue
+        kept.append(f)
+    return kept, skipped
+
+
+def _extract_evidence_trace(facts: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """Extract deduplicated evidence_refs and evidence_locators for audit traceability."""
+    refs: list[str] = []
+    locators: list[str] = []
+    for fact in facts:
+        ev_id = str(fact.get("evidence_id") or "").strip()
+        src_url = str(fact.get("source_url") or "").strip()
+        ref = ev_id or src_url
+        if ref and ref not in refs:
+            refs.append(ref)
+        loc = str(fact.get("locator") or "").strip()
+        if not loc:
+            quote = str(fact.get("evidence_quote") or "").strip()
+            if quote:
+                loc = quote[:120]
+        if loc and loc not in locators:
+            locators.append(loc)
+    return refs, locators
 
 
 def _extract_official_facts(
@@ -464,9 +556,18 @@ def normalize_ledger(
         )
 
     # OVERRIDE-NOT-STACK RULE for official_filing cash restriction facts
-    official_cash_facts = _extract_official_facts(
+    latest_period_end, _ = _infer_period_end_and_basis(latest.report_period)
+    official_cash_facts_raw = _extract_official_facts(
         qualitative_facts, _CASH_RESTRICTION_FACT_TYPES, effective_as_of
     )
+    official_cash_facts_curr, cash_stale = _filter_latest_balance_sheet_facts(
+        official_cash_facts_raw, latest_period_end
+    )
+    if cash_stale:
+        notes.append(f"Skipped {cash_stale} stale cash restriction fact(s) older than {latest_period_end}.")
+    official_cash_facts, cash_dups = _deduplicate_official_facts(official_cash_facts_curr)
+    if cash_dups:
+        notes.append(f"Deduplicated {cash_dups} duplicate official cash restriction fact(s) to prevent double deduction.")
     if official_cash_facts:
         official_restricted = min(
             raw_cash, sum(_fact_amount(f) for f in official_cash_facts)
@@ -475,6 +576,7 @@ def normalize_ledger(
         fact_notes = "; ".join(
             _fact_rationale(f) or _fact_type(f) for f in official_cash_facts
         )
+        cash_refs, cash_locs = _extract_evidence_trace(official_cash_facts)
         adjustments.append(
             AdjustmentAuditEntry(
                 slot="cash_restriction",
@@ -488,6 +590,10 @@ def normalize_ledger(
                     f"{heuristic_cash_penalty:.2f}): {fact_notes}."
                 ),
                 overridden_heuristic=True,
+                evidence_refs=cash_refs,
+                evidence_locators=cash_locs,
+                rule_version=_P1_NORMALIZER_RULE_VERSION,
+                replaced_amount=heuristic_cash_penalty,
             )
         )
     else:
@@ -517,10 +623,19 @@ def normalize_ledger(
     lease_liabilities = max(0.0, latest.lease_liabilities)
     perpetual_bonds = max(0.0, latest.perpetual_bonds)
 
-    official_debt_facts = _extract_official_facts(
+    official_debt_raw = _extract_official_facts(
         qualitative_facts, _OFF_BALANCE_DEBT_FACT_TYPES, effective_as_of
     )
+    official_debt_curr, debt_stale = _filter_latest_balance_sheet_facts(
+        official_debt_raw, latest_period_end
+    )
+    if debt_stale:
+        notes.append(f"Skipped {debt_stale} stale off-balance debt fact(s) older than {latest_period_end}.")
+    official_debt_facts, debt_dups = _deduplicate_official_facts(official_debt_curr)
+    if debt_dups:
+        notes.append(f"Deduplicated {debt_dups} duplicate official off-balance debt fact(s) to prevent double counting.")
     verified_off_balance_guarantees = sum(_fact_amount(f) for f in official_debt_facts)
+    debt_refs, debt_locs = _extract_evidence_trace(official_debt_facts)
 
     debt_after_lease = reported_debt + lease_liabilities
     adjustments.append(
@@ -567,6 +682,9 @@ def normalize_ledger(
             source="official_filing" if official_debt_facts else "ledger",
             rationale=off_balance_rationale,
             overridden_heuristic=False,
+            evidence_refs=debt_refs,
+            evidence_locators=debt_locs,
+            rule_version=_P1_NORMALIZER_RULE_VERSION if official_debt_facts else "",
         )
     )
 
@@ -613,21 +731,76 @@ def normalize_ledger(
         )
     )
 
-    op_after_nr = op_after_fv - nr_strip_avg
-    adjustments.append(
-        AdjustmentAuditEntry(
-            slot="op_non_recurring_strip",
-            line_item="Clean Operating Profit",
-            raw_value=op_after_fv,
-            adjustment_amount=-nr_strip_avg,
-            clean_value=op_after_nr,
-            source="ledger",
-            rationale=(
-                f"Stripped non-recurring gains (subsidies/disposals) across {n_win} PIT period(s)."
-            ),
-            overridden_heuristic=False,
-        )
+    official_nr_raw = _extract_official_facts(
+        qualitative_facts, _NON_RECURRING_FACT_TYPES, effective_as_of
     )
+    official_nr_facts, nr_dups = _deduplicate_official_facts(official_nr_raw)
+    if nr_dups:
+        notes.append(f"Deduplicated {nr_dups} duplicate official non-recurring fact(s) to prevent double deduction.")
+    win_period_ends = [_infer_period_end_and_basis(p.report_period)[0] for p in window]
+    overrides_by_idx: dict[int, float] = {}
+    applied_nr_facts: list[dict[str, Any]] = []
+    for f in official_nr_facts:
+        f_pe = str(f.get("period_end") or "").strip()
+        if f_pe:
+            matched_idx: int | None = None
+            for i, w_pe in enumerate(win_period_ends):
+                if w_pe and (w_pe == f_pe or w_pe[:4] == f_pe[:4]):
+                    matched_idx = i
+                    break
+            if matched_idx is None:
+                notes.append(f"Skipped out-of-window official non-recurring fact for period_end={f_pe}.")
+                continue
+            target_idx = matched_idx
+        else:
+            target_idx = n_win - 1
+        overrides_by_idx[target_idx] = overrides_by_idx.get(target_idx, 0.0) + _fact_amount(f)
+        applied_nr_facts.append(f)
+
+    if applied_nr_facts:
+        eff_nr_strips = [
+            overrides_by_idx[i] if i in overrides_by_idx else nr_strips[i]
+            for i in range(n_win)
+        ]
+        nr_override_val = sum(eff_nr_strips) / n_win
+        op_after_nr = op_after_fv - nr_override_val
+        nr_refs, nr_locs = _extract_evidence_trace(applied_nr_facts)
+        nr_notes = "; ".join(_fact_rationale(f) or _fact_type(f) for f in applied_nr_facts)
+        adjustments.append(
+            AdjustmentAuditEntry(
+                slot="op_non_recurring_strip",
+                line_item="Clean Operating Profit",
+                raw_value=op_after_fv,
+                adjustment_amount=-nr_override_val,
+                clean_value=op_after_nr,
+                source="official_filing",
+                rationale=(
+                    f"Official filing non-recurring override (replaced ledger baseline {nr_strip_avg:.2f} "
+                    f"without stacking): {nr_notes}."
+                ),
+                overridden_heuristic=True,
+                evidence_refs=nr_refs,
+                evidence_locators=nr_locs,
+                rule_version=_P1_NORMALIZER_RULE_VERSION,
+                replaced_amount=nr_strip_avg,
+            )
+        )
+    else:
+        op_after_nr = op_after_fv - nr_strip_avg
+        adjustments.append(
+            AdjustmentAuditEntry(
+                slot="op_non_recurring_strip",
+                line_item="Clean Operating Profit",
+                raw_value=op_after_fv,
+                adjustment_amount=-nr_strip_avg,
+                clean_value=op_after_nr,
+                source="ledger",
+                rationale=(
+                    f"Stripped non-recurring gains (subsidies/disposals) across {n_win} PIT period(s)."
+                ),
+                overridden_heuristic=False,
+            )
+        )
 
     op_after_rd = op_after_nr - excess_rd_avg
     adjustments.append(
@@ -756,16 +929,31 @@ def normalize_ledger(
         )
     )
 
-    official_asset_facts = _extract_official_facts(
+    official_asset_raw = _extract_official_facts(
         qualitative_facts, _ASSET_HAIRCUT_FACT_TYPES, effective_as_of
     )
+    official_asset_curr, asset_stale = _filter_latest_balance_sheet_facts(
+        official_asset_raw, latest_period_end
+    )
+    if asset_stale:
+        notes.append(f"Skipped {asset_stale} stale AR/inventory impairment fact(s) older than {latest_period_end}.")
+    official_asset_facts, asset_dups = _deduplicate_official_facts(official_asset_curr)
+    if asset_dups:
+        notes.append(f"Deduplicated {asset_dups} duplicate official AR/inventory impairment fact(s).")
     latest_ar_shortfall = ar_shortfalls[-1]
+    asset_refs: list[str] = []
+    asset_locs: list[str] = []
+    asset_rule_ver = ""
+    asset_replaced: float | None = None
     if official_asset_facts:
-        asset_haircut = sum(_fact_amount(f) for f in official_asset_facts)
+        asset_haircut = sum(_fact_net_unprovisioned_amount(f) for f in official_asset_facts)
         asset_source = "official_filing"
         asset_override = True
+        asset_refs, asset_locs = _extract_evidence_trace(official_asset_facts)
+        asset_rule_ver = _P1_NORMALIZER_RULE_VERSION
+        asset_replaced = latest_ar_shortfall
         asset_rationale = (
-            "Official filing AR/inventory haircut (replaced heuristic): "
+            "Official filing uncovered AR/inventory impairment haircut (replaced heuristic): "
             + "; ".join(_fact_rationale(f) or _fact_type(f) for f in official_asset_facts)
         )
     elif latest_ar_shortfall > 0.0:
@@ -792,6 +980,10 @@ def normalize_ledger(
             source=asset_source,
             rationale=asset_rationale,
             overridden_heuristic=asset_override,
+            evidence_refs=asset_refs,
+            evidence_locators=asset_locs,
+            rule_version=asset_rule_ver,
+            replaced_amount=asset_replaced,
         )
     )
 

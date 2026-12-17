@@ -1261,10 +1261,8 @@ margin compression, earnings deceleration, or severe price drawdowns.
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
 
-from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
-from equity_valuation_risk.core.periods import PeriodObservation, derive_single_quarters
+from equity_valuation_risk.core.ledger import FinancialPeriod
 
 
 @dataclass(frozen=True)
@@ -1330,6 +1328,7 @@ def detect_quarterly_drift(
     gm_lookback_quarters: int = 12,
     decel_gap_threshold: float = 0.15,
     drawdown_threshold: float = 0.35,
+    margin_metric: str = "gross_margin",
 ) -> dict[str, Any]:
     """Evaluate single-quarter gross margin, profit deceleration vs YTD, and 52-week drawdown."""
     ordered = sorted(quarters, key=lambda q: q.period_end)
@@ -1356,20 +1355,23 @@ def detect_quarterly_drift(
             min_prior_gm = min(prior_gms)
             if latest_gm < min_prior_gm:
                 drop_bps = round((latest_gm - min_prior_gm) * 10000.0, 1)
+                is_opm = margin_metric == "operating_margin"
+                m_label = "operating margin" if is_opm else "gross margin"
                 alerts.append(
                     QuarterlyDriftAlert(
-                        code="SQ_GROSS_MARGIN_3Y_LOW",
+                        code="SQ_OPERATING_MARGIN_3Y_LOW" if is_opm else "SQ_GROSS_MARGIN_3Y_LOW",
                         severity="high",
-                        metric="single_quarter_gross_margin",
+                        metric="single_quarter_operating_margin" if is_opm else "single_quarter_gross_margin",
                         message=(
-                            f"Latest single-quarter ({latest.period_end}) gross margin "
+                            f"Latest single-quarter ({latest.period_end}) {m_label} "
                             f"({latest_gm * 100:.2f}%) hit a {len(gm_series)}-quarter low "
                             f"(prior min {min_prior_gm * 100:.2f}%, {drop_bps:+.1f} bps)."
                         ),
                         details={
                             "period_end": latest.period_end,
-                            "latest_gross_margin": round(latest_gm, 6),
-                            "prior_window_min_gross_margin": round(min_prior_gm, 6),
+                            "margin_metric": margin_metric,
+                            "latest_margin": round(latest_gm, 6),
+                            "prior_window_min_margin": round(min_prior_gm, 6),
                             "window_quarters": len(gm_series),
                         },
                     )
@@ -1438,7 +1440,10 @@ def detect_quarterly_drift(
     return {
         "latest_period": latest_period,
         "quarters_evaluated": len(ordered),
-        "latest_gross_margin": round(latest_gm, 6) if latest_gm is not None else None,
+        "coverage_status": "OK" if ordered else "NO_QUARTERLY_DATA",
+        "margin_metric": margin_metric,
+        "latest_gross_margin": round(latest_gm, 6) if (latest_gm is not None and margin_metric == "gross_margin") else None,
+        "latest_operating_margin": round(latest_gm, 6) if (latest_gm is not None and margin_metric == "operating_margin") else None,
         "latest_sq_net_income_yoy": round(latest_sq_ni_yoy, 4) if latest_sq_ni_yoy is not None else None,
         "ytd_net_income_yoy": round(ytd_net_income_yoy, 4) if ytd_net_income_yoy is not None else None,
         "drawdown_from_52w_high": round(drawdown_pct, 4) if drawdown_pct is not None else None,
@@ -1555,4 +1560,5 @@ def extract_quarterly_drift_from_ledger(
         ytd_net_income_yoy=ytd_ni_yoy,
         current_price=current_price,
         high_52w=high_52w,
+        margin_metric="operating_margin",
     )

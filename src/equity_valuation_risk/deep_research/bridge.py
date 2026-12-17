@@ -103,7 +103,15 @@ def _select_pit_periods(
         raise ValueError(
             f"No PIT-eligible financial periods found for {canonical.symbol} as of {eff_as_of}"
         )
-    annual_periods = [p for p in periods if str(p.report_period).endswith("-12-31")]
+    annual_periods = [
+        p for p in periods
+        if str(p.report_period).endswith("-12-31")
+        or (
+            int(getattr(p, "fiscal_year_end_month", 12) or 12) != 12
+            and len(str(p.report_period)) >= 7
+            and str(p.report_period)[5:7] == f"{int(getattr(p, 'fiscal_year_end_month', 12)):02d}"
+        )
+    ]
     return eff_as_of, periods, annual_periods
 
 
@@ -115,6 +123,7 @@ def _period_to_fqe_dict(period: FinancialPeriod) -> dict[str, Any]:
         + period.long_term_debt
         + period.bonds_payable
         + period.lease_liabilities
+        + max(0.0, period.perpetual_bonds)
     )
     return {
         "period": period.report_period,
@@ -132,6 +141,24 @@ def _period_to_fqe_dict(period: FinancialPeriod) -> dict[str, Any]:
         "equity": period.parent_equity,
         "total_assets": period.total_assets,
         "total_liabilities": period.total_liabilities,
+        "operating_profit": period.operating_profit,
+        "deducted_net_profit": period.deducted_net_profit,
+        "fair_value_change_gain": period.fair_value_change_gain,
+        "non_recurring_gain": period.non_recurring_gain,
+        "sbc_expense": period.sbc_expense,
+        "cash_dividend_paid": abs(period.cash_dividend_paid),
+        "accounts_payable": period.accounts_payable,
+        "notes_payable": period.notes_payable,
+        "restricted_cash": period.restricted_cash,
+        "clearing_client_deposits": period.clearing_client_deposits,
+        "perpetual_bonds": period.perpetual_bonds,
+        "diluted_shares": period.diluted_shares,
+        "asset_impairment_loss": period.asset_impairment_loss,
+        "credit_impairment_loss": period.credit_impairment_loss,
+        "top5_customer_ratio": period.top5_customer_ratio,
+        "top5_supplier_ratio": period.top5_supplier_ratio,
+        "minority_profit": period.minority_profit,
+        "period_type": period.period_type,
         "source": f"EVR CanonicalFinancialLedger (published {period.published_date or period.known_at})",
     }
 
@@ -163,6 +190,12 @@ def ledger_to_fqe_facts(
             if fy_ref.inventory > 0:
                 latest_interim_dict["inv_vs_fy_pct"] = round(
                     (lat_int.inventory - fy_ref.inventory) / fy_ref.inventory * 100.0, 2
+                )
+            fy_payables = (fy_ref.accounts_payable or 0.0) + (fy_ref.notes_payable or 0.0)
+            int_payables = (lat_int.accounts_payable or 0.0) + (lat_int.notes_payable or 0.0)
+            if fy_payables > 0:
+                latest_interim_dict["payables_vs_fy_pct"] = round(
+                    (int_payables - fy_payables) / fy_payables * 100.0, 2
                 )
             # Derive standalone single-quarter delta (Q1 standalone, Q2=H1-Q1, Q3=9M-H1)
             rp = str(lat_int.report_period)

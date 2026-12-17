@@ -721,9 +721,7 @@ def calc_dcf(
         if terminal_share < 0 or terminal_share > 1.0:
             issues.add_warning("Terminal value share is outside [0%, 100%]; check negative explicit-period FCF.")
         else:
-            coc = assumptions.get("cost_of_capital") or {}
-            rf_eff = safe_float(coc.get("risk_free_rate"), 0.03)
-            tv_thresh = 0.85 if (wacc < 0.075 or rf_eff < 0.025) else 0.75
+            tv_thresh = 0.85 if wacc < 0.075 else 0.75
             if terminal_share > tv_thresh:
                 issues.add_warning(f"Terminal value exceeds {int(tv_thresh * 100)}% of enterprise value.")
 
@@ -1124,7 +1122,7 @@ def compute_market_outputs(
     raw_target_price = None
     if target_equity_trading is not None and diluted_shares:
         raw_tp = target_equity_trading / diluted_shares
-        raw_target_price = raw_tp
+        raw_target_price = round(raw_tp, 2)
         if raw_tp < 0:
             issues.add_error("Weighted equity value is negative; target price floored at 0.0.")
             target_price = 0.0
@@ -1629,6 +1627,10 @@ def run_valuation(
         calc_reverse_dcf,
         calc_sensitivity_matrices,
     )
+    from equity_valuation_risk.valuation.core.model_router import (
+        apply_historical_sanity_guardrail,
+        resolve_valuation_route,
+    )
     from equity_valuation_risk.valuation.reporting.charts import (
         generate_football_field_chart,
         generate_sensitivity_heatmap,
@@ -1958,11 +1960,53 @@ def run_valuation(
                 f"diverge ({'; '.join(div_reasons)})."
             )
 
+    # v3.1.4: Resolve deterministic valuation model route (financial / cyclical / industrial)
+    valuation_route = resolve_valuation_route(meta)
+    valuation_route_dict = valuation_route.to_dict()
+    if (
+        valuation_route.primary_model == "mid_cycle_dcf"
+        and market_outputs.get("upside") is not None
+        and float(market_outputs["upside"]) > 0.30
+    ):
+        issues.add_warning(
+            f"CYCLICAL_MID_CYCLE_REQUIRED: 周期品分型（{valuation_route.primary_model}），"
+            "须采用中枢盈利（Mid-Cycle）与历史 PB/EV-EBITDA 锚点核验，严禁将景气顶部盈利线性外推为 DCF 目标价。"
+        )
+
     # Fix v10 (2): Historical anchor hard cross-check against blended target_price (> 1.8x mid_p50)
     blended_tp = market_outputs.get("target_price")
     hard_hist_warn = apply_target_vs_historical_cross_check(historical_anchor, blended_tp)
     if hard_hist_warn:
         issues.add_warning(hard_hist_warn)
+
+    # v3.1.4: Wire P90 historical sanity guardrail to compute prudent_target_price
+    historical_sanity_guardrail = None
+    if blended_tp is not None and current_price and isinstance(historical_anchor, dict):
+        anchor_metrics = historical_anchor.get("metrics") or {}
+        for m_name in ("PE", "PB", "PS", "EV_EBITDA"):
+            m_obj = anchor_metrics.get(m_name)
+            if isinstance(m_obj, dict) and m_obj.get("p90") and m_obj.get("implied_price_p90"):
+                p90_val = safe_float(m_obj.get("p90"))
+                p90_px = safe_float(m_obj.get("implied_price_p90"))
+                p50_val = safe_float(m_obj.get("p50"))
+                if p90_val and p90_val > 0 and p90_px and p90_px > 0:
+                    mps = p90_px / p90_val
+                    historical_sanity_guardrail = apply_historical_sanity_guardrail(
+                        float(blended_tp),
+                        float(current_price),
+                        hist_p50=p50_val,
+                        hist_p90=p90_val,
+                        metric_per_share=mps,
+                        metric_name=m_name,
+                    )
+                    market_outputs["prudent_target_price"] = historical_sanity_guardrail["prudent_target_price"]
+                    if historical_sanity_guardrail.get("prudent_upside_pct") is not None:
+                        market_outputs["prudent_upside"] = round(
+                            float(historical_sanity_guardrail["prudent_upside_pct"]), 4
+                        )
+                    if historical_sanity_guardrail.get("over_p90_warning") and historical_sanity_guardrail.get("warning_message"):
+                        issues.add_warning(f"PRUDENT_P90_CAP: {historical_sanity_guardrail['warning_message']}")
+                    break
 
     # Fix v10 (2a): Recent IPO / limited history guard when historical_anchor.avg_percentile is None and upside > +100%
     hist_avg_pct = historical_anchor.get("avg_percentile") if isinstance(historical_anchor, dict) else None
@@ -2142,6 +2186,8 @@ def run_valuation(
         "market_outputs": market_outputs,
         "reverse_dcf": reverse_dcf,
         "sensitivity": sensitivity,
+        "valuation_route": valuation_route_dict,
+        "historical_sanity_guardrail": historical_sanity_guardrail,
         "historical_anchor": historical_anchor,
         "qc_status": qc_status,
         "issues": {"errors": issues.errors, "warnings": issues.warnings, "info": issues.info},

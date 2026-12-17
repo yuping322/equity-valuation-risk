@@ -280,7 +280,7 @@ def plot_expectations_margin(
     implied_cagr = _safe_float(
         _first_present(
             val_sources,
-            ("implied_5y_fcf_cagr", "implied_fcf_cagr", "implied_growth", "g_implied"),
+            ("implied_5y_fcf_cagr", "implied_revenue_cagr", "implied_fcf_cagr", "implied_growth", "g_implied"),
         )
     )
     base_rate_prob = _safe_float(

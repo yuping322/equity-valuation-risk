@@ -100,6 +100,12 @@ class AccountingFootnoteFact:
     source_tier: SourceTier
     source_url: str
     evidence_quote: str
+    evidence_id: str = ""
+    locator: str = ""
+    content_hash: str = ""
+    period_end: str = ""
+    unit: str = "CNY"
+    already_provisioned_amount: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a plain dict safe for passing into core/ without agent_bridge imports."""
@@ -189,6 +195,12 @@ QUALITATIVE_FACT_BUNDLE_SCHEMA: dict[str, Any] = {
                     "source_tier": {"type": "string", "enum": _SOURCE_TIER_VALUES},
                     "source_url": {"type": "string", "minLength": 1},
                     "evidence_quote": {"type": "string", "minLength": 1},
+                    "evidence_id": {"type": "string"},
+                    "locator": {"type": "string"},
+                    "content_hash": {"type": "string"},
+                    "period_end": {"type": "string"},
+                    "unit": {"type": "string"},
+                    "already_provisioned_amount": {"type": "number", "minimum": 0.0},
                 },
             },
         },
@@ -378,6 +390,10 @@ def validate_fact_bundle(
         if strict_accounting_tier:
             validate_evidence_tier_for_action(tier, EvidenceAction.ACCOUNTING_ADJUSTMENT)
 
+        raw_prov = item.get("already_provisioned_amount", 0.0)
+        already_prov = _validate_finite_number(raw_prov, "already_provisioned_amount", ctx)
+        if already_prov < 0.0:
+            raise FactValidationError(f"{ctx}: already_provisioned_amount must be >= 0.")
         validated_accounting.append(
             AccountingFootnoteFact(
                 fact_type=fact_type,
@@ -387,6 +403,12 @@ def validate_fact_bundle(
                 source_tier=tier,
                 source_url=source_url,
                 evidence_quote=evidence_quote,
+                evidence_id=str(item.get("evidence_id") or "").strip(),
+                locator=str(item.get("locator") or "").strip(),
+                content_hash=str(item.get("content_hash") or "").strip(),
+                period_end=str(item.get("period_end") or "").strip(),
+                unit=str(item.get("unit") or "CNY").strip() or "CNY",
+                already_provisioned_amount=already_prov,
             )
         )
 

@@ -22,6 +22,46 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
+def _parse_iso_date(val: Any) -> Optional[Tuple[int, int, int]]:
+    if not val:
+        return None
+    s = str(val).strip()
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        try:
+            return (int(s[0:4]), int(s[5:7]), int(s[8:10]))
+        except ValueError:
+            return None
+    if len(s) == 4 and s.isdigit():
+        return (int(s), 12, 31)
+    if len(s) == 6 and s[:4].isdigit() and s[4:6].upper() in {"Q1", "Q2", "Q3", "Q4", "H1", "H2"}:
+        yr = int(s[:4])
+        tag = s[4:6].upper()
+        md = {"Q1": (3, 31), "Q2": (6, 30), "H1": (6, 30), "Q3": (9, 30), "Q4": (12, 31), "H2": (12, 31)}[tag]
+        return (yr, md[0], md[1])
+    return None
+
+
+def _days_between(older: Optional[Tuple[int, int, int]], newer: Optional[Tuple[int, int, int]]) -> Optional[int]:
+    if not older or not newer:
+        return None
+    from datetime import date as _date
+    try:
+        return (_date(*newer) - _date(*older)).days
+    except ValueError:
+        return None
+
+
+def _annualize_factor(period_str: str) -> Optional[float]:
+    s = str(period_str or "").strip().upper()
+    if s.endswith("-03-31") or s.endswith("Q1"):
+        return 4.0
+    if s.endswith("-06-30") or s.endswith("H1") or s.endswith("Q2"):
+        return 2.0
+    if s.endswith("-09-30") or s.endswith("Q3"):
+        return 4.0 / 3.0
+    return None
+
+
 def _safe_div(a: Optional[float], b: Optional[float]) -> Optional[float]:
     if a is None or b is None:
         return None
@@ -557,25 +597,57 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
                     possible_explanations=["季节性备货/回款节奏", "下游信用收紧或应收账款加速堆积"],
                 )
             )
-        # v10.7: Working-capital surge vs latest FY (AR or Inventory >= +35% YTD)
+        # v10.7 / v3.1.2: Working-capital surge vs latest FY (distinguish benign cash-rich deleveraging)
         ar_chg = interim.get("ar_vs_fy_pct")
         inv_chg = interim.get("inv_vs_fy_pct")
+        pay_chg = interim.get("payables_vs_fy_pct")
         wc_notes = []
         if isinstance(ar_chg, (int, float)) and ar_chg >= 35.0:
             wc_notes.append(f"应收账款较上年末增长 +{ar_chg:.1f}%")
         if isinstance(inv_chg, (int, float)) and inv_chg >= 35.0:
             wc_notes.append(f"存货较上年末增长 +{inv_chg:.1f}%")
         if wc_notes:
+            i_cash = interim.get("cash")
+            i_debt = interim.get("total_debt")
+            benign_wc = (
+                isinstance(inv_chg, (int, float)) and inv_chg <= 0.0
+                and isinstance(i_ocf, (int, float)) and isinstance(i_ni, (int, float))
+                and i_ni > 0 and i_ocf >= i_ni
+                and isinstance(i_cash, (int, float)) and isinstance(i_debt, (int, float))
+                and i_cash > i_debt
+            )
             flags.append(
                 RedFlag(
                     id=f"rf_interim_wc_surge_{i_per}",
-                    severity="medium",
+                    severity="low" if benign_wc else "medium",
                     category="working_capital",
-                    title="最新中报/季报应收或存货大幅攀升（营运资金与减值风险）",
-                    description=f"最新报告期 {i_per} 出现营运资金快速扩张（{'；'.join(wc_notes)}），需核查下游回款周期拉长及原材料降价周期下的存货跌价减值风险，避免单边解读为“主动备货”。",
+                    title=(
+                        "最新中报/季报良性营运资金变动（现金充裕且存货下降）"
+                        if benign_wc
+                        else "最新中报/季报应收或存货大幅攀升（营运资金与减值风险）"
+                    ),
+                    description=(
+                        f"最新报告期 {i_per} 出现应收扩张（{'；'.join(wc_notes)}），但存货同步下降且 OCF/NI ≥ 1.0、净现金充裕，属良性变动，仍建议核查回款节奏。"
+                        if benign_wc
+                        else f"最新报告期 {i_per} 出现营运资金快速扩张（{'；'.join(wc_notes)}），需核查下游回款周期拉长及原材料降价周期下的存货跌价减值风险，避免单边解读为“主动备货”。"
+                    ),
                     rule_id="fq_interim_003",
                     evidence_refs=[f"interim:{i_per}:working_capital"],
-                    possible_explanations=["订单旺季备货与交付错配", "信用放宽冲营收或高价原材料存货跌价风险"],
+                    possible_explanations=["现金充裕期主动压降票据或价格上涨" if benign_wc else "订单旺季备货与交付错配", "信用放宽冲营收或高价原材料存货跌价风险"],
+                )
+            )
+        # v3.1.2: Payables collapse + negative OCF spiral (e.g. Seres -31B payables & -14.5B OCF)
+        if isinstance(pay_chg, (int, float)) and pay_chg <= -25.0 and isinstance(i_ocf, (int, float)) and i_ocf < 0:
+            flags.append(
+                RedFlag(
+                    id=f"rf_interim_payables_spiral_{i_per}",
+                    severity="high",
+                    category="cash_flow",
+                    title="应付账款/票据剧烈收缩并抽干经营现金流（负向营运资金螺旋）",
+                    description=f"最新报告期 {i_per} 应付账款及票据较上年末收缩 {pay_chg:.1f}%，同步拖累经营现金流转负（{i_ocf:,.0f}），存在供应链信用收紧与现金失血风险。",
+                    rule_id="fq_interim_004",
+                    evidence_refs=[f"interim:{i_per}:accounts_payable", f"interim:{i_per}:operating_cash_flow"],
+                    possible_explanations=["销量下滑触发应付账期反噬", "供应商收紧信用账期"],
                 )
             )
 
@@ -607,10 +679,12 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     if len(periods) >= 3 and archetype != "FINANCIAL":
         prior_nis = [p.get("net_income") for p in periods[:-1] if isinstance(p.get("net_income"), (int, float)) and p.get("net_income") > 0]
         latest_ni = periods[-1].get("net_income")
+        cycle_triggered = False
         if prior_nis and isinstance(latest_ni, (int, float)) and latest_ni > 0:
             sorted_p = sorted(prior_nis)
             med_ni = sorted_p[len(sorted_p) // 2]
             if med_ni > 0 and (latest_ni / med_ni) >= 1.65:
+                cycle_triggered = True
                 flags.append(
                     RedFlag(
                         id=f"rf_peak_earnings_cycle_{periods[-1].get('period', '')}",
@@ -623,6 +697,333 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
                         possible_explanations=["大宗商品/周期景气顶部", "新产品放量或结构性盈利上台阶"],
                     )
                 )
+        # v3.1.2: Also check annualized interim net_income vs historical annual median
+        if not cycle_triggered and isinstance(interim, dict):
+            ann_mult = _annualize_factor(str(interim.get("period") or ""))
+            i_ni_val = interim.get("net_income")
+            all_fy_nis = [p.get("net_income") for p in periods if isinstance(p.get("net_income"), (int, float)) and p.get("net_income") > 0]
+            if ann_mult and isinstance(i_ni_val, (int, float)) and i_ni_val > 0 and all_fy_nis:
+                ann_ni = i_ni_val * ann_mult
+                sorted_all = sorted(all_fy_nis)
+                med_all = sorted_all[len(sorted_all) // 2]
+                if med_all > 0 and (ann_ni / med_all) >= 1.65:
+                    flags.append(
+                        RedFlag(
+                            id=f"rf_peak_earnings_cycle_{interim.get('period', 'interim')}",
+                            severity="medium",
+                            category="cyclicality",
+                            title="最新年化盈利显著高于历史中枢（周期高点/景气顶部风险）",
+                            description=f"最新期 {interim.get('period', '')} 年化净利润（{ann_ni:,.0f}）达到历史年度中位数（{med_all:,.0f}）的 {ann_ni/med_all:.2f} 倍，须防范周期景气极值外推。",
+                            rule_id="fq_cycle_001",
+                            evidence_refs=[f"interim:{interim.get('period', '')}:net_income"],
+                            possible_explanations=["大宗商品/周期景气极值剪刀差", "阶段性盈利脉冲不可持续"],
+                        )
+                    )
+
+    # v3.1.2 Guard 1: Stale financial snapshot (missing interim/quarterly data > 210 days)
+    as_of_dt = _parse_iso_date(payload.get("as_of_date"))
+    candidate_dates = []
+    if periods:
+        d = _parse_iso_date(periods[-1].get("period"))
+        if d:
+            candidate_dates.append((d, str(periods[-1].get("period"))))
+    if isinstance(interim, dict):
+        d = _parse_iso_date(interim.get("period"))
+        if d:
+            candidate_dates.append((d, str(interim.get("period"))))
+    if isinstance(single_q, dict):
+        d = _parse_iso_date(single_q.get("report_period") or single_q.get("period"))
+        if d:
+            candidate_dates.append((d, str(single_q.get("period"))))
+    if as_of_dt and candidate_dates:
+        newest_dt, newest_lbl = max(candidate_dates, key=lambda x: x[0])
+        lag_days = _days_between(newest_dt, as_of_dt)
+        if lag_days is not None and lag_days > 210:
+            flags.append(
+                RedFlag(
+                    id=f"rf_stale_financials_{newest_lbl}",
+                    severity="medium",
+                    category="data_freshness",
+                    title="财报快照滞后（缺失最新中报/季报，严禁高评级放行）",
+                    description=f"评估基准日 {payload.get('as_of_date')} 距最新财务期 {newest_lbl} 已滞后 {lag_days} 天（>210天），缺失最新中报/季报边际变化，存在基本面断崖未被捕获的风险。",
+                    rule_id="fq_stale_001",
+                    evidence_refs=[f"period:{newest_lbl}:staleness"],
+                    possible_explanations=["快照未同步最新中报或三季报", "港股/美股财报披露节奏差异"],
+                )
+            )
+
+    # Inspect latest active period (prefer interim when present for timely QoE checks)
+    active_p = interim if isinstance(interim, dict) else (periods[-1] if periods else {})
+    active_lbl = str(active_p.get("period") or latest_period)
+
+    # v3.1.2 Guard 2: SBC / FCF dilution guard (catches COIN 102.7% SBC/FCF)
+    if archetype != "FINANCIAL":
+        sbc_val = active_p.get("sbc_expense")
+        if sbc_val is None:
+            sbc_val = active_p.get("stock_based_compensation")
+        if sbc_val is None and periods:
+            sbc_val = periods[-1].get("sbc_expense") or periods[-1].get("stock_based_compensation")
+        act_ocf = active_p.get("operating_cash_flow")
+        act_capex = active_p.get("capex") or 0.0
+        act_fcf = (act_ocf - abs(act_capex)) if isinstance(act_ocf, (int, float)) else None
+        if isinstance(sbc_val, (int, float)) and sbc_val > 0 and act_fcf is not None:
+            if act_fcf <= 0 or (sbc_val / act_fcf) >= 0.50:
+                ratio_txt = "FCF≤0" if act_fcf <= 0 else f"{sbc_val / act_fcf * 100:.1f}%"
+                flags.append(
+                    RedFlag(
+                        id=f"rf_sbc_dilution_{active_lbl}",
+                        severity="high",
+                        category="earnings_quality",
+                        title="股权激励严重吞噬自由现金流（SBC/FCF ≥ 50%）",
+                        description=f"报告期 {active_lbl} 股权激励费用 {sbc_val:,.0f}，占自由现金流比例高达 {ratio_txt}，扣除 SBC 后真实股东自由现金流严重恶化。",
+                        rule_id="fq_sbc_001",
+                        evidence_refs=[f"period:{active_lbl}:sbc_expense"],
+                        possible_explanations=["高稀释科技/加密平台激励结构", "周期下行期现金流缩水导致SBC占比失控"],
+                    )
+                )
+            elif (sbc_val / act_fcf) >= 0.25:
+                flags.append(
+                    RedFlag(
+                        id=f"rf_sbc_dilution_{active_lbl}",
+                        severity="medium",
+                        category="earnings_quality",
+                        title="股权激励占自由现金流偏高（SBC/FCF 25%–50%）",
+                        description=f"报告期 {active_lbl} 股权激励费用占自由现金流 {sbc_val / act_fcf * 100:.1f}%，估值须按扣除 SBC 后的真实 FCF 折算。",
+                        rule_id="fq_sbc_001",
+                        evidence_refs=[f"period:{active_lbl}:sbc_expense"],
+                        possible_explanations=["SaaS/成长型企业常态股权激励"],
+                    )
+                )
+
+    # v3.1.2 Guard 3: Core operating / deducted profit vs GAAP NI illusion (COIN, Seres, CM Port)
+    if archetype != "FINANCIAL":
+        check_slices = [(active_lbl, active_p)]
+        if isinstance(single_q, dict):
+            check_slices.append((str(single_q.get("period") or "single_q"), single_q))
+        qoe_flagged = False
+        for sl_lbl, sl in check_slices:
+            if qoe_flagged:
+                break
+            sl_ni = sl.get("net_income")
+            if not isinstance(sl_ni, (int, float)) or sl_ni <= 0:
+                continue
+            sl_op = sl.get("operating_profit")
+            sl_ded = sl.get("deducted_net_profit")
+            sl_fv = sl.get("fair_value_change_gain")
+            sl_nr = sl.get("non_recurring_gain")
+            sl_assoc = sl.get("associate_profit")
+            if (isinstance(sl_op, (int, float)) and sl_op < 0) or (isinstance(sl_ded, (int, float)) and sl_ded < 0):
+                qoe_flagged = True
+                flags.append(
+                    RedFlag(
+                        id=f"rf_qoe_core_loss_{sl_lbl}",
+                        severity="high",
+                        category="earnings_quality",
+                        title="主业亏损但表观盈利（非经常项或公允价值重估粉饰）",
+                        description=f"报告期 {sl_lbl} 表观归母净利润为正（{sl_ni:,.0f}），但核心营业利润或扣非净利润为负，盈利完全依赖一次性处置或公允价值重估。",
+                        rule_id="fq_qoe_001",
+                        evidence_refs=[f"period:{sl_lbl}:operating_profit"],
+                        possible_explanations=["加密/金融资产公允价值重估收益", "处置子公司一次性投资收益"],
+                    )
+                )
+            elif (
+                (isinstance(sl_fv, (int, float)) and sl_fv / sl_ni >= 0.50)
+                or (isinstance(sl_nr, (int, float)) and sl_nr / sl_ni >= 0.50)
+                or (isinstance(sl_assoc, (int, float)) and sl_assoc / sl_ni >= 0.60)
+            ):
+                qoe_flagged = True
+                flags.append(
+                    RedFlag(
+                        id=f"rf_qoe_noncore_heavy_{sl_lbl}",
+                        severity="medium",
+                        category="earnings_quality",
+                        title="盈利高度依赖非经常项、公允价值重估或非并表联营利润",
+                        description=f"报告期 {sl_lbl} 超过半数表观净利润来自非主业重估、非经常性收益或非并表联营企业，需按实收现金分红与扣非口径折价重估。",
+                        rule_id="fq_qoe_001",
+                        evidence_refs=[f"period:{sl_lbl}:non_recurring_gain"],
+                        possible_explanations=["参股联营企业（如港口/金融）权益法利润占比高", "阶段性非经常性损益波动"],
+                    )
+                )
+
+    # v3.1.2/3.1.3 Guard 4: Short-term debt maturity wall using unrestricted usable cash
+    if archetype != "FINANCIAL":
+        td_val = active_p.get("total_debt") if active_p.get("total_debt") is not None else total_debt
+        sd_val = active_p.get("short_term_debt") if active_p.get("short_term_debt") is not None else st_debt
+        raw_ca = active_p.get("cash") if active_p.get("cash") is not None else cash
+        restr_ca = active_p.get("restricted_cash") or 0.0
+        client_dep = active_p.get("clearing_client_deposits") or 0.0
+        ca_val = (
+            max(0.0, float(raw_ca) - max(0.0, float(restr_ca)) - max(0.0, float(client_dep)))
+            if isinstance(raw_ca, (int, float))
+            else None
+        )
+        cr_val = active_p.get("current_ratio")
+        if (
+            isinstance(td_val, (int, float)) and td_val > 0
+            and isinstance(sd_val, (int, float)) and (sd_val / td_val) >= 0.65
+            and isinstance(ca_val, (int, float)) and ca_val < sd_val
+        ):
+            severe_wall = (ca_val < 0.60 * sd_val) and (isinstance(cr_val, (int, float)) and cr_val < 1.0)
+            flags.append(
+                RedFlag(
+                    id=f"rf_st_debt_wall_{active_lbl}",
+                    severity="high" if severe_wall else "medium",
+                    category="balance_sheet",
+                    title="短期债务集中到期（1年内到期债务占比 ≥ 65% 且非受限现金不足覆盖）",
+                    description=f"报告期 {active_lbl} 短期有息债占比达 {sd_val / td_val * 100:.1f}%，扣除受限资金及客户备付金后可用现金无法覆盖短债，存在再融资与利率重定价风险。",
+                    rule_id="fq_debt_002",
+                    evidence_refs=[f"period:{active_lbl}:short_term_debt"],
+                    possible_explanations=["集团债务期限结构短化", "依赖银行授信滚续到期债务"],
+                )
+            )
+
+    # v3.1.2/3.1.3 Guard 5: Debt-funded dividend deficit using unrestricted usable cash
+    if archetype != "FINANCIAL":
+        div_val = active_p.get("cash_dividend_paid")
+        if div_val is None and periods:
+            div_val = periods[-1].get("cash_dividend_paid")
+        act_ocf2 = active_p.get("operating_cash_flow")
+        act_capex2 = active_p.get("capex") or 0.0
+        act_fcf2 = (act_ocf2 - abs(act_capex2)) if isinstance(act_ocf2, (int, float)) else fcf
+        raw_ca2 = active_p.get("cash")
+        restr_ca2 = active_p.get("restricted_cash") or 0.0
+        client_dep2 = active_p.get("clearing_client_deposits") or 0.0
+        usable_ca2 = (
+            max(0.0, float(raw_ca2) - max(0.0, float(restr_ca2)) - max(0.0, float(client_dep2)))
+            if isinstance(raw_ca2, (int, float))
+            else None
+        )
+        act_nd = (
+            (active_p.get("total_debt") or 0.0) - usable_ca2
+            if active_p.get("total_debt") is not None and usable_ca2 is not None
+            else net_debt
+        )
+        if (
+            isinstance(div_val, (int, float)) and div_val > 0
+            and isinstance(act_nd, (int, float)) and act_nd > 0
+            and isinstance(act_fcf2, (int, float)) and act_fcf2 < div_val
+        ):
+            severe_div = act_fcf2 <= 0 or (act_nd / max(act_fcf2, 1.0)) > 4.0
+            flags.append(
+                RedFlag(
+                    id=f"rf_div_fcf_deficit_{active_lbl}",
+                    severity="high" if severe_div else "medium",
+                    category="capital_allocation",
+                    title="自由现金流无法覆盖现金分红（高杠杆耗现/借债分红风险）",
+                    description=f"报告期 {active_lbl} 现金分红 {div_val:,.0f} 高于同期自由现金流 {act_fcf2:,.0f}，且存在净债务 {act_nd:,.0f}，高股息可持续性存疑。",
+                    rule_id="fq_div_001",
+                    evidence_refs=[f"period:{active_lbl}:cash_dividend_paid"],
+                    possible_explanations=["专利悬崖或资本开支高峰期维持名义分红", "依靠资产处置或发债维持派息"],
+                )
+            )
+
+    # v3.1.2 Guard 6: Financial / Insurance OCI divergence & thin capital/solvency
+    if archetype == "FINANCIAL":
+        comp_inc = active_p.get("comprehensive_income")
+        fin_ni = active_p.get("net_income")
+        if isinstance(comp_inc, (int, float)) and isinstance(fin_ni, (int, float)) and fin_ni > 0 and comp_inc < 0:
+            flags.append(
+                RedFlag(
+                    id=f"rf_fin_oci_divergence_{active_lbl}",
+                    severity="high",
+                    category="earnings_quality",
+                    title="金融/险企净利润与综合收益严重背离（净资产侵蚀风险）",
+                    description=f"报告期 {active_lbl} 归母净利润为正（{fin_ni:,.0f}），但归母综合收益总额为负（{comp_inc:,.0f}），OCI 浮亏正在侵蚀净资产与内含价值。",
+                    rule_id="fq_fin_001",
+                    evidence_refs=[f"period:{active_lbl}:comprehensive_income"],
+                    possible_explanations=["权益/债券公允价值大额浮亏计入OCI", "通过兑现浮盈粉饰利润表"],
+                )
+            )
+        cet1 = active_p.get("cet1_ratio")
+        solv = active_p.get("comprehensive_solvency_ratio")
+        if (isinstance(cet1, (int, float)) and cet1 < 0.085) or (isinstance(solv, (int, float)) and solv < 1.65):
+            flags.append(
+                RedFlag(
+                    id=f"rf_fin_thin_capital_{active_lbl}",
+                    severity="medium",
+                    category="balance_sheet",
+                    title="金融/险企核心资本或偿付能力安全垫偏薄",
+                    description=f"报告期 {active_lbl} 核心一级资本充足率或综合偿付能力偏低，存在外源补血稀释或业务扩张受限风险。",
+                    rule_id="fq_fin_002",
+                    evidence_refs=[f"period:{active_lbl}:capital_adequacy"],
+                    possible_explanations=["风险加权资产扩张快于内生留存", "利率下行压低寿险偿付能力"],
+                )
+            )
+
+    # v3.1.3 Guard 7: Equity dilution surge (e.g. EQT all-stock M&A ~27% dilution, heavy SBC share expansion)
+    sh_curr = active_p.get("diluted_shares")
+    sh_prev = None
+    if isinstance(sh_curr, (int, float)) and sh_curr > 0:
+        if isinstance(interim, dict) and periods:
+            sh_prev = periods[-1].get("diluted_shares")
+        elif len(periods) >= 2:
+            sh_prev = periods[-2].get("diluted_shares")
+    if isinstance(sh_curr, (int, float)) and isinstance(sh_prev, (int, float)) and sh_prev > 0:
+        dil_pct = (sh_curr - sh_prev) / sh_prev
+        if dil_pct >= 0.10:
+            flags.append(
+                RedFlag(
+                    id=f"rf_equity_dilution_{active_lbl}",
+                    severity="high" if dil_pct >= 0.20 else "medium",
+                    category="capital_allocation",
+                    title="股本显著扩张/摊薄风险（稀释股本增幅 ≥ 10%）",
+                    description=f"报告期 {active_lbl} 稀释股本较上期扩张 {dil_pct * 100:.1f}%，每股内在价值与盈利存在显著摊薄风险。",
+                    rule_id="fq_dil_001",
+                    evidence_refs=[f"period:{active_lbl}:diluted_shares"],
+                    possible_explanations=["全股并购换股摊薄", "大规模股权激励行权或增发配股"],
+                )
+            )
+
+    # v3.1.3 Guard 8: Material asset / credit impairment shock (e.g. PFE Seagen impairment, TTE Q3 impairment)
+    if archetype != "FINANCIAL":
+        imp_asset = abs(active_p.get("asset_impairment_loss") or 0.0)
+        imp_credit = abs(active_p.get("credit_impairment_loss") or 0.0)
+        total_imp = imp_asset + imp_credit
+        act_ni_imp = active_p.get("net_income")
+        act_op_imp = active_p.get("operating_profit")
+        act_eq_imp = active_p.get("equity") if active_p.get("equity") is not None else equity
+        profit_base = max(
+            abs(act_op_imp) if isinstance(act_op_imp, (int, float)) else 0.0,
+            abs(act_ni_imp) if isinstance(act_ni_imp, (int, float)) else 0.0,
+        )
+        imp_vs_profit = (total_imp / profit_base) if profit_base > 0 else 0.0
+        imp_vs_eq = (total_imp / act_eq_imp) if isinstance(act_eq_imp, (int, float)) and act_eq_imp > 0 else 0.0
+        if total_imp > 0 and (imp_vs_profit >= 0.30 or imp_vs_eq >= 0.05):
+            severe_imp = imp_vs_profit >= 0.50 or imp_vs_eq >= 0.10
+            flags.append(
+                RedFlag(
+                    id=f"rf_material_impairment_{active_lbl}",
+                    severity="high" if severe_imp else "medium",
+                    category="earnings_quality",
+                    title="大额资产或信用减值冲击（历史并购/存货/应收质量承压）",
+                    description=f"报告期 {active_lbl} 资产与信用减值合计 {total_imp:,.0f}（占盈利基数 {imp_vs_profit * 100:.1f}%、占净资产 {imp_vs_eq * 100:.1f}%），反映并购商誉、存货或应收资产质量承压。",
+                    rule_id="fq_imp_001",
+                    evidence_refs=[f"period:{active_lbl}:asset_impairment_loss"],
+                    possible_explanations=["并购管线或资产大额减值", "原材料跌价引发存货减值或客户信用恶化"],
+                )
+            )
+
+    # v3.1.3 Guard 9: Extreme customer / supplier concentration (e.g. Seres top supplier >70%)
+    top5_cust = active_p.get("top5_customer_ratio")
+    top5_supp = active_p.get("top5_supplier_ratio")
+    if (isinstance(top5_cust, (int, float)) and top5_cust >= 0.70) or (isinstance(top5_supp, (int, float)) and top5_supp >= 0.70):
+        max_conc = max(
+            float(top5_cust) if isinstance(top5_cust, (int, float)) else 0.0,
+            float(top5_supp) if isinstance(top5_supp, (int, float)) else 0.0,
+        )
+        flags.append(
+            RedFlag(
+                id=f"rf_counterparty_concentration_{active_lbl}",
+                severity="high" if max_conc >= 0.85 else "medium",
+                category="governance",
+                title="前五大客户或供应商极度集中（占比 ≥ 70%）",
+                description=f"报告期 {active_lbl} 前五大客户/供应商集中度最高达 {max_conc * 100:.1f}%，存在议价权失衡、关联采购依赖或单一主体断供风险。",
+                rule_id="fq_conc_001",
+                evidence_refs=[f"period:{active_lbl}:concentration"],
+                possible_explanations=["高度依赖单一生态合作伙伴或大客户", "垂直行业头部客户天然集中"],
+            )
+        )
+
     return flags
 
 
@@ -830,10 +1231,30 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
         0.25 * earnings_score + 0.20 * accrual_score + 0.25 * cash_score + 0.20 * bs_score + 0.10 * gov_score - penalty,
         0.0, 1.0,
     )
-    # Structural caps for insolvency, dual-negative loss, or severe tunneling
+    # Structural caps for insolvency, dual-negative loss, stale snapshots, SBC/QoE/Financial defects
     if (equity is not None and equity <= 0) or (ni is not None and ni <= 0 and ocf is not None and ocf <= 0):
         overall = min(overall, 0.40)
-    elif (ni is not None and ni <= 0) or (other_ar_to_assets is not None and other_ar_to_assets > 0.15):
+    if "fq_interim_004" in rf_rule_ids:
+        overall = min(overall, 0.48)
+    if any(r.rule_id in {"fq_qoe_001", "fq_fin_001"} and r.severity == "high" for r in red_flags):
+        overall = min(overall, 0.55)
+    if any(r.rule_id == "fq_sbc_001" and r.severity == "high" for r in red_flags):
+        cash_score = min(cash_score, 0.40)
+        overall = min(overall, 0.58)
+    if any(r.rule_id == "fq_imp_001" and r.severity == "high" for r in red_flags):
+        overall = min(overall, 0.60)
+    if any(r.rule_id == "fq_dil_001" and r.severity == "high" for r in red_flags):
+        overall = min(overall, 0.62)
+    if "fq_stale_001" in rf_rule_ids:
+        overall = min(overall, 0.74)
+    if archetype == "FINANCIAL":
+        has_fin_metrics = any(
+            (payload.get("latest_interim_period") or latest).get(k) is not None
+            for k in ("cet1_ratio", "comprehensive_solvency_ratio", "comprehensive_income")
+        )
+        if not has_fin_metrics:
+            overall = min(overall, 0.74)
+    if (ni is not None and ni <= 0) or (other_ar_to_assets is not None and other_ar_to_assets > 0.15):
         overall = min(overall, 0.60)
 
     return {

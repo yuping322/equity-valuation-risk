@@ -21,6 +21,11 @@ from .monitoring import (
     ThesisRecord,
     evaluate_thesis_indicator,
 )
+from .review import (
+    LockedForecastComparison,
+    generate_review_checklist,
+    render_one_page_summary_zh,
+)
 from .snapshot import (
     SCHEMA_VERSION,
     ResearchRequest,
@@ -35,6 +40,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "DataGap",
     "IndicatorObservation",
+    "LockedForecastComparison",
     "ModuleStatus",
     "ObservationOutcome",
     "ProcessEventResult",
@@ -50,8 +56,10 @@ __all__ = [
     "compute_input_digest",
     "compute_run_key",
     "evaluate_thesis_indicator",
+    "generate_review_checklist",
     "load_research_rules",
     "make_event_key",
+    "render_one_page_summary_zh",
     "validate_data_gap",
     "write_snapshot_atomic",
 ]

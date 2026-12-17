@@ -13,14 +13,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from equity_valuation_risk.core.capital_allocation import (
+    AnnualCapitalFlowPoint,
+    CommitmentObservation,
+    ManagementCommitment,
+)
 from equity_valuation_risk.core.ledger import CanonicalFinancialLedger
 from equity_valuation_risk.core.pipeline import evaluate_ledger
+from equity_valuation_risk.core.quality import evaluate_quality_and_capital_allocation
 from equity_valuation_risk.presentation.markdown_report import render_verdict_markdown
 from equity_valuation_risk.research.gaps import (
     DataGap,
@@ -188,7 +196,14 @@ def _compute_snapshot_changes(
         return {"initial_archive": True, "deltas": {}}
 
     def _num_delta(curr: Any, prev: Any) -> dict[str, Any]:
-        if isinstance(curr, (int, float)) and isinstance(prev, (int, float)):
+        if (
+            isinstance(curr, (int, float))
+            and isinstance(prev, (int, float))
+            and not isinstance(curr, bool)
+            and not isinstance(prev, bool)
+            and math.isfinite(curr)
+            and math.isfinite(prev)
+        ):
             return {"previous": prev, "current": curr, "delta": curr - prev}
         return {"previous": prev, "current": curr, "delta": None}
 
@@ -323,6 +338,13 @@ def build_research_snapshot(
     event_key: str | None = None,
     status: str | None = None,
     investigations: list[dict[str, Any]] | None = None,
+    capital_flow_points: Sequence[AnnualCapitalFlowPoint] | None = None,
+    commitments: Sequence[ManagementCommitment] | None = None,
+    commitment_observations: Sequence[CommitmentObservation] = (),
+    forecast_bundle: dict[str, Any] | None = None,
+    valuation_attribution: dict[str, Any] | None = None,
+    stress_test_results: Sequence[dict[str, Any]] | None = None,
+    thesis_evaluations: Sequence[dict[str, Any]] | None = None,
 ) -> ResearchSnapshot:
     """Build a complete, deterministic ``ResearchSnapshot`` wrapping ``evaluate_ledger``."""
     prev_verdict: dict[str, Any] | None = None
@@ -340,18 +362,90 @@ def build_research_snapshot(
         if isinstance(prev_wacc, (int, float)) and prev_wacc > 0.0:
             eff_fixed_wacc = float(prev_wacc)
 
+    canonical_ledger = (
+        ledger if isinstance(ledger, CanonicalFinancialLedger) else CanonicalFinancialLedger.from_dict(ledger)
+    )
     verdict = evaluate_ledger(
-        ledger,
+        canonical_ledger,
         qualitative_facts=qualitative_facts,
         decision_at=request.decision_at,
         fixed_wacc=eff_fixed_wacc,
     )
     verdict_dict = verdict.to_dict()
-    input_digest = compute_input_digest(ledger, qualitative_facts)
+    input_digest = compute_input_digest(canonical_ledger, qualitative_facts)
     run_key = compute_run_key(request, input_digest, event_key=event_key)
 
     eff_status = status or ("preliminary" if request.mode == "preliminary" else "official")
     modules, gaps, warnings = _build_module_results(verdict_dict, request.model_version)
+
+    # P2: Business Quality & Capital Allocation module
+    quality_report = evaluate_quality_and_capital_allocation(
+        canonical_ledger,
+        verdict.normalized,
+        decision_at=request.decision_at,
+        capital_flow_points=capital_flow_points,
+        commitments=commitments,
+        commitment_observations=commitment_observations,
+    )
+    if not quality_report.applicable:
+        q_status = ModuleStatus.NOT_APPLICABLE
+    elif quality_report.blocked_metrics:
+        q_status = ModuleStatus.PARTIAL
+    else:
+        q_status = ModuleStatus.OK
+    modules["quality_and_capital_allocation"] = ResearchModuleResult(
+        module="quality_and_capital_allocation",
+        status=q_status,
+        metrics=quality_report.to_dict(),
+        warnings=quality_report.warnings,
+        model_version=request.model_version,
+    ).to_dict()
+
+    if forecast_bundle is not None:
+        sc_map = forecast_bundle.get("scenarios", {})
+        sc_statuses = [
+            str(v.get("status", "ok")) for v in sc_map.values() if isinstance(v, dict)
+        ] if isinstance(sc_map, dict) else []
+        if sc_statuses and all(s == "not_applicable" for s in sc_statuses):
+            fc_status = ModuleStatus.NOT_APPLICABLE
+        elif sc_statuses and all(s == "blocked" for s in sc_statuses):
+            fc_status = ModuleStatus.BLOCKED
+        elif any(s in {"blocked", "partial", "not_applicable"} for s in sc_statuses):
+            fc_status = ModuleStatus.PARTIAL
+        else:
+            fc_status = ModuleStatus.OK
+        modules["forecast"] = ResearchModuleResult(
+            module="forecast",
+            status=fc_status,
+            metrics=dict(forecast_bundle),
+            model_version=request.model_version,
+        ).to_dict()
+    if valuation_attribution is not None:
+        attr_status = (
+            ModuleStatus.PARTIAL
+            if valuation_attribution.get("auto_publish_paused")
+            else ModuleStatus.OK
+        )
+        modules["valuation_attribution"] = ResearchModuleResult(
+            module="valuation_attribution",
+            status=attr_status,
+            metrics=dict(valuation_attribution),
+            model_version=request.model_version,
+        ).to_dict()
+    if stress_test_results is not None:
+        modules["stress_tests"] = ResearchModuleResult(
+            module="stress_tests",
+            status=ModuleStatus.OK,
+            metrics={"outcomes": [dict(x) for x in stress_test_results]},
+            model_version=request.model_version,
+        ).to_dict()
+    if thesis_evaluations is not None:
+        modules["thesis_monitoring"] = ResearchModuleResult(
+            module="thesis_monitoring",
+            status=ModuleStatus.OK,
+            metrics={"evaluations": [dict(x) for x in thesis_evaluations]},
+            model_version=request.model_version,
+        ).to_dict()
     if eff_status == "preliminary":
         warnings.append("Preliminary snapshot: does not overwrite latest official research baseline.")
 

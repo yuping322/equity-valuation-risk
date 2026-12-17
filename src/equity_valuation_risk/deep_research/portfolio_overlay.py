@@ -109,6 +109,12 @@ _INDUSTRIAL_METALS_KEYWORDS = (
     "锂",
     "黄金",
     "稀土",
+    "基础化工",
+    "化学原料",
+    "聚氨酯",
+    "化肥",
+    "建材",
+    "化工",
 )
 
 _RATE_FIN_UTILITY_KEYWORDS = (
@@ -143,8 +149,13 @@ _RATE_FIN_UTILITY_KEYWORDS = (
     "水电",
     "核电",
     "电信",
+    "电讯",
+    "通讯服务",
+    "通信",
+    "铁塔",
     "运营商",
     "交运",
+    "工用运输",
     "港口",
     "高速",
     "基建",
@@ -202,6 +213,9 @@ _AI_SEMI_KEYWORDS = (
     "数据中心",
     "人工智能",
     "云计算",
+    "信息技术",
+    "资讯科技",
+    "电子元件",
 )
 
 _GLOBAL_CONSUMER_KEYWORDS = (
@@ -232,6 +246,10 @@ _GLOBAL_CONSUMER_KEYWORDS = (
     "食品",
     "饮料",
     "家电",
+    "家庭电器",
+    "家庭用品",
+    "媒体及娱乐",
+    "啤酒",
     "汽车",
     "电商",
     "纺织",
@@ -297,6 +315,9 @@ _LONG_DURATION_GROWTH_KEYWORDS = (
     "新能源",
     "光伏",
     "电池",
+    "储能",
+    "电气设备",
+    "电源设备",
     "机器人",
     "成长",
 )
@@ -316,18 +337,58 @@ def _contains_any(haystack: str, keywords: tuple[str, ...]) -> bool:
     return False
 
 
+_TICKER_MACRO_FALLBACK: dict[str, tuple[str, ...]] = {
+    "EQT": (MACRO_OIL_GAS,),
+    "TTE": (MACRO_OIL_GAS,),
+    "E": (MACRO_OIL_GAS,),
+    "COP": (MACRO_OIL_GAS,),
+    "SHEL": (MACRO_OIL_GAS,),
+    "CNQ": (MACRO_OIL_GAS,),
+    "XOM": (MACRO_OIL_GAS,),
+    "CVX": (MACRO_OIL_GAS,),
+    "KGC": (MACRO_INDUSTRIAL_METALS,),
+    "NEM": (MACRO_INDUSTRIAL_METALS,),
+    "FCX": (MACRO_INDUSTRIAL_METALS,),
+    "00728": (MACRO_CN_RATES_SOE,),
+    "00941": (MACRO_CN_RATES_SOE,),
+    "600050": (MACRO_CN_RATES_SOE,),
+    "DHI": (MACRO_GLOBAL_CONSUMER,),
+    "RYAAY": (MACRO_GLOBAL_CONSUMER,),
+    "ADBE": (MACRO_LONG_DURATION_GROWTH,),
+    "COIN": (MACRO_LONG_DURATION_GROWTH,),
+    "NTES": (MACRO_LONG_DURATION_GROWTH,),
+    "PFE": (MACRO_LONG_DURATION_GROWTH,),
+    "06936": (MACRO_GEOPOLITICS_TARIFF,),
+    "00144": (MACRO_GEOPOLITICS_TARIFF,),
+    "AMRZ": (MACRO_INDUSTRIAL_METALS,),
+    "NTR": (MACRO_INDUSTRIAL_METALS,),
+    "AMX": (MACRO_US_RATES_FIN,),
+    "VZ": (MACRO_US_RATES_FIN,),
+    "BUD": (MACRO_GLOBAL_CONSUMER,),
+    "KDP": (MACRO_GLOBAL_CONSUMER,),
+    "FANG": (MACRO_OIL_GAS,),
+}
+
+
 def infer_macro_buckets(
     industry: str,
     market: str,
     tags: Sequence[str] | None = None,
+    company_name: str | None = None,
+    ticker: str | None = None,
 ) -> list[str]:
     """Deterministically infer one or more of the 8 macro risk buckets for a security."""
     industry_norm = str(industry or "").strip().lower()
     market_norm = str(market or "").strip().lower()
     tags_norm = " ".join(str(t).strip().lower() for t in (tags or ()) if str(t).strip())
-    combined = " ".join(part for part in (industry_norm, tags_norm) if part)
+    generic_ind = industry_norm in {"", "industrial", "other", "unknown", "n/a"}
+    name_norm = str(company_name or "").strip().lower() if generic_ind else ""
+    combined = " ".join(part for part in (industry_norm, tags_norm, name_norm) if part)
 
     if not combined:
+        if ticker:
+            clean_tk = str(ticker).strip().upper().split(".")[0]
+            return [b for b in MACRO_RISK_BUCKETS if b in _TICKER_MACRO_FALLBACK.get(clean_tk, ())]
         return []
 
     is_cn_hk = market_norm in _CN_HK_MARKETS or any(
@@ -365,6 +426,10 @@ def infer_macro_buckets(
     if _contains_any(combined, _LONG_DURATION_GROWTH_KEYWORDS):
         matched.add(MACRO_LONG_DURATION_GROWTH)
 
+    if not matched and ticker:
+        clean_tk = str(ticker).strip().upper().split(".")[0]
+        for fb in _TICKER_MACRO_FALLBACK.get(clean_tk, ()):
+            matched.add(fb)
     return [bucket for bucket in MACRO_RISK_BUCKETS if bucket in matched]
 
 
@@ -477,6 +542,8 @@ def _resolve_buckets(candidate: Mapping[str, Any]) -> list[str]:
         industry=str(candidate.get("industry") or ""),
         market=str(candidate.get("market") or ""),
         tags=candidate.get("tags"),
+        company_name=str(candidate.get("name") or candidate.get("company") or ""),
+        ticker=str(candidate.get("ticker") or candidate.get("symbol") or ""),
     )
 
 

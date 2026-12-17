@@ -24,9 +24,31 @@ class AdjustmentAuditEntry:
     source: str
     rationale: str
     overridden_heuristic: bool = False
+    evidence_refs: list[str] = field(default_factory=list)
+    evidence_locators: list[str] = field(default_factory=list)
+    rule_version: str = ""
+    replaced_amount: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {f.name: getattr(self, f.name) for f in fields(self)}
+        base: dict[str, Any] = {
+            "slot": self.slot,
+            "line_item": self.line_item,
+            "raw_value": self.raw_value,
+            "adjustment_amount": self.adjustment_amount,
+            "clean_value": self.clean_value,
+            "source": self.source,
+            "rationale": self.rationale,
+            "overridden_heuristic": self.overridden_heuristic,
+        }
+        if self.evidence_refs:
+            base["evidence_refs"] = list(self.evidence_refs)
+        if self.evidence_locators:
+            base["evidence_locators"] = list(self.evidence_locators)
+        if self.rule_version:
+            base["rule_version"] = self.rule_version
+        if self.replaced_amount is not None:
+            base["replaced_amount"] = self.replaced_amount
+        return base
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AdjustmentAuditEntry:

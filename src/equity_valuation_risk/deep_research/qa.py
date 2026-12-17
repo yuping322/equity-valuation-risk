@@ -1525,7 +1525,7 @@ def _check_evr_cross_consistency(
     expectations = evr_verdict.get("expectations") if isinstance(evr_verdict, dict) else None
     implied_growth = None
     if isinstance(expectations, dict):
-        for key in ("implied_5y_fcf_cagr", "implied_growth_rate", "implied_cagr", "reverse_dcf_implied_growth"):
+        for key in ("implied_5y_fcf_cagr", "implied_revenue_cagr", "implied_growth_rate", "implied_cagr", "reverse_dcf_implied_growth"):
             val = _safe_float(expectations.get(key))
             if val is not None:
                 implied_growth = val
@@ -1829,23 +1829,95 @@ def _check_valuation_and_thesis_consistency(
                         suggested_fix="替换为交易所原文（SEC/HKEXnews/巨潮资讯/上交所/深交所）或公司官方 IR 公告链接",
                     )
                 )
+            if src_audit.generic_portal_urls:
+                issues.append(
+                    Issue(
+                        severity="Warning",
+                        location=thesis_loc,
+                        description=(
+                            f"GENERIC_PORTAL_SOURCE: 检测到 {len(src_audit.generic_portal_urls)} 条泛化官网首页/公告检索页链接（不计入具体一手公告证据）："
+                            + ", ".join(src_audit.generic_portal_urls[:5])
+                        ),
+                        impact="仅引用交易所检索页或官网首页无法定位具体财报/公告原文，不具备可审计性",
+                        suggested_fix="替换为具体财报 PDF、SEC EDGAR 文件或单条公告直链（含具体文档路径或公告编号）",
+                    )
+                )
             if not src_audit.meets_primary_threshold:
                 issues.append(
                     Issue(
                         severity="Warning",
                         location=thesis_loc,
                         description=(
-                            f"INSUFFICIENT_PRIMARY_SOURCES: 评级 {ic_rec or 'N/A'} 仅包含 {src_audit.tier_1_count} 条 "
-                            f"Tier-1 官方一手来源（要求 >= {src_audit.min_tier_1_required} 条）"
+                            f"INSUFFICIENT_PRIMARY_SOURCES: 评级 {ic_rec or 'N/A'} 仅包含 {src_audit.tier_1_specific_count} 条 "
+                            f"具体 Tier-1 官方一手原文链接（要求 >= {src_audit.min_tier_1_required} 条）"
                         ),
                         impact="一手官方证据不足，难以支撑可执行的买入/增持决策",
-                        suggested_fix="补充至少 2 条交易所/监管机构或公司官方 IR 一手公告作为核心证据",
+                        suggested_fix="补充至少 2 条交易所/监管机构或公司官方 IR 具体公告直链作为核心证据",
+                    )
+                )
+
+        # 2d. Stale prose check in core_thesis_summary (old target price or contradictory rating)
+        summary_prose = str(subjective_thesis.get("core_thesis_summary") or "")
+        if summary_prose and isinstance(valuation_result, dict) and valuation_result:
+            mo_prose = valuation_result.get("market_outputs") or {}
+            tp_prose = _safe_float(mo_prose.get("target_price")) if isinstance(mo_prose, dict) else None
+            if tp_prose is not None and tp_prose > 0:
+                for m_tp in re.finditer(r"(?<!保守)目标价[约]?\s*([0-9]+\.[0-9]+)", summary_prose):
+                    mentioned_tp = _safe_float(m_tp.group(1))
+                    if mentioned_tp is not None and abs(mentioned_tp - tp_prose) / tp_prose > 0.03:
+                        issues.append(
+                            Issue(
+                                severity="Warning",
+                                location=thesis_loc,
+                                description=(
+                                    f"THESIS_PROSE_STALE_TARGET: core_thesis_summary 正文提及目标价 {mentioned_tp:.2f}，"
+                                    f"与最新估值结果 {tp_prose:.2f} 偏差超过 3%"
+                                ),
+                                impact="正文文字与估值表目标价前后矛盾",
+                                suggested_fix="同步更新 core_thesis_summary 与 ic_memo.md 中的目标价与隐含空间",
+                            )
+                        )
+                        break
+            if ic_rec in {"WATCH", "HOLD", "SELL"} and any(k in summary_prose for k in ("高信念BUY", "高信念 BUY", "给予BUY", "给予 BUY")):
+                issues.append(
+                    Issue(
+                        severity="Warning",
+                        location=thesis_loc,
+                        description=f"THESIS_PROSE_RATING_CONFLICT: 结构化评级已为 {ic_rec}，但 core_thesis_summary 正文仍保留旧 BUY 表述",
+                        impact="评级字段与核心论点正文自相矛盾",
+                        suggested_fix="同步修订 core_thesis_summary 正文以匹配当前降级后的评级",
+                    )
+                )
+
+        # 2e. Reverse DCF alignment check from valuation result
+        if isinstance(valuation_result, dict) and valuation_result:
+            mo_al = valuation_result.get("market_outputs") or {}
+            if isinstance(mo_al, dict) and mo_al.get("valuation_aligned") is False:
+                issues.append(
+                    Issue(
+                        severity="Warning",
+                        location=valuation_loc,
+                        description=(
+                            f"VALUATION_RDCF_MISALIGNED: {mo_al.get('valuation_aligned_reason') or '混合目标价方向与 Reverse DCF 隐含增速不一致'}"
+                        ),
+                        impact="混合目标价看涨但 Reverse DCF 隐含增速显著高于基准假设，存在可比倍数拉高风险",
+                        suggested_fix="复核 DCF 与 Comps 权重及可比样本估值溢价",
                     )
                 )
 
     # 3. Quarterly deterioration & Red-Team adversarial gate
     q_alerts: List[Dict[str, Any]] = []
     if isinstance(quarterly_drift, dict):
+        if quarterly_drift.get("coverage_status") == "NO_QUARTERLY_DATA" and ic_rec in _BULL_IC_RATINGS:
+            issues.append(
+                Issue(
+                    severity="Info",
+                    location=drift_loc,
+                    description="NO_QUARTERLY_DATA_COVERAGE: 财报台账缺少单季数据，单季恶化漂移检测未覆盖，需人工核查最新季报。",
+                    impact="无法自动捕获近期单季利润率下滑或业绩放缓",
+                    suggested_fix="补充最近 4–8 个单季财报数据或人工核验最新 10-Q/中报/季报",
+                )
+            )
         raw_alerts = quarterly_drift.get("alerts")
         if isinstance(raw_alerts, list):
             q_alerts = [a for a in raw_alerts if isinstance(a, dict)]
@@ -2111,9 +2183,9 @@ def run_qa(
                         Issue(
                             severity="Critical",
                             location=str(st_path),
-                            description=f"逻辑倒挂：量化估值空间为 {val_up_pct:+.1f}%（负安全边际），但 IC 评级仍给 BUY。",
+                            description=f"逻辑倒挂：量化估值空间为 {val_up_pct:+.1f}%（负安全边际），但 综合研究评级仍给 BUY。",
                             impact="存在严重模型错配或主观忽略估值约束风险",
-                            suggested_fix="修复估值模型路由或下调 IC 评级至 HOLD/WATCH",
+                            suggested_fix="修复估值模型路由或下调 综合研究评级至 HOLD/WATCH",
                         )
                     )
                 fqe_grade = str((fq_verdict or {}).get("verdict", {}).get("grade") or "").strip().upper() if isinstance(fq_verdict, dict) else ""
@@ -2122,9 +2194,9 @@ def run_qa(
                         Issue(
                             severity="Critical",
                             location=str(st_path),
-                            description=f"逻辑倒挂：FQE 财务质量等级为 {fqe_grade}，但 IC 评级仍给 BUY。",
+                            description=f"逻辑倒挂：FQE 财务质量等级为 {fqe_grade}，但 综合研究评级仍给 BUY。",
                             impact="高信念买入池混入财务红旗或低质量标的",
-                            suggested_fix="核实 FQE 红旗并下调 IC 评级至 ACCUMULATE/WATCH/AVOID",
+                            suggested_fix="核实 FQE 红旗并下调 综合研究评级至 ACCUMULATE/WATCH/AVOID",
                         )
                     )
                 moat_s = str(st_obj.get("moat_strength") or "").strip().lower()
@@ -2134,9 +2206,9 @@ def run_qa(
                         Issue(
                             severity="Critical",
                             location=str(st_path),
-                            description=f"逻辑倒挂：护城河评估为 {moat_s}/{moat_t}，但 IC 评级仍给 BUY。",
+                            description=f"逻辑倒挂：护城河评估为 {moat_s}/{moat_t}，但 综合研究评级仍给 BUY。",
                             impact="缺少宽/稳健护城河保护，长期复利逻辑不成立",
-                            suggested_fix="下调 IC 评级至 HOLD/WATCH/AVOID",
+                            suggested_fix="下调 综合研究评级至 HOLD/WATCH/AVOID",
                         )
                     )
                 if isinstance(forensics_gate_obj, dict) and (
@@ -2150,10 +2222,10 @@ def run_qa(
                             description=(
                                 f"逻辑倒挂：Forensics 排雷门禁为 VETO "
                                 f"(score={forensics_gate_obj.get('fragility_score')}, "
-                                f"reasons={forensics_gate_obj.get('veto_reasons')})，但 IC 评级仍给 BUY。"
+                                f"reasons={forensics_gate_obj.get('veto_reasons')})，但 综合研究评级仍给 BUY。"
                             ),
                             impact="核心买入池混入 Forensics 黑名单或高脆弱性排雷否决标的",
-                            suggested_fix="将 IC 评级下调至 WATCH/AVOID 或补充充分反证后重新评估",
+                            suggested_fix="将 综合研究评级下调至 WATCH/AVOID 或补充充分反证后重新评估",
                         )
                     )
                 if isinstance(risk_assessment_obj, dict):
@@ -2166,10 +2238,10 @@ def run_qa(
                                 location=str(rc.risk_assessment_path),
                                 description=(
                                     f"逻辑倒挂：Risk Monitor 触发 critical 级风控警报 "
-                                    f"(rules={rm_rules})，但 IC 评级仍给 BUY。"
+                                    f"(rules={rm_rules})，但 综合研究评级仍给 BUY。"
                                 ),
                                 impact="存在退市/高质押平仓/重大商誉或股东风险等硬性风控否决项",
-                                suggested_fix="核实触发的 Risk Monitor 规则并下调 IC 评级至 WATCH/AVOID",
+                                suggested_fix="核实触发的 Risk Monitor 规则并下调 综合研究评级至 WATCH/AVOID",
                             )
                         )
                     elif rm_action == "WATCH":

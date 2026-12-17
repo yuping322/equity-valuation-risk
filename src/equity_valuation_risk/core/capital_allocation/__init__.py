@@ -1,8 +1,13 @@
-"""Pure deterministic capital allocation and dividend sustainability rules."""
+"""Pure deterministic capital allocation, dividend quality, and management commitment modules."""
 
-from __future__ import annotations
-
-from equity_valuation_risk.core.capital_allocation.dividend_quality import (
+from .commitment_tracker import (
+    CommitmentObservation,
+    CommitmentOutcome,
+    ManagementCommitment,
+    ManagementTrackRecordReport,
+    evaluate_management_commitments,
+)
+from .dividend_quality import (
     AnnualCapitalFlowPoint,
     CapitalAllocationAlert,
     DividendQualityReport,
@@ -12,6 +17,11 @@ from equity_valuation_risk.core.capital_allocation.dividend_quality import (
 __all__ = [
     "AnnualCapitalFlowPoint",
     "CapitalAllocationAlert",
+    "CommitmentObservation",
+    "CommitmentOutcome",
     "DividendQualityReport",
+    "ManagementCommitment",
+    "ManagementTrackRecordReport",
     "evaluate_dividend_quality",
+    "evaluate_management_commitments",
 ]
