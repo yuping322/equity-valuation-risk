@@ -484,16 +484,17 @@ def evaluate_balance_sheet_st_redline(
             total_assets = float(latest.total_assets)
             total_liabilities = float(latest.total_liabilities)
             short_debt = _short_term_interest_debt(latest)
+            debt_to_assets = (total_liabilities / total_assets) if total_assets > 0.0 else 0.0
+            if total_assets > 0.0:
+                metrics["debt_to_assets"] = round(debt_to_assets, 4)
 
             if total_assets > 0.0 and short_debt > 0.0:
-                debt_to_assets = total_liabilities / total_assets
                 cash_available = (
                     float(latest.cash_and_equivalents_end)
                     if float(latest.cash_and_equivalents_end) > 0.0
                     else float(latest.monetary_funds)
                 )
                 cash_to_short_debt = cash_available / short_debt
-                metrics["debt_to_assets"] = round(debt_to_assets, 4)
                 metrics["cash_to_short_debt"] = round(cash_to_short_debt, 4)
 
                 if cash_to_short_debt < 0.35 and debt_to_assets > 0.75:
@@ -508,6 +509,103 @@ def evaluate_balance_sheet_st_redline(
                     else:
                         action = max_action(action, GateAction.REDUCE)
                         fragility += 28.0
+                        warnings.append(msg)
+
+            # High-leverage loss fallback when short-term debt detail is unavailable
+            if (
+                total_assets > 0.0
+                and short_debt <= 0.0
+                and debt_to_assets >= 0.85
+                and float(latest.net_profit_parent) < 0.0
+                and float(latest.ocf) < 0.0
+            ):
+                msg = (
+                    f"Severe leverage distress without short-debt disclosure: "
+                    f"debt/assets={debt_to_assets:.1%}, net_profit={float(latest.net_profit_parent):.2f}, "
+                    f"ocf={float(latest.ocf):.2f}"
+                )
+                action = max_action(action, GateAction.REDUCE)
+                fragility += 25.0
+                warnings.append(msg)
+
+            # Non-ST distressed multi-year loss + rapid parent equity erosion / revenue collapse
+            fy_periods = [p for p in periods if str(p.report_period).strip().endswith("-12-31")]
+            if len(fy_periods) >= 2:
+                fy_prev, fy_curr = fy_periods[-2], fy_periods[-1]
+                latest_is_newer_interim = str(latest.report_period).strip() > str(fy_curr.report_period).strip()
+                consec_2y_loss = (
+                    float(fy_prev.net_profit_parent) < 0.0
+                    and float(fy_curr.net_profit_parent) < 0.0
+                )
+                ongoing_loss = (not latest_is_newer_interim) or float(latest.net_profit_parent) < 0.0
+
+                if consec_2y_loss and ongoing_loss:
+                    eq_candidates = [
+                        float(p.parent_equity)
+                        for p in periods[-4:]
+                        if float(p.parent_equity) > 0.0
+                    ]
+                    peak_eq = max(eq_candidates) if eq_candidates else 0.0
+                    latest_eq = float(latest.parent_equity)
+                    eq_drawdown = (
+                        max(0.0, (peak_eq - latest_eq) / peak_eq)
+                        if peak_eq > 0.0 and latest_eq >= 0.0
+                        else 0.0
+                    )
+
+                    fy_revs = [float(p.revenue) for p in fy_periods[-3:] if float(p.revenue) > 0.0]
+                    peak_fy_rev = max(fy_revs) if fy_revs else 0.0
+                    curr_fy_rev = float(fy_curr.revenue)
+                    rev_drawdown = (
+                        max(0.0, (peak_fy_rev - curr_fy_rev) / peak_fy_rev)
+                        if peak_fy_rev > 0.0
+                        else 0.0
+                    )
+
+                    cum_2y_loss = abs(float(fy_prev.net_profit_parent) + float(fy_curr.net_profit_parent))
+                    loss_to_equity = (cum_2y_loss / latest_eq) if latest_eq > 0.0 else 0.0
+                    ocf_distressed = float(latest.ocf) <= 0.0 or float(fy_curr.ocf) <= 0.0
+
+                    metrics["consecutive_fy_loss"] = True
+                    metrics["equity_drawdown_from_peak"] = round(eq_drawdown, 4)
+                    metrics["revenue_drawdown_from_peak"] = round(rev_drawdown, 4)
+                    metrics["cum_2y_loss_to_equity"] = round(loss_to_equity, 4)
+
+                    severe_distress = (
+                        (eq_drawdown >= 0.40 and (ocf_distressed or rev_drawdown >= 0.35))
+                        or (debt_to_assets >= 0.75 and eq_drawdown >= 0.30 and ocf_distressed)
+                    )
+                    material_distress = (
+                        eq_drawdown >= 0.25
+                        or (loss_to_equity >= 0.35 and (ocf_distressed or rev_drawdown >= 0.20))
+                        or (debt_to_assets >= 0.70 and ocf_distressed and rev_drawdown >= 0.20)
+                    )
+
+                    if severe_distress:
+                        msg = (
+                            f"Non-ST severe financial distress: consecutive FY losses with "
+                            f"equity drawdown={eq_drawdown:.1%}, rev drawdown={rev_drawdown:.1%}, "
+                            f"debt/assets={debt_to_assets:.1%}"
+                        )
+                        action = max_action(action, GateAction.VETO)
+                        fragility += 38.0
+                        veto_reasons.append(msg)
+                    elif material_distress:
+                        msg = (
+                            f"Non-ST sustained loss distress: consecutive FY losses with "
+                            f"equity drawdown={eq_drawdown:.1%}, 2Y loss/equity={loss_to_equity:.1%}, "
+                            f"rev drawdown={rev_drawdown:.1%}"
+                        )
+                        action = max_action(action, GateAction.REDUCE)
+                        fragility += 25.0
+                        warnings.append(msg)
+                    elif ocf_distressed and rev_drawdown >= 0.10:
+                        msg = (
+                            f"Consecutive FY losses with negative OCF and revenue contraction "
+                            f"(rev drawdown={rev_drawdown:.1%})"
+                        )
+                        action = max_action(action, GateAction.WATCH)
+                        fragility += 14.0
                         warnings.append(msg)
 
     triggered = action != GateAction.PASS

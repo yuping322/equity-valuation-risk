@@ -360,7 +360,20 @@ def _extract_fqe_verdict(
 
 def _extract_quarterly_drift(quarterly_drift: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(quarterly_drift, dict):
-        return {"present": False, "action": "PASS", "veto_reasons": [], "reduce_reasons": [], "warnings": [], "whitelisted": []}
+        return {
+            "present": False,
+            "action": "PASS",
+            "veto_reasons": [],
+            "reduce_reasons": [],
+            "warnings": [],
+            "whitelisted": [],
+            "coverage_status": "absent",
+            "data_gap_count": 0,
+        }
+
+    raw_status = str(quarterly_drift.get("status") or "").strip().lower()
+    raw_gaps = quarterly_drift.get("data_gaps") or []
+    gap_count = len(raw_gaps) if isinstance(raw_gaps, list) else 0
 
     raw_action = "PASS"
     for key in ("action", "status", "severity"):
@@ -391,6 +404,43 @@ def _extract_quarterly_drift(quarterly_drift: dict[str, Any] | None) -> dict[str
         if not warnings:
             warnings.append("[quarterly_drift] Minor quarterly thesis drift detected")
 
+    # Parse structured red_flags emitted by evaluate_quarterly_drift()
+    high_flags: list[str] = []
+    for rf in quarterly_drift.get("red_flags") or []:
+        if not isinstance(rf, dict):
+            continue
+        rule_id = str(rf.get("rule_id") or "qtr_flag")
+        sev = str(rf.get("severity") or "medium").strip().lower()
+        title = str(rf.get("title") or rf.get("description") or rule_id)
+        formatted = f"[quarterly_drift:{rule_id}] {title}"
+        if sev == "critical":
+            raw_action = _max_action(raw_action, "VETO")
+            veto_reasons.append(formatted)
+        elif sev == "high":
+            high_flags.append(formatted)
+        elif sev == "medium":
+            raw_action = _max_action(raw_action, "WATCH")
+            warnings.append(formatted)
+
+    if len(high_flags) >= 2:
+        raw_action = _max_action(raw_action, "REDUCE")
+        reduce_reasons.extend(high_flags)
+    elif len(high_flags) == 1:
+        raw_action = _max_action(raw_action, "WATCH")
+        warnings.extend(high_flags)
+
+    # Guard against silent Fail-Open when quarterly drift coverage is blocked or severely degraded
+    if raw_status == "blocked":
+        raw_action = _max_action(raw_action, "WATCH")
+        warnings.append(
+            "[quarterly_drift] Coverage blocked: insufficient PIT quarterly/YTD periods to evaluate drift"
+        )
+    elif raw_status == "partial" and gap_count >= 4:
+        raw_action = _max_action(raw_action, "WATCH")
+        warnings.append(
+            f"[quarterly_drift] Severe data coverage degradation ({gap_count} blocked drift rules)"
+        )
+
     return {
         "present": True,
         "action": raw_action,
@@ -398,6 +448,8 @@ def _extract_quarterly_drift(quarterly_drift: dict[str, Any] | None) -> dict[str
         "reduce_reasons": reduce_reasons,
         "warnings": warnings,
         "whitelisted": [],
+        "coverage_status": raw_status or "ok",
+        "data_gap_count": gap_count,
     }
 
 
@@ -513,7 +565,7 @@ def aggregate_kill_switch(
         reduce_reasons.extend(item["reduce_reasons"])
         warnings.extend(item["warnings"])
         whitelisted_info.extend(item["whitelisted"])
-        source_breakdown[src_name] = {
+        bd_entry: dict[str, Any] = {
             "present": item["present"],
             "action": item["action"],
             "veto_count": len(item["veto_reasons"]),
@@ -521,6 +573,10 @@ def aggregate_kill_switch(
             "warning_count": len(item["warnings"]),
             "whitelisted_count": len(item["whitelisted"]),
         }
+        if "coverage_status" in item:
+            bd_entry["coverage_status"] = item["coverage_status"]
+            bd_entry["data_gap_count"] = item["data_gap_count"]
+        source_breakdown[src_name] = bd_entry
 
     return {
         "schema_version": KILL_SWITCH_SCHEMA_VERSION,

@@ -549,27 +549,30 @@ def evaluate_quarterly_drift(
             _opt_float(period_by_pe[yoy_pe], "revenue"),
         )
 
+    rule_modes: dict[str, str] = {}
+
+    # Helper to compute reported-basis gross margin for a given period_end
+    def _period_gm(pe: str | None) -> float | None:
+        if not pe:
+            return None
+        if pe in sq_gm_map:
+            return sq_gm_map[pe]
+        p_obj = period_by_pe.get(pe)
+        if p_obj is None:
+            return None
+        rev = _opt_float(p_obj, "revenue")
+        gp = _extract_gross_profit(p_obj)
+        if rev is not None and rev > 0.0 and gp is not None:
+            return _safe_div(gp, rev)
+        return None
+
     # ------------------------------------------------------------------
-    # Rule 1: fq_qtr_001 — Single-Quarter Gross Margin Breakdown
+    # Rule 1: fq_qtr_001 — Single-Quarter Gross Margin Breakdown (with YoY fallback)
     # ------------------------------------------------------------------
     latest_sq_gm = sq_gm_map.get(latest_pe)
     prior_gm_values = [sq_gm_map[pe] for pe in sorted(sq_gm_map.keys()) if pe < latest_pe][-12:]
-    if latest_sq_gm is None or len(prior_gm_values) < 8:
-        data_gaps.append(
-            DataGap(
-                gap_id="qtr_drift_fq_qtr_001_gm_history",
-                module=_MODULE_NAME,
-                missing_field="gross_profit_or_8q_history",
-                missing_reason="not_disclosed",
-                blocked_metrics=("fq_qtr_001",),
-                fallback_method="none",
-                remediation=(
-                    "Provide gross_profit (or cost_of_revenue/gross_margin) for at least "
-                    "8 trailing single quarters plus the latest quarter."
-                ),
-            )
-        )
-    else:
+    if latest_sq_gm is not None and len(prior_gm_values) >= 8:
+        rule_modes["fq_qtr_001"] = "full_window"
         trailing_mean_gm = sum(prior_gm_values) / len(prior_gm_values)
         trailing_min_gm = min(prior_gm_values)
         gm_drop = trailing_mean_gm - latest_sq_gm
@@ -591,8 +594,51 @@ def evaluate_quarterly_drift(
                         "trailing_min_gross_margin": trailing_min_gm,
                         "drop_bps": gm_drop * 10000.0,
                         "trailing_quarters_used": len(prior_gm_values),
+                        "evaluation_mode": "full_window",
                     },
                 }
+            )
+    else:
+        curr_gm_fb = _period_gm(latest_pe)
+        yoy_gm_fb = _period_gm(yoy_pe)
+        if curr_gm_fb is not None and yoy_gm_fb is not None:
+            rule_modes["fq_qtr_001"] = "yoy_fallback"
+            gm_yoy_drop = yoy_gm_fb - curr_gm_fb
+            if gm_yoy_drop > 0.05:
+                sev = "high" if gm_yoy_drop > 0.08 else "medium"
+                red_flags.append(
+                    {
+                        "rule_id": "fq_qtr_001",
+                        "severity": sev,
+                        "title": "Gross Margin YoY Breakdown (Short-Window Fallback)",
+                        "description": (
+                            f"{latest_pe} gross margin ({curr_gm_fb:.2%}) fell {gm_yoy_drop * 10000:.0f} bps "
+                            f"YoY vs {yoy_pe} ({yoy_gm_fb:.2%}) under short-window YoY fallback."
+                        ),
+                        "period": latest_pe,
+                        "metrics": {
+                            "latest_gross_margin": curr_gm_fb,
+                            "yoy_gross_margin": yoy_gm_fb,
+                            "drop_bps": gm_yoy_drop * 10000.0,
+                            "evaluation_mode": "yoy_fallback",
+                        },
+                    }
+                )
+        else:
+            rule_modes["fq_qtr_001"] = "blocked"
+            data_gaps.append(
+                DataGap(
+                    gap_id="qtr_drift_fq_qtr_001_gm_history",
+                    module=_MODULE_NAME,
+                    missing_field="gross_profit_or_8q_history",
+                    missing_reason="not_disclosed",
+                    blocked_metrics=("fq_qtr_001",),
+                    fallback_method="none",
+                    remediation=(
+                        "Provide gross_profit (or cost_of_revenue/gross_margin) for at least "
+                        "8 trailing single quarters or YoY comparable periods."
+                    ),
+                )
             )
 
     # ------------------------------------------------------------------
@@ -604,25 +650,11 @@ def evaluate_quarterly_drift(
     q1_ni = sq_ni_map[prev_pe].value if (prev_pe and prev_pe in sq_ni_map) else None
 
     if (
-        ttm_ocf_to_ni is None
-        or prior_fy_ocf_to_ni is None
-        or any(v is None for v in (q0_ocf, q0_ni, q1_ocf, q1_ni))
+        ttm_ocf_to_ni is not None
+        and prior_fy_ocf_to_ni is not None
+        and all(v is not None for v in (q0_ocf, q0_ni, q1_ocf, q1_ni))
     ):
-        data_gaps.append(
-            DataGap(
-                gap_id="qtr_drift_fq_qtr_002_ocf_ni",
-                module=_MODULE_NAME,
-                missing_field="ttm_and_prior_fy_ocf_ni",
-                missing_reason="not_disclosed",
-                blocked_metrics=("fq_qtr_002",),
-                fallback_method="none",
-                remediation=(
-                    "Provide complete OCF and net_profit_parent history for TTM, prior FY, "
-                    "and the trailing 2 consecutive single quarters."
-                ),
-            )
-        )
-    else:
+        rule_modes["fq_qtr_002"] = "full_window"
         assert q0_ocf is not None and q0_ni is not None and q1_ocf is not None and q1_ni is not None
         ocf_ni_drop = prior_fy_ocf_to_ni - ttm_ocf_to_ni
         two_q_pos_ni_neg_ocf = (q0_ni > 0.0 and q0_ocf < 0.0) and (q1_ni > 0.0 and q1_ocf < 0.0)
@@ -644,8 +676,69 @@ def evaluate_quarterly_drift(
                         "ocf_to_ni_drop": ocf_ni_drop,
                         "trailing_2q_ocf": [q1_ocf, q0_ocf],
                         "trailing_2q_ni": [q1_ni, q0_ni],
+                        "evaluation_mode": "full_window",
                     },
                 }
+            )
+    else:
+        # Short-window YoY fallback using comparable reported periods (e.g., 2026Q3 YTD vs 2025Q3 YTD)
+        curr_p = period_by_pe.get(latest_pe)
+        yoy_p = period_by_pe.get(yoy_pe) if yoy_pe else None
+        curr_ocf_fb = _opt_float(curr_p, "ocf") if curr_p is not None else None
+        curr_ni_fb = _opt_float(curr_p, "net_profit_parent") if curr_p is not None else None
+        yoy_ocf_fb = _opt_float(yoy_p, "ocf") if yoy_p is not None else None
+        yoy_ni_fb = _opt_float(yoy_p, "net_profit_parent") if yoy_p is not None else None
+        if (
+            curr_ocf_fb is not None
+            and curr_ni_fb is not None
+            and yoy_ocf_fb is not None
+            and yoy_ni_fb is not None
+        ):
+            rule_modes["fq_qtr_002"] = "yoy_fallback"
+            curr_ratio = _safe_div(curr_ocf_fb, curr_ni_fb) if curr_ni_fb > 0.0 else None
+            yoy_ratio = _safe_div(yoy_ocf_fb, yoy_ni_fb) if yoy_ni_fb > 0.0 else None
+            if (
+                curr_ni_fb > 0.0
+                and curr_ocf_fb < 0.0
+                and (
+                    (yoy_ratio is not None and curr_ratio is not None and (yoy_ratio - curr_ratio) > 0.50)
+                    or (yoy_ni_fb > 0.0 and yoy_ocf_fb < 0.0)
+                )
+            ):
+                red_flags.append(
+                    {
+                        "rule_id": "fq_qtr_002",
+                        "severity": "high",
+                        "title": "OCF/NI Divergence Cliff (Short-Window YoY Fallback)",
+                        "description": (
+                            f"{latest_pe} posted positive net profit ({curr_ni_fb:.2f}) with negative OCF "
+                            f"({curr_ocf_fb:.2f}) while cash conversion deteriorated vs {yoy_pe}."
+                        ),
+                        "period": latest_pe,
+                        "metrics": {
+                            "latest_ocf_to_ni": curr_ratio,
+                            "yoy_ocf_to_ni": yoy_ratio,
+                            "latest_ocf": curr_ocf_fb,
+                            "latest_ni": curr_ni_fb,
+                            "evaluation_mode": "yoy_fallback",
+                        },
+                    }
+                )
+        else:
+            rule_modes["fq_qtr_002"] = "blocked"
+            data_gaps.append(
+                DataGap(
+                    gap_id="qtr_drift_fq_qtr_002_ocf_ni",
+                    module=_MODULE_NAME,
+                    missing_field="ttm_and_prior_fy_ocf_ni",
+                    missing_reason="not_disclosed",
+                    blocked_metrics=("fq_qtr_002",),
+                    fallback_method="none",
+                    remediation=(
+                        "Provide complete OCF and net_profit_parent history for TTM, prior FY, "
+                        "or YoY comparable periods."
+                    ),
+                )
             )
 
     # ------------------------------------------------------------------
@@ -658,6 +751,7 @@ def evaluate_quarterly_drift(
     lead_yoy = _pct_change(lead_curr, lead_prev)
 
     if lead_yoy is None or sq_rev_yoy is None:
+        rule_modes["fq_qtr_003"] = "blocked"
         data_gaps.append(
             DataGap(
                 gap_id="qtr_drift_fq_qtr_003_leading_demand",
@@ -673,6 +767,7 @@ def evaluate_quarterly_drift(
             )
         )
     else:
+        rule_modes["fq_qtr_003"] = "full_window"
         scissors = sq_rev_yoy - lead_yoy
         if lead_yoy < -0.15 and sq_rev_yoy > 0.0 and scissors > 0.20:
             metric_label = lead_field or "contract_liabilities"
@@ -748,22 +843,101 @@ def evaluate_quarterly_drift(
     dso_evaluable = len(wc_needed) == 4 and all(pe in dso_series for pe in wc_needed)
     dio_evaluable = len(wc_needed) == 4 and all(pe in dio_series for pe in wc_needed)
 
-    if not dso_evaluable and not dio_evaluable:
-        data_gaps.append(
-            DataGap(
-                gap_id="qtr_drift_fq_qtr_004_working_capital",
-                module=_MODULE_NAME,
-                missing_field="dso_and_dio_history",
-                missing_reason="not_disclosed",
-                blocked_metrics=("fq_qtr_004",),
-                fallback_method="none",
-                remediation=(
-                    "Provide accounts_receivable, inventory, revenue, and cost_of_revenue "
-                    "(or precomputed dso/dio) across the trailing 4 quarters including YoY."
-                ),
-            )
+    def _yoy_wc_days(stock_map: dict[str, float], flow_key: str, pe: str | None) -> float | None:
+        if not pe or pe not in stock_map or pe not in period_by_pe:
+            return None
+        parsed_pe = _parse_quarter_end(pe)
+        if parsed_pe is None:
+            return None
+        stock_val = stock_map[pe]
+        flow_val = (
+            _opt_float(period_by_pe[pe], "revenue")
+            if flow_key == "revenue"
+            else _extract_cogs(period_by_pe[pe])
         )
+        if flow_val is None or flow_val <= 0.0:
+            return None
+        basis = _infer_period_basis(period_by_pe[pe], market)
+        scale = 4.0 / parsed_pe[1] if basis == "YTD" else (4.0 if basis == "SQ" else 1.0)
+        return stock_val / (flow_val * scale) * 365.0
+
+    if not dso_evaluable and not dio_evaluable:
+        dso_curr_fb = _yoy_wc_days(ar_by_pe, "revenue", latest_pe)
+        dso_yoy_fb = _yoy_wc_days(ar_by_pe, "revenue", yoy_pe)
+        dio_curr_fb = _yoy_wc_days(inv_by_pe, "cogs", latest_pe)
+        dio_yoy_fb = _yoy_wc_days(inv_by_pe, "cogs", yoy_pe)
+        fb_dso_ok = dso_curr_fb is not None and dso_yoy_fb is not None
+        fb_dio_ok = dio_curr_fb is not None and dio_yoy_fb is not None
+        if fb_dso_ok or fb_dio_ok:
+            rule_modes["fq_qtr_004"] = "yoy_fallback"
+            if dso_curr_fb is not None:
+                dso_series[latest_pe] = dso_curr_fb
+            if dio_curr_fb is not None:
+                dio_series[latest_pe] = dio_curr_fb
+            peer_dso_p75 = _lookup_peer_p75(peer_percentiles, "dso")
+            peer_dio_p75 = _lookup_peer_p75(peer_percentiles, "dio")
+            dso_diff_fb = (dso_curr_fb - dso_yoy_fb) if (dso_curr_fb is not None and dso_yoy_fb is not None) else None
+            dio_diff_fb = (dio_curr_fb - dio_yoy_fb) if (dio_curr_fb is not None and dio_yoy_fb is not None) else None
+            trig_fb: list[str] = []
+            max_diff_fb = 0.0
+            if (
+                dso_diff_fb is not None
+                and dso_curr_fb is not None
+                and dso_diff_fb > 25.0
+                and (peer_dso_p75 is None or dso_curr_fb > peer_dso_p75)
+            ):
+                trig_fb.append("DSO")
+                max_diff_fb = max(max_diff_fb, dso_diff_fb)
+            if (
+                dio_diff_fb is not None
+                and dio_curr_fb is not None
+                and dio_diff_fb > 25.0
+                and (peer_dio_p75 is None or dio_curr_fb > peer_dio_p75)
+            ):
+                trig_fb.append("DIO")
+                max_diff_fb = max(max_diff_fb, dio_diff_fb)
+            if trig_fb:
+                sev_fb = "high" if (len(trig_fb) == 2 or max_diff_fb > 45.0) else "medium"
+                m_str = "/".join(trig_fb)
+                red_flags.append(
+                    {
+                        "rule_id": "fq_qtr_004",
+                        "severity": sev_fb,
+                        "title": f"{m_str} YoY Deterioration (Short-Window Fallback)",
+                        "description": (
+                            f"{latest_pe} {m_str} expanded +{max_diff_fb:.1f} days YoY vs {yoy_pe} "
+                            "under short-window YoY fallback."
+                        ),
+                        "period": latest_pe,
+                        "expansion_working_capital": False,
+                        "metrics": {
+                            "triggered_metrics": trig_fb,
+                            "dso_latest": dso_curr_fb,
+                            "dso_yoy_diff_days": dso_diff_fb,
+                            "dio_latest": dio_curr_fb,
+                            "dio_yoy_diff_days": dio_diff_fb,
+                            "evaluation_mode": "yoy_fallback",
+                        },
+                    }
+                )
+        else:
+            rule_modes["fq_qtr_004"] = "blocked"
+            data_gaps.append(
+                DataGap(
+                    gap_id="qtr_drift_fq_qtr_004_working_capital",
+                    module=_MODULE_NAME,
+                    missing_field="dso_and_dio_history",
+                    missing_reason="not_disclosed",
+                    blocked_metrics=("fq_qtr_004",),
+                    fallback_method="none",
+                    remediation=(
+                        "Provide accounts_receivable, inventory, revenue, and cost_of_revenue "
+                        "(or precomputed dso/dio) across the trailing 4 quarters or YoY periods."
+                    ),
+                )
+            )
     else:
+        rule_modes["fq_qtr_004"] = "full_window"
         assert yoy_pe is not None and prev2_pe is not None and prev_pe is not None
         peer_dso_p75 = _lookup_peer_p75(peer_percentiles, "dso")
         peer_dio_p75 = _lookup_peer_p75(peer_percentiles, "dio")
@@ -908,6 +1082,7 @@ def evaluate_quarterly_drift(
     )
 
     if not has_impairment_data and not sga_evaluable:
+        rule_modes["fq_qtr_005"] = "blocked"
         data_gaps.append(
             DataGap(
                 gap_id="qtr_drift_fq_qtr_005_impairment_sga",
@@ -922,7 +1097,9 @@ def evaluate_quarterly_drift(
                 ),
             )
         )
-    elif impairment_triggered or sga_triggered:
+    else:
+        rule_modes["fq_qtr_005"] = "full_window"
+    if (has_impairment_data or sga_evaluable) and (impairment_triggered or sga_triggered):
         reasons: list[str] = []
         if impairment_triggered and imp_ratio is not None:
             reasons.append(f"impairment/abs(op_profit)={imp_ratio:.2%} > 30%")
@@ -966,7 +1143,19 @@ def evaluate_quarterly_drift(
         "dio_latest": dio_series.get(latest_pe),
     }
 
-    if single_quarter_count == 0:
+    rules_full = sum(1 for m in rule_modes.values() if m == "full_window")
+    rules_fb = sum(1 for m in rule_modes.values() if m == "yoy_fallback")
+    rules_blocked = sum(1 for m in rule_modes.values() if m == "blocked")
+    coverage: dict[str, Any] = {
+        "rules_total": 5,
+        "rules_evaluated": rules_full + rules_fb,
+        "rules_full_window": rules_full,
+        "rules_fallback": rules_fb,
+        "rules_blocked": rules_blocked,
+        "rule_modes": rule_modes,
+    }
+
+    if single_quarter_count == 0 and (rules_full + rules_fb) == 0:
         status = ModuleStatus.BLOCKED
     elif data_gaps:
         status = ModuleStatus.PARTIAL
@@ -1009,6 +1198,7 @@ def evaluate_quarterly_drift(
         data_gaps=data_gaps,
         summary=summary,
         module_result=mod_res,
+        coverage=coverage,
     )
 
 
@@ -1024,6 +1214,7 @@ def _finalize_payload(
     data_gaps: list[DataGap],
     summary: str,
     module_result: ResearchModuleResult,
+    coverage: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload = _sanitize_rfc8259(
         {
@@ -1035,6 +1226,15 @@ def _finalize_payload(
             "ttm_metrics": ttm_metrics,
             "red_flags": red_flags,
             "data_gaps": [g.to_dict() for g in data_gaps],
+            "coverage": coverage
+            or {
+                "rules_total": 5,
+                "rules_evaluated": 0,
+                "rules_full_window": 0,
+                "rules_fallback": 0,
+                "rules_blocked": 5,
+                "rule_modes": {},
+            },
             "summary": summary,
             "module_result": module_result.to_dict(),
         }

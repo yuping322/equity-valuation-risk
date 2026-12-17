@@ -127,6 +127,8 @@ class FunnelConfig:
     track_b_min_rev_cagr_5y: float = 0.08
     track_b_allowed_fqe_grades: tuple[str, ...] = ("A", "B")
     track_b_min_owner_earnings_conversion: float = 0.80
+    allow_roe_proxy_for_roic: bool = True
+    allow_pre_valuation_screen: bool = False
 
     # Track C (EARNINGS_CATALYST) thresholds
     track_c_min_earnings_gap_score: float = 65.0
@@ -388,26 +390,66 @@ def _evaluate_track_b(
     fqe_norm = candidate.fqe_grade.strip().upper() if candidate.fqe_grade else None
 
     roic_ok = roic is not None and roic >= config.track_b_min_roic_5y
-    roe_ok = is_fin and roe is not None and roe >= config.track_b_min_roe_5y_financial
-    profitability_ok = roic_ok or roe_ok
+    roe_fin_ok = is_fin and roe is not None and roe >= config.track_b_min_roe_5y_financial
+    roe_proxy_ok = (
+        (not is_fin)
+        and config.allow_roe_proxy_for_roic
+        and roic is None
+        and roe is not None
+        and roe >= config.track_b_min_roic_5y
+    )
+    profitability_ok = roic_ok or roe_fin_ok or roe_proxy_ok
+    profitability_basis = (
+        "roic_5y_min"
+        if roic_ok
+        else ("roe_5y_min_financial" if roe_fin_ok else ("roe_proxy" if roe_proxy_ok else "unmet"))
+    )
 
     rev_ok = rev_cagr is not None and rev_cagr >= config.track_b_min_rev_cagr_5y
     allowed_grades = tuple(g.strip().upper() for g in config.track_b_allowed_fqe_grades)
     fqe_ok = fqe_norm is not None and fqe_norm in allowed_grades
     conv_ok = owner_conv is not None and owner_conv >= config.track_b_min_owner_earnings_conversion
-    valuation_cap_ok = (
+
+    upside = _finite_float(candidate.upside_to_prudent_target)
+    strict_val_cap_ok = (
         implied_cagr is not None and growth_cap is not None and implied_cagr <= growth_cap
     )
+    pre_val_ok = (
+        config.allow_pre_valuation_screen
+        and implied_cagr is None
+        and (upside is None or upside >= 0.0)
+    )
+    valuation_cap_ok = strict_val_cap_ok or pre_val_ok
+
+    missing_reasons: list[str] = []
+    if not profitability_ok:
+        missing_reasons.append("missing_or_low_roic_roe")
+    if not rev_ok:
+        missing_reasons.append("missing_or_low_rev_cagr_5y")
+    if not fqe_ok:
+        missing_reasons.append("fqe_grade_not_allowed")
+    if not conv_ok:
+        missing_reasons.append("missing_or_low_owner_earnings_conversion")
+    if not valuation_cap_ok:
+        if implied_cagr is None:
+            missing_reasons.append("missing_implied_5y_fcf_cagr")
+        elif growth_cap is None:
+            missing_reasons.append("missing_conservative_growth_cap")
+        else:
+            missing_reasons.append("implied_5y_fcf_cagr_exceeds_cap")
 
     detail: dict[str, Any] = {
         "is_financial": is_fin,
         "roic_5y_min": _round_num(roic),
         "roe_5y_min": _round_num(roe),
+        "profitability_basis": profitability_basis,
         "rev_cagr_5y": _round_num(rev_cagr),
         "fqe_grade": fqe_norm,
         "owner_earnings_conversion": _round_num(owner_conv),
         "implied_5y_fcf_cagr": _round_num(implied_cagr),
         "conservative_growth_cap": _round_num(growth_cap),
+        "pre_valuation_screen_used": pre_val_ok,
+        "unmet_reasons": missing_reasons,
     }
 
     if not (profitability_ok and rev_ok and fqe_ok and conv_ok and valuation_cap_ok):
@@ -415,12 +457,14 @@ def _evaluate_track_b(
 
     assert rev_cagr is not None
     assert owner_conv is not None
-    assert implied_cagr is not None
-    assert growth_cap is not None
 
     if roic_ok and roic is not None:
         prof_score = 60.0 + 40.0 * _clamp(
             (roic - config.track_b_min_roic_5y) / config.track_b_min_roic_5y, 0.0, 1.0
+        )
+    elif roe_proxy_ok and roe is not None:
+        prof_score = 60.0 + 40.0 * _clamp(
+            (roe - config.track_b_min_roic_5y) / config.track_b_min_roic_5y, 0.0, 1.0
         )
     else:
         assert roe is not None
@@ -439,8 +483,11 @@ def _evaluate_track_b(
     )
     quality_score = 0.50 * fqe_score + 0.50 * conv_score
 
-    headroom = growth_cap - implied_cagr
-    headroom_score = 60.0 + 40.0 * _clamp(headroom / 0.08, 0.0, 1.0)
+    if implied_cagr is not None and growth_cap is not None:
+        headroom = growth_cap - implied_cagr
+        headroom_score = 60.0 + 40.0 * _clamp(headroom / 0.08, 0.0, 1.0)
+    else:
+        headroom_score = 65.0 + 25.0 * _clamp((upside or 0.0) / 0.30, 0.0, 1.0)
 
     score = round(
         _clamp(
@@ -535,6 +582,7 @@ def run_multi_track_funnel(
     qualified_buckets: dict[str, list[dict[str, Any]]] = {t: [] for t in ALL_TRACKS}
     qualified_counts_all: dict[str, int] = {t: 0 for t in ALL_TRACKS}
     unqualified_count = 0
+    unqualified_reason_counts: dict[str, int] = {}
 
     # Deterministic processing order by ticker for duplicate-safe reproducibility
     seen_tickers: set[str] = set()
@@ -602,6 +650,17 @@ def run_multi_track_funnel(
 
         if not track_scores:
             unqualified_count += 1
+            for reason in track_b_detail.get("unmet_reasons") or []:
+                key = f"track_b:{reason}"
+                unqualified_reason_counts[key] = unqualified_reason_counts.get(key, 0) + 1
+            if not (track_a_detail["upside_leg_passed"] or track_a_detail["dividend_leg_passed"]):
+                unqualified_reason_counts["track_a:below_upside_and_dividend"] = (
+                    unqualified_reason_counts.get("track_a:below_upside_and_dividend", 0) + 1
+                )
+            if track_c_detail.get("earnings_gap_score") is None:
+                unqualified_reason_counts["track_c:missing_earnings_gap_score"] = (
+                    unqualified_reason_counts.get("track_c:missing_earnings_gap_score", 0) + 1
+                )
             continue
 
         # Deduplicate multi-track qualifiers: assign primary track by highest normalized score
@@ -688,6 +747,7 @@ def run_multi_track_funnel(
             "total_rejected_veto": len(rejected_veto),
             "total_rejected_peak_or_cliff": len(rejected_peak_or_cliff),
             "total_unqualified": unqualified_count,
+            "unqualified_reason_counts": dict(sorted(unqualified_reason_counts.items())),
             "tracks": per_track_summary,
         },
     }

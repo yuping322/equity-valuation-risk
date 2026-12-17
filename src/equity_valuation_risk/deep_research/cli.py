@@ -397,7 +397,7 @@ def _cmd_funnel(args: list[str]) -> int:
     cands = [FunnelCandidateInput(**item) for item in raw_items]
     funnel_res = run_multi_track_funnel(cands)
     if ns.overlay:
-        selected_pool = funnel_res.get("selected_candidates") or []
+        selected_pool = funnel_res.get("selected") or []
         overlay_res = construct_decorrelated_portfolio(selected_pool, target_n=ns.target_n)
         funnel_res["portfolio_overlay"] = overlay_res
     print(json.dumps(funnel_res, ensure_ascii=False, indent=2, allow_nan=False))

@@ -125,8 +125,33 @@ CYCLICAL_COMMODITY_KEYWORDS: tuple[str, ...] = (
     "矿业",
     "锂",
     "稀土",
+    "贵金属",
+    "工业金属",
+    "小金属",
+    "能源金属",
+    "普钢",
+    "特钢",
+    "炼化",
+    "油服",
+    "农化",
+    "化肥",
+    "化纤",
     "航运",
     "水泥",
+)
+
+NON_CYCLICAL_EXCLUSION_KEYWORDS: tuple[str, ...] = (
+    "化学制药",
+    "生物制品",
+    "医疗器械",
+    "医疗服务",
+    "中药",
+    "医药商业",
+    "制药",
+    "pharmaceutical",
+    "biotechnology",
+    "medical devices",
+    "health care",
 )
 
 CYCLICAL_OP_MARGIN_STD_THRESHOLD: float = 0.08
@@ -296,31 +321,44 @@ def _compute_10y_op_margin_std(meta: Mapping[str, Any] | None, ledger: Any = Non
     if not periods:
         return None
 
-    # Deduplicate by fiscal year, preferring full-year (-12-31 or annual) entries
-    fy_margins_by_year: dict[str, tuple[int, float]] = {}
+    # Strictly use full-year (-12-31 / FY / YYYY) periods to avoid YTD/seasonal distortion
+    fy_margins_by_year: dict[str, float] = {}
     for p in periods:
         rev = _safe_float(_get_field(p, "revenue"))
         op = _safe_float(_get_field(p, "operating_profit"))
         if rev is None or op is None or rev <= 0:
             continue
         rp = str(_get_field(p, "report_period") or "").strip()
+        basis = str(_get_field(p, "basis") or _get_field(p, "period_basis") or "").strip().upper()
+        is_full_year = (
+            rp.endswith("-12-31")
+            or "FY" in rp.upper()
+            or (len(rp) == 4 and rp.isdigit())
+            or basis in {"FY", "FULL_YEAR", "ANNUAL"}
+        )
+        if not is_full_year:
+            continue
         year_key = rp[:4] if len(rp) >= 4 and rp[:4].isdigit() else rp
         if not year_key:
             continue
-        # Prefer 12-31 or FY-labeled periods over interim quarters
-        is_full_year = 1 if (rp.endswith("-12-31") or "FY" in rp.upper() or len(rp) == 4) else 0
-        margin = op / rev
-        existing = fy_margins_by_year.get(year_key)
-        if existing is None or is_full_year >= existing[0]:
-            fy_margins_by_year[year_key] = (is_full_year, margin)
+        fy_margins_by_year[year_key] = op / rev
 
     if not fy_margins_by_year:
         return None
 
     sorted_years = sorted(fy_margins_by_year.keys())[-10:]
-    margins = [fy_margins_by_year[yr][1] for yr in sorted_years]
-    if len(margins) < 3:
+    margins = [fy_margins_by_year[yr] for yr in sorted_years]
+    # Require >= 5 full fiscal years to distinguish true multi-year cyclicality from short-term noise
+    if len(margins) < 5:
         return None
+
+    # Exclude monotonic operating-leverage margin expansion or one-way trend from cyclical swings
+    diffs = [margins[i + 1] - margins[i] for i in range(len(margins) - 1)]
+    is_monotonic_up = all(d >= -0.01 for d in diffs)
+    is_monotonic_down = all(d <= 0.01 for d in diffs)
+    if is_monotonic_up or is_monotonic_down:
+        return None
+
     return statistics.stdev(margins)
 
 
@@ -396,9 +434,18 @@ def resolve_valuation_route(meta: dict[str, Any] | None, ledger: Any = None) -> 
         )
 
     # Priority 3: Cyclical Commodity
-    matched_comm_kw = _matches_keywords(industry_text, CYCLICAL_COMMODITY_KEYWORDS)
+    is_non_cyclical_excluded = _matches_keywords(industry_text, NON_CYCLICAL_EXCLUSION_KEYWORDS) is not None
+    matched_comm_kw = (
+        None
+        if is_non_cyclical_excluded
+        else _matches_keywords(industry_text, CYCLICAL_COMMODITY_KEYWORDS)
+    )
     op_margin_std = _compute_10y_op_margin_std(meta_map, ledger)
-    high_margin_vol = op_margin_std is not None and op_margin_std > CYCLICAL_OP_MARGIN_STD_THRESHOLD
+    high_margin_vol = (
+        (not is_non_cyclical_excluded)
+        and op_margin_std is not None
+        and op_margin_std > CYCLICAL_OP_MARGIN_STD_THRESHOLD
+    )
     if (
         bool(archetypes & {"CYCLICAL_COMMODITY", "COMMODITY", "CYCLICAL"})
         or matched_comm_kw is not None
