@@ -93,6 +93,10 @@ def _cmd_run(args: list[str]) -> int:
     ap.add_argument("--fqe-rules", default=None, help="Optional path to custom FQE rules JSON.")
     ap.add_argument("--peers", nargs="*", default=None, help="Optional peer ledger JSON paths for CPE seeding.")
     ap.add_argument("--no-evr", action="store_true", help="Skip EVR 3-stage core pipeline.")
+    ap.add_argument("--no-risk-monitor", action="store_true", help="Skip Risk Monitor rule evaluation.")
+    ap.add_argument("--risk-features", default=None, help="Optional JSON path of extra Risk Monitor features.")
+    ap.add_argument("--no-forensics", action="store_true", help="Skip Fundamental Forensics v2.0.")
+    ap.add_argument("--forensics-preset", choices=["standard", "strict_smallcap"], default="standard", help="Forensics gate preset.")
     ap.add_argument("--no-fqe", action="store_true", help="Skip FQE engine.")
     ap.add_argument("--no-qa", action="store_true", help="Skip Deep Research QA.")
     ap.add_argument("--with-cpe", action="store_true", help="Scaffold CPE four-file templates.")
@@ -102,6 +106,7 @@ def _cmd_run(args: list[str]) -> int:
 
     ledger_data = _load_json(ns.ledger) if ns.ledger else None
     facts_data = _load_json(ns.facts) if ns.facts else None
+    risk_features_data = _load_json(ns.risk_features) if ns.risk_features else None
     peer_ledgers = [_load_json(p) for p in ns.peers] if ns.peers else None
 
     summary = run_research_workbench(
@@ -116,6 +121,10 @@ def _cmd_run(args: list[str]) -> int:
         fqe_rules_path=ns.fqe_rules,
         peer_ledgers=peer_ledgers,
         run_evr_core=not ns.no_evr,
+        run_risk_monitor=not ns.no_risk_monitor,
+        risk_monitor_features=risk_features_data,
+        run_forensics=not ns.no_forensics,
+        forensics_preset=ns.forensics_preset,
         run_fqe_engine=not ns.no_fqe,
         init_cpe_scaffold=ns.with_cpe,
         run_qa_audit=not ns.no_qa,

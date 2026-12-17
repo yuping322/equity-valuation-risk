@@ -43,9 +43,17 @@ def _clamp(x: float, lo: float, hi: float) -> float:
 
 
 def _score_from_ratio(r: Optional[float], good: Tuple[float, float], bad: Tuple[float, float]) -> float:
-    """Map a ratio to [0,1]. good/bad are (low, high) anchors."""
+    """Map a ratio to [0,1]. Supports both higher-is-better (good[1] > bad[0]) and lower-is-better (good[1] <= bad[0])."""
     if r is None or math.isnan(r):
         return 0.5
+    # Lower-is-better (e.g., goodwill/equity: good=(0.0, 0.05), bad=(0.35, 0.6))
+    if good[1] <= bad[0]:
+        if r <= good[1]:
+            return 1.0
+        if r >= bad[0]:
+            return 0.0
+        return _clamp((bad[0] - r) / (bad[0] - good[1]), 0.0, 1.0)
+    # Higher-is-better (e.g., OCF/NI: good=(0.9, 1.2), bad=(0.3, 0.7))
     if r >= good[1]:
         return 1.0
     if r <= bad[0]:
@@ -168,8 +176,13 @@ def _apply_adjustments_to_net_income(reported_ni: float, adjustments: List[Dict[
 # ---------------------------------------------------------------------------
 
 def _ocf_ni_series(periods: List[Dict[str, Any]]) -> List[Optional[float]]:
-    """Return OCF/NI ratio for each period (None if not computable)."""
-    return [_safe_div(p.get("operating_cash_flow"), p.get("net_income")) for p in periods]
+    """Return OCF/NI ratio for each period (None if not computable or NI <= 0)."""
+    return [
+        _safe_div(p.get("operating_cash_flow"), p.get("net_income"))
+        if (p.get("net_income") is not None and p.get("net_income") > 0)
+        else None
+        for p in periods
+    ]
 
 
 def _count_below_in_window(series: List[Optional[float]], threshold: float, tail: int) -> int:
@@ -215,21 +228,76 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     cash = latest.get("cash")
     st_debt = latest.get("short_term_debt")
     total_debt = latest.get("total_debt")
+    other_ar = latest.get("other_receivables")
+    total_assets = latest.get("total_assets")
 
     rev_yoy = _pct_change(rev, rev_prev)
     ar_yoy = _pct_change(ar, ar_prev)
     inv_yoy = _pct_change(inv, inv_prev)
 
-    ocf_to_ni = _safe_div(ocf, ni)
+    ocf_to_ni = _safe_div(ocf, ni) if (ni is not None and ni > 0) else None
     fcf = (ocf - capex) if (ocf is not None and capex is not None) else None
-    fcf_to_ni = _safe_div(fcf, ni)
+    fcf_to_ni = _safe_div(fcf, ni) if (ni is not None and ni > 0) else None
 
-    goodwill_to_equity = _safe_div(goodwill, equity)
-    st_debt_to_cash = _safe_div(st_debt, cash)
+    goodwill_to_equity = _safe_div(goodwill, equity) if (equity is not None and equity > 0) else None
+    st_debt_to_cash = _safe_div(st_debt, cash) if (cash is not None and cash > 0) else None
     net_debt = (total_debt - cash) if (total_debt is not None and cash is not None) else None
-    net_debt_to_equity = _safe_div(net_debt, equity)
+    net_debt_to_equity = _safe_div(net_debt, equity) if (equity is not None and equity > 0) else None
+    other_ar_to_assets = (
+        _safe_div(other_ar, total_assets)
+        if (other_ar is not None and total_assets is not None and total_assets > 0)
+        else None
+    )
 
     flags: List[RedFlag] = []
+
+    # fq_earn_001: net income <= 0 (loss-making)
+    if ni is not None and ni <= 0:
+        both_neg = ocf is not None and ocf <= 0
+        flags.append(
+            RedFlag(
+                id=f"flag_negative_ni_{latest_period}",
+                severity="high" if both_neg else "medium",
+                category="earnings_quality",
+                title="当期归母净利润为负（亏损）",
+                description=f"{latest_period} NetIncome={ni:.2f}" + (f"，且 OCF={ocf:.2f}<=0" if both_neg else ""),
+                rule_id="fq_earn_001",
+                evidence_refs=[f"net_income:{latest_period}", f"operating_cash_flow:{latest_period}"],
+                possible_explanations=["主业亏损或周期下行", "大额资产减值", "高研发投入期尚未盈利"],
+            )
+        )
+
+    # fq_bs_005: negative equity (insolvency)
+    if equity is not None and equity <= 0:
+        flags.append(
+            RedFlag(
+                id=f"flag_negative_equity_{latest_period}",
+                severity="high",
+                category="balance_sheet_quality",
+                title="归母净资产为负（资不抵债）",
+                description=f"{latest_period} Equity={equity:.2f}<=0",
+                rule_id="fq_bs_005",
+                evidence_refs=[f"equity:{latest_period}"],
+                possible_explanations=["持续巨额亏损侵蚀所有者权益", "严重偿债与退市风险"],
+            )
+        )
+
+    # fq_bs_006: other_receivables / total_assets high (tunneling risk)
+    oar_med = _rule_num(rules, "fq_bs_006", ["params", "other_ar_to_assets_gt", "medium"], 0.10)
+    oar_high = _rule_num(rules, "fq_bs_006", ["params", "other_ar_to_assets_gt", "high"], 0.15)
+    if other_ar_to_assets is not None and oar_med is not None and other_ar_to_assets > oar_med:
+        flags.append(
+            RedFlag(
+                id=f"flag_other_ar_assets_{latest_period}",
+                severity="high" if (oar_high is not None and other_ar_to_assets > oar_high) else "medium",
+                category="balance_sheet_quality",
+                title="其他应收款占总资产比例偏高（潜在资金占用风险）",
+                description=f"{latest_period} OtherReceivables/TotalAssets={other_ar_to_assets:.1%}",
+                rule_id="fq_bs_006",
+                evidence_refs=[f"other_receivables:{latest_period}", f"total_assets:{latest_period}"],
+                possible_explanations=["关联方或大股东资金占用", "大额拆借/往来款回收不确定性"],
+            )
+        )
 
     # ------------------------------------------------------------------
     # fq_cash_003: OCF/NI low (single period)
@@ -469,6 +537,45 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
             )
         )
 
+    # v10.5 dynamic red-flag guards: interim marginal deterioration & peak-earnings cycle risk
+    archetype = str(payload.get("archetype") or "INDUSTRIAL").upper()
+    interim = payload.get("latest_interim_period")
+    if isinstance(interim, dict) and archetype != "FINANCIAL":
+        i_ni = interim.get("net_income")
+        i_ocf = interim.get("operating_cash_flow")
+        i_per = str(interim.get("period") or "latest_interim")
+        if isinstance(i_ni, (int, float)) and isinstance(i_ocf, (int, float)) and i_ni > 0 and i_ocf < 0:
+            flags.append(
+                RedFlag(
+                    id=f"rf_interim_ocf_neg_{i_per}",
+                    severity="medium",
+                    category="cash_flow",
+                    title="最新中报/季报经营现金流转负（边际恶化预警）",
+                    description=f"最新报告期 {i_per} 净利润为正（{i_ni:,.0f}），但经营现金流净额为负（{i_ocf:,.0f}），存在近期回款或营运资金边际恶化信号。",
+                    rule_id="fq_interim_001",
+                    evidence_refs=[f"interim:{i_per}:operating_cash_flow"],
+                    possible_explanations=["季节性备货/回款节奏", "下游信用收紧或应收账款加速堆积"],
+                )
+            )
+    if len(periods) >= 3 and archetype != "FINANCIAL":
+        prior_nis = [p.get("net_income") for p in periods[:-1] if isinstance(p.get("net_income"), (int, float)) and p.get("net_income") > 0]
+        latest_ni = periods[-1].get("net_income")
+        if prior_nis and isinstance(latest_ni, (int, float)) and latest_ni > 0:
+            sorted_p = sorted(prior_nis)
+            med_ni = sorted_p[len(sorted_p) // 2]
+            if med_ni > 0 and (latest_ni / med_ni) >= 1.65:
+                flags.append(
+                    RedFlag(
+                        id=f"rf_peak_earnings_cycle_{periods[-1].get('period', '')}",
+                        severity="medium",
+                        category="cyclicality",
+                        title="盈利显著高于历史中枢（周期高点/景气顶部风险）",
+                        description=f"最新期净利润（{latest_ni:,.0f}）达到前序年度中位数（{med_ni:,.0f}）的 {latest_ni/med_ni:.2f} 倍，若属周期品需采用中枢盈利（Mid-Cycle）重估，防范高点接盘。",
+                        rule_id="fq_cycle_001",
+                        evidence_refs=[f"period:{periods[-1].get('period', '')}:net_income"],
+                        possible_explanations=["大宗商品/周期景气顶部", "新产品放量或结构性盈利上台阶"],
+                    )
+                )
     return flags
 
 
@@ -593,26 +700,46 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
     cash = latest.get("cash")
     st_debt = latest.get("short_term_debt")
     total_debt = latest.get("total_debt")
+    other_ar = latest.get("other_receivables")
+    total_assets = latest.get("total_assets")
 
-    ocf_to_ni = _safe_div(ocf, ni)
+    ocf_to_ni = _safe_div(ocf, ni) if (ni is not None and ni > 0) else None
     fcf = (ocf - capex) if (ocf is not None and capex is not None) else None
-    fcf_to_ni = _safe_div(fcf, ni)
+    fcf_to_ni = _safe_div(fcf, ni) if (ni is not None and ni > 0) else None
 
-    goodwill_to_equity = _safe_div(goodwill, equity)
-    st_debt_to_cash = _safe_div(st_debt, cash)
+    goodwill_to_equity = _safe_div(goodwill, equity) if (equity is not None and equity > 0) else None
+    st_debt_to_cash = _safe_div(st_debt, cash) if (cash is not None and cash > 0) else None
     net_debt = (total_debt - cash) if (total_debt is not None and cash is not None) else None
-    net_debt_to_equity = _safe_div(net_debt, equity)
-
-    cash_score = (
-        0.55 * _score_from_ratio(ocf_to_ni, good=(0.9, 1.2), bad=(0.3, 0.7))
-        + 0.45 * _score_from_ratio(fcf_to_ni, good=(0.7, 1.0), bad=(0.1, 0.5))
+    net_debt_to_equity = _safe_div(net_debt, equity) if (equity is not None and equity > 0) else None
+    other_ar_to_assets = (
+        _safe_div(other_ar, total_assets)
+        if (other_ar is not None and total_assets is not None and total_assets > 0)
+        else None
     )
 
-    bs_score = _clamp(
-        0.5 * (1.0 - _score_from_ratio(goodwill_to_equity, good=(0.0, 0.05), bad=(0.35, 0.6)))
-        + 0.5 * (1.0 - _score_from_ratio(net_debt_to_equity, good=(-0.2, 0.0), bad=(0.6, 1.2))),
-        0.0, 1.0,
-    )
+    if ni is not None and ni <= 0:
+        cash_score = 0.0 if (ocf is not None and ocf <= 0) else 0.35
+    else:
+        cash_score = (
+            0.55 * _score_from_ratio(ocf_to_ni, good=(0.9, 1.2), bad=(0.3, 0.7))
+            + 0.45 * _score_from_ratio(fcf_to_ni, good=(0.7, 1.0), bad=(0.1, 0.5))
+        )
+
+    archetype = str(payload.get("archetype") or "INDUSTRIAL").upper()
+    if equity is not None and equity <= 0:
+        bs_score = 0.0
+    elif archetype == "FINANCIAL":
+        bs_score = _clamp(
+            0.7 * _score_from_ratio(goodwill_to_equity, good=(0.0, 0.05), bad=(0.35, 0.6))
+            + 0.3 * 0.85,
+            0.0, 1.0,
+        )
+    else:
+        bs_score = _clamp(
+            0.5 * _score_from_ratio(goodwill_to_equity, good=(0.0, 0.05), bad=(0.35, 0.6))
+            + 0.5 * _score_from_ratio(net_debt_to_equity, good=(-0.2, 0.0), bad=(0.6, 1.2)),
+            0.0, 1.0,
+        )
 
     gov = payload.get("governance") or {}
     gov_score = 1.0
@@ -628,6 +755,10 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
         gov_score -= 0.10
     if gov.get("equity_pledge_flag") is True:
         gov_score -= 0.10
+    if gov.get("auditor_changed_recently") is True:
+        gov_score -= 0.15
+    if gov.get("is_st") is True:
+        gov_score -= 0.30
     gov_score = _clamp(gov_score, 0.0, 1.0)
 
     # 独立应计质量维度（Sloan 简化版）
@@ -646,6 +777,11 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
         0.25 * earnings_score + 0.20 * accrual_score + 0.25 * cash_score + 0.20 * bs_score + 0.10 * gov_score - penalty,
         0.0, 1.0,
     )
+    # Structural caps for insolvency, dual-negative loss, or severe tunneling
+    if (equity is not None and equity <= 0) or (ni is not None and ni <= 0 and ocf is not None and ocf <= 0):
+        overall = min(overall, 0.40)
+    elif (ni is not None and ni <= 0) or (other_ar_to_assets is not None and other_ar_to_assets > 0.15):
+        overall = min(overall, 0.60)
 
     return {
         "earnings_quality": round(earnings_score, 4),

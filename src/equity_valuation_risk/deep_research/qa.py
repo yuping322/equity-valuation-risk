@@ -1520,7 +1520,7 @@ def _check_evr_cross_consistency(
     expectations = evr_verdict.get("expectations") if isinstance(evr_verdict, dict) else None
     implied_growth = None
     if isinstance(expectations, dict):
-        for key in ("implied_growth_rate", "implied_cagr", "reverse_dcf_implied_growth"):
+        for key in ("implied_5y_fcf_cagr", "implied_growth_rate", "implied_cagr", "reverse_dcf_implied_growth"):
             val = _safe_float(expectations.get(key))
             if val is not None:
                 implied_growth = val
@@ -1671,6 +1671,144 @@ def run_qa(
         fq_verdict, cpe_verdict_obj, case_path
     )
     all_issues.extend(version_issues)
+
+    # v10.6 Forensics & Risk Monitor Cross-Engine Gate Checks
+    rc = ResearchCase(case_path)
+    forensics_gate_obj: Optional[Dict[str, Any]] = None
+    if rc.forensics_gate_path.exists():
+        try:
+            forensics_gate_obj = _read_json(rc.forensics_gate_path)
+        except Exception:
+            forensics_gate_obj = None
+
+    risk_assessment_obj: Optional[Dict[str, Any]] = None
+    if rc.risk_assessment_path.exists():
+        try:
+            risk_assessment_obj = _read_json(rc.risk_assessment_path)
+        except Exception:
+            risk_assessment_obj = None
+
+    fq_grade_global = (
+        str((fq_verdict or {}).get("verdict", {}).get("grade") or "").strip().upper()
+        if isinstance(fq_verdict, dict)
+        else ""
+    )
+    if isinstance(forensics_gate_obj, dict) and forensics_gate_obj:
+        fg_action = str(forensics_gate_obj.get("gate_action") or "").strip().upper()
+        if (fg_action == "VETO" or forensics_gate_obj.get("is_blacklisted")) and fq_grade_global in ("A", "B"):
+            all_issues.append(
+                Issue(
+                    severity="Warning",
+                    location=str(rc.forensics_gate_path),
+                    description=(
+                        f"跨引擎分歧：Forensics 排雷门禁为 {fg_action} "
+                        f"(score={forensics_gate_obj.get('fragility_score')}, combos={forensics_gate_obj.get('combo_triggers')})，"
+                        f"但 FQE 财务质量等级为 {fq_grade_global}。"
+                    ),
+                    impact="存在组合拳财务异动或高脆弱性风险未被 FQE 静态指标拦截",
+                    suggested_fix="核查 Forensics 触发的组合拳与高风险驱动项，并在 IC 备忘录中充分披露或降级",
+                )
+            )
+
+    # v10.5/v10.6 Hard Logical Conflict Veto Gate (Valuation x FQE x CPE x Forensics x RiskMonitor x IC Recommendation)
+    st_path = case_path / "subjective_thesis.json"
+    if st_path.exists():
+        try:
+            st_obj = json.loads(st_path.read_text(encoding="utf-8"))
+            ic_rec = str(st_obj.get("ic_recommendation") or "").strip().upper()
+            if ic_rec == "BUY":
+                val_up_pct = None
+                val_p = case_path / "valuation_v10_4_result.json"
+                snap_p = case_path / "batch_v10_4_snapshot.json"
+                if val_p.exists():
+                    v_obj = json.loads(val_p.read_text(encoding="utf-8"))
+                    u = (v_obj.get("market_outputs") or {}).get("upside")
+                    if u is not None:
+                        val_up_pct = float(u) * 100.0
+                elif snap_p.exists():
+                    s_obj = json.loads(snap_p.read_text(encoding="utf-8"))
+                    if s_obj.get("upside_pct") is not None:
+                        val_up_pct = float(s_obj["upside_pct"])
+                if val_up_pct is not None and val_up_pct < 0.0:
+                    all_issues.append(
+                        Issue(
+                            severity="Critical",
+                            location=str(st_path),
+                            description=f"逻辑倒挂：量化估值空间为 {val_up_pct:+.1f}%（负安全边际），但 IC 评级仍给 BUY。",
+                            impact="存在严重模型错配或主观忽略估值约束风险",
+                            suggested_fix="修复估值模型路由或下调 IC 评级至 HOLD/WATCH",
+                        )
+                    )
+                fqe_grade = str((fq_verdict or {}).get("verdict", {}).get("grade") or "").strip().upper() if isinstance(fq_verdict, dict) else ""
+                if fqe_grade in ("C", "D"):
+                    all_issues.append(
+                        Issue(
+                            severity="Critical",
+                            location=str(st_path),
+                            description=f"逻辑倒挂：FQE 财务质量等级为 {fqe_grade}，但 IC 评级仍给 BUY。",
+                            impact="高信念买入池混入财务红旗或低质量标的",
+                            suggested_fix="核实 FQE 红旗并下调 IC 评级至 ACCUMULATE/WATCH/AVOID",
+                        )
+                    )
+                moat_s = str(st_obj.get("moat_strength") or "").strip().lower()
+                moat_t = str(st_obj.get("moat_trend") or "").strip().lower()
+                if moat_s == "none" or (moat_s == "narrow" and moat_t == "narrowing"):
+                    all_issues.append(
+                        Issue(
+                            severity="Critical",
+                            location=str(st_path),
+                            description=f"逻辑倒挂：护城河评估为 {moat_s}/{moat_t}，但 IC 评级仍给 BUY。",
+                            impact="缺少宽/稳健护城河保护，长期复利逻辑不成立",
+                            suggested_fix="下调 IC 评级至 HOLD/WATCH/AVOID",
+                        )
+                    )
+                if isinstance(forensics_gate_obj, dict) and (
+                    str(forensics_gate_obj.get("gate_action") or "").strip().upper() == "VETO"
+                    or forensics_gate_obj.get("is_blacklisted")
+                ):
+                    all_issues.append(
+                        Issue(
+                            severity="Critical",
+                            location=str(rc.forensics_gate_path),
+                            description=(
+                                f"逻辑倒挂：Forensics 排雷门禁为 VETO "
+                                f"(score={forensics_gate_obj.get('fragility_score')}, "
+                                f"reasons={forensics_gate_obj.get('veto_reasons')})，但 IC 评级仍给 BUY。"
+                            ),
+                            impact="核心买入池混入 Forensics 黑名单或高脆弱性排雷否决标的",
+                            suggested_fix="将 IC 评级下调至 WATCH/AVOID 或补充充分反证后重新评估",
+                        )
+                    )
+                if isinstance(risk_assessment_obj, dict):
+                    rm_action = str(risk_assessment_obj.get("gate_action") or "").strip().upper()
+                    rm_rules = risk_assessment_obj.get("triggered_rule_ids") or []
+                    if rm_action == "VETO":
+                        all_issues.append(
+                            Issue(
+                                severity="Critical",
+                                location=str(rc.risk_assessment_path),
+                                description=(
+                                    f"逻辑倒挂：Risk Monitor 触发 critical 级风控警报 "
+                                    f"(rules={rm_rules})，但 IC 评级仍给 BUY。"
+                                ),
+                                impact="存在退市/高质押平仓/重大商誉或股东风险等硬性风控否决项",
+                                suggested_fix="核实触发的 Risk Monitor 规则并下调 IC 评级至 WATCH/AVOID",
+                            )
+                        )
+                    elif rm_action == "WATCH":
+                        all_issues.append(
+                            Issue(
+                                severity="Warning",
+                                location=str(rc.risk_assessment_path),
+                                description=(
+                                    f"高风控提示：Risk Monitor 触发 high 级警报 (rules={rm_rules})，BUY 仓位需加严约束。"
+                                ),
+                                impact="短期存在事件驱动或交易结构波动风险",
+                                suggested_fix="在 IC 备忘录中补充风控缓解措施与仓位上限约束",
+                            )
+                        )
+        except Exception:
+            pass
 
     has_critical = any(i.severity == "Critical" for i in all_issues)
     has_warning = any(i.severity == "Warning" for i in all_issues)

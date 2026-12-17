@@ -94,6 +94,8 @@ def render_research_memo(
     manifest: dict[str, Any] | None = None,
     evr_verdict: dict[str, Any] | None = None,
     evr_dossier: dict[str, Any] | None = None,
+    forensics_gate: dict[str, Any] | None = None,
+    risk_assessment: dict[str, Any] | None = None,
     fq_verdict: dict[str, Any] | None = None,
     fq_adjustments: dict[str, Any] | None = None,
     fq_red_flags: dict[str, Any] | None = None,
@@ -146,7 +148,29 @@ def render_research_memo(
     lines.append("")
     lines.append("| 维度 | 状态 / 结论 |")
     lines.append("|---|---|")
+    fg_summary = "未运行"
+    if isinstance(forensics_gate, dict):
+        combos = forensics_gate.get("combo_triggers") or []
+        combo_txt = f" | 组合拳: {', '.join(combos)}" if combos else ""
+        fg_summary = (
+            f"{forensics_gate.get('gate_action', 'N/A')} "
+            f"(score={_fmt_num(forensics_gate.get('fragility_score'), 1)}, "
+            f"{forensics_gate.get('band', 'N/A')}, haircut={_fmt_num(forensics_gate.get('valuation_haircut_pct'), 0)}%{combo_txt})"
+        )
+
+    rm_summary = "未运行"
+    if isinstance(risk_assessment, dict):
+        rm_rules = risk_assessment.get("triggered_rule_ids") or []
+        rm_rule_txt = f" [{', '.join(rm_rules)}]" if rm_rules else ""
+        rm_summary = (
+            f"{risk_assessment.get('gate_action', 'N/A')} "
+            f"(max_severity={risk_assessment.get('max_severity', 'clear')}, "
+            f"triggered={risk_assessment.get('triggered_count', 0)}{rm_rule_txt})"
+        )
+
     lines.append(f"| EVR 量化门禁 | {_esc(evr_gate)} |")
+    lines.append(f"| Forensics 财务排雷 | {_esc(fg_summary)} |")
+    lines.append(f"| Risk Monitor 交易风控 | {_esc(rm_summary)} |")
     lines.append(f"| FQE 盈利质量 | {_esc(fq_grade)} |")
     lines.append(f"| CPE 竞争定位与护城河 | {_esc(cpe_summary)} |")
     lines.append(f"| CPE 估值溢折价观点 | {_esc(pd_view_str)} |")
@@ -168,8 +192,14 @@ def render_research_memo(
         lines.append(f"| Clean NOPAT / Clean FCF | {_fmt_num(norm.get('clean_nopat'))} / {_fmt_num(norm.get('clean_fcf'))} |")
         lines.append(f"| Clean 净债务 | {_fmt_num(norm.get('clean_net_debt'))} |")
         if isinstance(exp, dict) and exp:
-            implied_g = exp.get("implied_growth_rate") or exp.get("implied_cagr") or exp.get("reverse_dcf_implied_growth")
+            implied_g = (
+                exp.get("implied_5y_fcf_cagr")
+                if exp.get("implied_5y_fcf_cagr") is not None
+                else (exp.get("implied_growth_rate") or exp.get("implied_cagr") or exp.get("reverse_dcf_implied_growth"))
+            )
             lines.append(f"| 市场隐含增长率 (Reverse DCF) | {_fmt_pct(implied_g)} |")
+            if exp.get("clean_epv_per_share") is not None:
+                lines.append(f"| Clean EPV / 资产底线 (每股) | {_fmt_num(exp.get('clean_epv_per_share'))} / {_fmt_num(exp.get('clean_asset_floor_per_share'))} |")
         lines.append("")
 
         veto_reasons = aug_gate.get("veto_reasons") or []
@@ -198,6 +228,35 @@ def render_research_memo(
                 prompt = trig.get("agent_task") or trig.get("description") or ""
                 lines.append(f"- `[{sev}] {code}`：{_esc(prompt)}")
             lines.append("")
+
+    if isinstance(forensics_gate, dict) or isinstance(risk_assessment, dict):
+        lines.append("### 1.3 Forensics 组合排雷与 Risk Monitor 交易风控")
+        lines.append("")
+        if isinstance(forensics_gate, dict):
+            subs = forensics_gate.get("subscores") or {}
+            sub_txt = ", ".join(f"{k}={_fmt_num(v, 1)}" for k, v in subs.items()) if subs else "N/A"
+            lines.append(
+                f"- **Forensics 门禁**：`{_esc(forensics_gate.get('gate_action'))}` "
+                f"（脆弱性评分 `{_fmt_num(forensics_gate.get('fragility_score'), 1)}`，"
+                f"区间 `{_esc(forensics_gate.get('band'))}`，估值折扣 `{_fmt_num(forensics_gate.get('valuation_haircut_pct'), 0)}%`，"
+                f"分项：{sub_txt}）"
+            )
+            if forensics_gate.get("combo_triggers"):
+                lines.append(f"- **触发组合拳**：`{', '.join(str(x) for x in forensics_gate['combo_triggers'])}`")
+            if forensics_gate.get("veto_reasons"):
+                lines.append(f"- **Forensics 否决原因**：{'; '.join(str(x) for x in forensics_gate['veto_reasons'])}")
+        if isinstance(risk_assessment, dict):
+            lines.append(
+                f"- **Risk Monitor 风控**：`{_esc(risk_assessment.get('gate_action'))}` "
+                f"（最高级别 `{_esc(risk_assessment.get('max_severity'))}`，"
+                f"已评估 `{risk_assessment.get('evaluated_rules_count', 0)}` 条规则，"
+                f"触发 `{risk_assessment.get('triggered_count', 0)}` 条 / 清除 `{risk_assessment.get('clear_count', 0)}` 条）"
+            )
+            for alert in risk_assessment.get("triggered_alerts") or []:
+                lines.append(
+                    f"  - **[{_esc(alert.get('severity'))}] `{_esc(alert.get('rule_id'))}`**：{_esc(alert.get('thesis'))}"
+                )
+        lines.append("")
 
     # --- Section 2: FQE Financial Quality ---
     lines.append("## 二、财务质量与盈利规范化（FQE）")
@@ -262,8 +321,16 @@ def render_research_memo(
                 f"- **市场边界**：{_esc(mdef.get('scope'))}（区域：{_esc(mdef.get('geographic_scope'))}；价值链：{_esc(mdef.get('value_chain_position'))}）"
             )
             if conc.get("cr3_pct") is not None or conc.get("cr5_pct") is not None:
+                def _fmt_cr(v):
+                    if v is None:
+                        return "N/A"
+                    try:
+                        fv = float(v)
+                        return f"{fv * 100:.1f}%" if 0 < fv <= 1.0 else f"{fv:.1f}%"
+                    except Exception:
+                        return f"{_esc(v)}%"
                 lines.append(
-                    f"- **行业集中度**：CR3={_esc(conc.get('cr3_pct'))}%，CR5={_esc(conc.get('cr5_pct'))}%（{_esc(conc.get('notes'))}）"
+                    f"- **行业集中度**：CR3={_fmt_cr(conc.get('cr3_pct'))}，CR5={_fmt_cr(conc.get('cr5_pct'))}（{_esc(conc.get('notes'))}）"
                 )
             lines.append("")
 
@@ -371,6 +438,8 @@ def render_case_memo(
         manifest=_read_optional_json(root / "integrated" / "manifest.json"),
         evr_verdict=_read_optional_json(root / "raw" / "evr" / "verdict.json"),
         evr_dossier=_read_optional_json(root / "raw" / "evr" / "dossier.json"),
+        forensics_gate=_read_optional_json(root / "forensics" / "forensics_gate.json"),
+        risk_assessment=_read_optional_json(root / "risk_monitor" / "risk_assessment.json"),
         fq_verdict=_read_optional_json(root / "financial_quality" / "verdict.json"),
         fq_adjustments=_read_optional_json(root / "financial_quality" / "adjustments.json"),
         fq_red_flags=_read_optional_json(root / "financial_quality" / "red_flags.json"),

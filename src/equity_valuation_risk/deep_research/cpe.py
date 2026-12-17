@@ -121,9 +121,93 @@ def _default_verdict(ticker: str, name: str, as_of_date: str) -> dict[str, Any]:
             "notes": "",
         },
         "confidence": 0.5,
+        "red_team_premortem": {
+            "bear_case_thesis": "",
+            "failure_modes": [],
+            "kill_criteria": [],
+            "variant_perception": {
+                "market_implied_growth": None,
+                "researcher_base_growth": None,
+                "consensus_divergence_notes": "待研究员补充与市场一致预期的核心分歧点",
+            },
+        },
         "key_uncertainties": ["竞争格局与同业证据尚未完成核验"],
         "summary": "CPE 初始模板，待补充证据并由研究员确认结论。",
         "schema_version": CPE_SCHEMA_VERSION,
+    }
+
+
+def build_red_team_premortem(
+    *,
+    evr_verdict: dict[str, Any] | None = None,
+    fq_verdict: dict[str, Any] | None = None,
+    forensics_gate: dict[str, Any] | None = None,
+    risk_monitor: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Auto-seed quantitative Red-Team Pre-Mortem & Variant Perception from engine outputs."""
+    failure_modes: list[str] = []
+    kill_criteria: list[str] = []
+    implied_g = None
+    mos = None
+
+    if isinstance(evr_verdict, dict):
+        exp = evr_verdict.get("expectations") or {}
+        implied_g = exp.get("implied_5y_fcf_cagr")
+        mos = exp.get("margin_of_safety_pct")
+        if mos is not None and float(mos) < -0.15:
+            failure_modes.append(f"估值安全边际为负（EPV 空间 {float(mos):.1%}），若增速不及隐含预期将面临戴维斯双杀")
+            kill_criteria.append("未来 2 个季度营收/扣非净利增速低于隐含预期 5pct 以上")
+        if implied_g is not None and float(implied_g) >= 0.15:
+            failure_modes.append(f"Reverse DCF 市场隐含 5 年 FCF 复合增速高达 {float(implied_g):.1%}，预期偏满")
+
+    if isinstance(fq_verdict, dict):
+        qp = fq_verdict.get("quarterly_pulse") or {}
+        if isinstance(qp, dict) and qp.get("deterioration_severity") in {"medium", "high"}:
+            sigs = "；".join(qp.get("deterioration_signals") or [])
+            failure_modes.append(f"最新季报（{qp.get('latest_period')}）已出现边际恶化：{sigs}")
+            kill_criteria.append("下一季报营业利润率或经营现金流未能止跌企稳")
+        pe = fq_verdict.get("peak_earnings_assessment") or {}
+        if isinstance(pe, dict) and pe.get("peak_earnings_warning"):
+            ratio = pe.get("peak_to_mid_cycle_ratio")
+            failure_modes.append(
+                f"存在周期顶部高基数陷阱（当前净利为中周期中枢 {ratio}x），按高点盈利外推易接飞刀"
+            )
+            kill_criteria.append("核心产品价格/景气度跌破中周期均值")
+
+    if isinstance(forensics_gate, dict):
+        combos = forensics_gate.get("combo_triggers") or []
+        if combos or forensics_gate.get("gate_action") in {"VETO", "REDUCE"}:
+            failure_modes.append(
+                f"Forensics 排雷门禁 {forensics_gate.get('gate_action')}（脆弱度 {forensics_gate.get('fragility_score')}，组合拳：{', '.join(combos) or '无'}）"
+            )
+            kill_criteria.append("财报组合拳异常（如存贷双高或营运资本恶化）无法在附注中合理解释")
+
+    if isinstance(risk_monitor, dict) and (risk_monitor.get("triggered_count") or 0) > 0:
+        top_rules = [a.get("rule_id") for a in (risk_monitor.get("triggered_alerts") or [])[:3]]
+        failure_modes.append(
+            f"Risk Monitor 触发 {risk_monitor.get('triggered_count')} 项风险规则（{', '.join(str(r) for r in top_rules)}）"
+        )
+        kill_criteria.append("治理/质押/商誉/ST 类高危警报未在约定窗口内解除")
+
+    if not failure_modes:
+        failure_modes.append("若行业竞争格局恶化引发价格战，或核心下游需求增速放缓，当前盈利中枢可能下移")
+    if not kill_criteria:
+        kill_criteria.append("连续 2 个季度扣非净利同比下滑超 15% 且 OCF/NI 跌破 0.7")
+
+    bear_thesis = "；".join(failure_modes[:3])
+    return {
+        "bear_case_thesis": bear_thesis,
+        "failure_modes": failure_modes,
+        "kill_criteria": kill_criteria,
+        "variant_perception": {
+            "market_implied_growth": implied_g,
+            "researcher_base_growth": None,
+            "consensus_divergence_notes": (
+                f"当前市场隐含 5Y FCF CAGR={float(implied_g):.1%}，请明确研究员假设与市场一致预期的差值依据"
+                if implied_g is not None
+                else "请补充研究员盈利假设与市场一致预期（Consensus EPS）的核心分歧点"
+            ),
+        },
     }
 
 
@@ -228,6 +312,10 @@ def seed_cpe_from_ledgers(
     peer_ledgers: list[CanonicalFinancialLedger | dict[str, Any]],
     *,
     as_of_date: str | None = None,
+    evr_verdict: dict[str, Any] | None = None,
+    fq_verdict: dict[str, Any] | None = None,
+    forensics_gate: dict[str, Any] | None = None,
+    risk_monitor: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Seed quantitative peer-comparison claims and peer cluster drafts into a research case.
 
@@ -317,6 +405,21 @@ def seed_cpe_from_ledgers(
         json.dumps(claims_doc, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+    if case.cpe_verdict_path.exists():
+        cpe_v = json.loads(case.cpe_verdict_path.read_text(encoding="utf-8"))
+        rt = cpe_v.get("red_team_premortem") or {}
+        if not rt.get("bear_case_thesis"):
+            cpe_v["red_team_premortem"] = build_red_team_premortem(
+                evr_verdict=evr_verdict,
+                fq_verdict=fq_verdict,
+                forensics_gate=forensics_gate,
+                risk_monitor=risk_monitor,
+            )
+            case.cpe_verdict_path.write_text(
+                json.dumps(cpe_v, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
 
     record_module_status(
         case.root,

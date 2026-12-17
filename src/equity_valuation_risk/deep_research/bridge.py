@@ -8,12 +8,14 @@ preserving complete independence of every underlying EVR module (``core``,
 from __future__ import annotations
 
 import json
+import re
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from equity_valuation_risk.agent_bridge.dossier import generate_investigation_dossier
 from equity_valuation_risk.core.ledger import (
+    AccountingArchetype,
     AuditOpinionType,
     CanonicalFinancialLedger,
     FinancialPeriod,
@@ -27,6 +29,17 @@ from equity_valuation_risk.deep_research.case import (
 from equity_valuation_risk.deep_research.cpe import scaffold_cpe, seed_cpe_from_ledgers
 from equity_valuation_risk.deep_research.fqe import run_fqe
 from equity_valuation_risk.deep_research.qa import run_qa
+from equity_valuation_risk.forensics.adapters.financial_fetcher import merge_risk_monitor_signals
+from equity_valuation_risk.forensics.cli import run_single_payload as run_forensics_payload
+from equity_valuation_risk.forensics.engine.scoring import (
+    classify_financial_subtype,
+    classify_sector_profile,
+)
+from equity_valuation_risk.risk_monitor.engine.evaluator import SEVERITY_RANK, RuleEvaluator
+from equity_valuation_risk.risk_monitor.engine.registry import FeatureRegistry, FeatureValue
+from equity_valuation_risk.risk_monitor.orchestrator.runner import load_active_rules
+
+_CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
 
 
 def _ensure_ledger(obj: CanonicalFinancialLedger | dict[str, Any]) -> CanonicalFinancialLedger:
@@ -49,6 +62,33 @@ def _map_audit_opinion(opinion: AuditOpinionType | str) -> str:
     return mapping.get(val.strip().upper(), "unqualified")
 
 
+def _infer_market_from_symbol(symbol: str, instrument_id: str = "") -> str:
+    s = str(symbol or instrument_id or "").strip().upper()
+    if s.endswith((".SH", ".SZ", ".BJ")) or (len(s) == 6 and s.isdigit()):
+        return "CN"
+    if s.endswith(".HK") or (len(s) == 5 and s.isdigit()):
+        return "HK"
+    if s and any(ch.isalpha() for ch in s):
+        return "US"
+    return "CN"
+
+
+def _select_pit_periods(
+    canonical: CanonicalFinancialLedger,
+    decision_at: str | None = None,
+) -> tuple[str, list[FinancialPeriod], list[FinancialPeriod]]:
+    eff_as_of = decision_at or canonical.as_of or date.today().isoformat()
+    periods = canonical.pit_periods(eff_as_of) if eff_as_of else sorted(
+        canonical.periods, key=lambda p: p.report_period
+    )
+    if not periods:
+        raise ValueError(
+            f"No PIT-eligible financial periods found for {canonical.symbol} as of {eff_as_of}"
+        )
+    annual_periods = [p for p in periods if str(p.report_period).endswith("-12-31")]
+    return eff_as_of, periods, annual_periods
+
+
 def _period_to_fqe_dict(period: FinancialPeriod) -> dict[str, Any]:
     cash_val = period.monetary_funds if period.monetary_funds else period.cash_and_equivalents_end
     st_debt = period.short_term_debt + period.noncurrent_liab_1y
@@ -66,12 +106,14 @@ def _period_to_fqe_dict(period: FinancialPeriod) -> dict[str, Any]:
         "capex": abs(period.capex),
         "cash": cash_val,
         "accounts_receivable": period.accounts_receivable,
+        "other_receivables": period.other_receivables,
         "inventory": period.inventory,
         "goodwill": period.goodwill,
         "total_debt": total_debt,
         "short_term_debt": st_debt,
         "equity": period.parent_equity,
         "total_assets": period.total_assets,
+        "total_liabilities": period.total_liabilities,
         "source": f"EVR CanonicalFinancialLedger (published {period.published_date or period.known_at})",
     }
 
@@ -87,18 +129,12 @@ def ledger_to_fqe_facts(
 ) -> dict[str, Any]:
     """Convert an EVR ``CanonicalFinancialLedger`` into an FQE ``financial_facts.json`` payload."""
     canonical = _ensure_ledger(ledger)
-    eff_as_of = decision_at or canonical.as_of or date.today().isoformat()
-    periods = canonical.pit_periods(eff_as_of) if eff_as_of else sorted(
-        canonical.periods, key=lambda p: p.report_period
-    )
-    if not periods:
-        raise ValueError(
-            f"No PIT-eligible financial periods found for {canonical.symbol} as of {eff_as_of}"
-        )
-    if annual_only:
-        annual_periods = [p for p in periods if str(p.report_period).endswith("-12-31")]
-        if len(annual_periods) >= 2:
-            periods = annual_periods
+    eff_as_of, periods, annual_periods = _select_pit_periods(canonical, decision_at)
+    latest_interim_dict: dict[str, Any] | None = None
+    if annual_only and len(annual_periods) >= 2:
+        if periods[-1].report_period > annual_periods[-1].report_period:
+            latest_interim_dict = _period_to_fqe_dict(periods[-1])
+        periods = annual_periods
 
     latest = periods[-1]
     gov = canonical.governance
@@ -109,11 +145,43 @@ def ledger_to_fqe_facts(
     has_inquiry = bool(gov.inquiry_letters or gov.regulatory_measures)
     pledge_flag = gov.pledge_ratio_pct >= 30.0 or gov.pledge_near_liquidation_pct > 0.0
 
+    auto_adjustments: list[dict[str, Any]] = list(manual_adjustments or [])
+    if not auto_adjustments and latest.net_profit_parent:
+        non_rec = latest.non_recurring_gain
+        if non_rec == 0.0 and latest.deducted_net_profit not in (0.0, latest.net_profit_parent):
+            non_rec = latest.net_profit_parent - latest.deducted_net_profit
+        if abs(non_rec) >= abs(latest.net_profit_parent) * 0.01:
+            auto_adjustments.append({
+                "id": f"adj_auto_non_recurring_{latest.report_period}",
+                "period": latest.report_period,
+                "category": "non_recurring",
+                "sub_category": "non_recurring_gain_loss",
+                "direction": "subtract" if non_rec > 0 else "add",
+                "amount": round(abs(non_rec), 2),
+                "impact_area": "net_income",
+                "reason": "自动剥离非经常性损益（归母净利润与扣非归母净利润差额）",
+                "source": "EVR CanonicalFinancialLedger",
+            })
+        elif abs(latest.fair_value_change_gain) >= abs(latest.net_profit_parent) * 0.02:
+            fv = latest.fair_value_change_gain
+            auto_adjustments.append({
+                "id": f"adj_auto_fv_change_{latest.report_period}",
+                "period": latest.report_period,
+                "category": "non_recurring",
+                "sub_category": "fair_value_change",
+                "direction": "subtract" if fv > 0 else "add",
+                "amount": round(abs(fv), 2),
+                "impact_area": "net_income",
+                "reason": "自动剥离公允价值变动损益",
+                "source": "EVR CanonicalFinancialLedger",
+            })
+
     clean_ticker = canonical.symbol.split(".")[0].strip() if canonical.symbol else canonical.instrument_id
-    return {
+    payload_out: dict[str, Any] = {
         "company": canonical.name or clean_ticker,
         "ticker": clean_ticker,
         "instrument_id": canonical.instrument_id,
+        "archetype": canonical.archetype.value,
         "as_of_date": eff_as_of,
         "currency": currency,
         "unit": unit,
@@ -122,13 +190,377 @@ def ledger_to_fqe_facts(
         "governance": {
             "audit_opinion": _map_audit_opinion(latest.audit_opinion),
             "restatement_in_last_5y": has_restatement,
-            "cfo_turnover_in_last_3y": False,
+            "cfo_turnover_in_last_3y": None,
             "regulatory_inquiry_in_last_3y": has_inquiry,
-            "related_party_transactions_flag": False,
+            "related_party_transactions_flag": None,
             "equity_pledge_flag": pledge_flag,
         },
-        "one_off_adjustments": list(manual_adjustments or []),
+        "one_off_adjustments": auto_adjustments,
     }
+    if latest_interim_dict is not None:
+        payload_out["latest_interim_period"] = latest_interim_dict
+    return payload_out
+
+
+def ledger_to_risk_monitor_features(
+    ledger: CanonicalFinancialLedger | dict[str, Any],
+    *,
+    decision_at: str | None = None,
+    extra_features: dict[str, Any] | None = None,
+) -> dict[str, FeatureValue]:
+    """Derive deterministic Risk Monitor features from a PIT ``CanonicalFinancialLedger``."""
+    canonical = _ensure_ledger(ledger)
+    eff_as_of, periods, annual_periods = _select_pit_periods(canonical, decision_at)
+    eval_periods = annual_periods if annual_periods else periods
+    latest = eval_periods[-1]
+    prev = eval_periods[-2] if len(eval_periods) >= 2 else None
+    gov = canonical.governance
+    src = "EVR CanonicalFinancialLedger"
+    market = _infer_market_from_symbol(canonical.symbol, canonical.instrument_id)
+
+    def _fv(val: Any, source: str = src) -> FeatureValue:
+        return FeatureValue(
+            value=val,
+            as_of=eff_as_of,
+            source=source,
+            quality="missing" if val is None else "ok",
+        )
+
+    clean_name = str(canonical.name or "").strip()
+    is_st_flag = bool(
+        gov.is_st
+        or bool(_CN_ST_NAME_RE.search(clean_name))
+        or "退" in clean_name
+    )
+
+    neg_profit_streak = 0
+    for p in reversed(eval_periods):
+        eff_ni = min(p.net_profit_parent, p.deducted_net_profit) if p.deducted_net_profit != 0.0 else p.net_profit_parent
+        if eff_ni < 0:
+            neg_profit_streak += 1
+        else:
+            break
+
+    features: dict[str, FeatureValue] = {
+        "st_flag": _fv(is_st_flag),
+        "net_profit_negative_years": _fv(neg_profit_streak),
+        "auditor_changed": _fv(bool(gov.auditor_changed_recently)),
+        "major_violation_case": _fv(bool(gov.regulatory_measures)),
+        "audit_opinion_adverse": _fv(
+            latest.audit_opinion in (
+                AuditOpinionType.ADVERSE,
+                AuditOpinionType.DISCLAIMER,
+                AuditOpinionType.QUALIFIED,
+            )
+        ),
+        "pledge_ratio_controller": _fv(round(max(gov.pledge_ratio_pct, 0.0) / 100.0, 4)),
+    }
+
+    if latest.total_assets > 0:
+        features["net_assets_negative"] = _fv(bool(latest.parent_equity <= 0))
+
+    if latest.revenue > 0:
+        rev_below = bool(market == "CN" and latest.revenue < 3e8)
+        features["operating_revenue_below_threshold"] = _fv(rev_below)
+
+    if latest.parent_equity > 0:
+        features["goodwill_to_equity"] = _fv(round(max(latest.goodwill, 0.0) / latest.parent_equity, 4))
+    elif latest.goodwill > 0:
+        features["goodwill_to_equity"] = _fv(1.0)
+
+    if prev is not None and abs(prev.net_profit_parent) > 0:
+        features["profit_growth_yoy"] = _fv(
+            round((latest.net_profit_parent - prev.net_profit_parent) / abs(prev.net_profit_parent), 4)
+        )
+
+    if latest.net_profit_parent > 0:
+        features["cashflow_to_netprofit_ttm"] = _fv(
+            round(latest.ocf / latest.net_profit_parent, 4)
+        )
+
+    if gov.pledge_near_liquidation_pct > 0:
+        features["distance_to_margin_call"] = _fv(
+            round(max(0.01, 0.12 - gov.pledge_near_liquidation_pct / 100.0), 4)
+        )
+
+    if gov.lockup_unlock_90d_pct > 0:
+        features["unlock_ratio_90d"] = _fv(round(gov.lockup_unlock_90d_pct / 100.0, 4))
+    if gov.lockup_unlock_adv_multiple > 0:
+        features["unlock_value_to_adv20"] = _fv(round(gov.lockup_unlock_adv_multiple, 4))
+    if gov.major_holder_reduction_pct > 0:
+        red_ratio = round(gov.major_holder_reduction_pct / 100.0, 4)
+        features["planned_reduction_ratio"] = _fv(red_ratio)
+        features["major_holder_reduction_plan_ratio"] = _fv(red_ratio)
+
+    if extra_features:
+        for k, v in extra_features.items():
+            features[k] = v if isinstance(v, FeatureValue) else _fv(v, source="external_input")
+
+    return features
+
+
+def run_ledger_risk_monitor(
+    ledger: CanonicalFinancialLedger | dict[str, Any],
+    *,
+    decision_at: str | None = None,
+    extra_features: dict[str, Any] | None = None,
+    event_flags: set[str] | None = None,
+) -> dict[str, Any]:
+    """Evaluate active Risk Monitor rules deterministically against ledger + external features."""
+    canonical = _ensure_ledger(ledger)
+    eff_as_of = decision_at or canonical.as_of or date.today().isoformat()
+    security_id = canonical.symbol or canonical.instrument_id or "UNKNOWN"
+
+    registry = FeatureRegistry()
+    raw_features = ledger_to_risk_monitor_features(
+        canonical,
+        decision_at=eff_as_of,
+        extra_features=extra_features,
+    )
+    expanded = registry.expand_feature_map(raw_features)
+    evaluator = RuleEvaluator(registry=registry)
+    rules = [
+        r for r in load_active_rules()
+        if r.get("rule_type") in {"single_dimension", "event_only", "cross_dimension"}
+    ]
+
+    triggered_alerts: list[dict[str, Any]] = []
+    clear_count = 0
+    degraded_count = 0
+    max_sev = "clear"
+    max_rank = -1
+
+    for rule in rules:
+        res = evaluator.evaluate_rule(
+            rule=rule,
+            security_id=security_id,
+            as_of_date=eff_as_of,
+            raw_features=expanded,
+            event_flags=event_flags,
+            pre_expanded=True,
+        )
+        if res.status == "triggered":
+            alert = res.to_alert_dict()
+            triggered_alerts.append(alert)
+            rank = SEVERITY_RANK.get(res.severity, 0)
+            if rank > max_rank:
+                max_rank = rank
+                max_sev = res.severity
+        elif res.status == "clear":
+            clear_count += 1
+        else:
+            degraded_count += 1
+
+    if max_sev == "critical":
+        gate_action = "VETO"
+    elif max_sev == "high":
+        gate_action = "WATCH"
+    else:
+        gate_action = "PASS"
+
+    # Build normalized risk signals for downstream Forensics ingestion
+    gov = canonical.governance
+    st_triggered = any(a.get("rule_id", "").startswith("ST_") for a in triggered_alerts)
+    st_score = 90.0 if (st_triggered or gov.is_st) else (70.0 if gov.delist_risk_flags else 0.0)
+    pledge_fv = expanded.get("pledge_ratio_controller")
+    pledge_pct = round(float(pledge_fv.value) * 100.0, 2) if (pledge_fv and pledge_fv.value is not None) else gov.pledge_ratio_pct
+    red_fv = expanded.get("planned_reduction_ratio") or expanded.get("major_holder_reduction_plan_ratio")
+    insider_intensity = round(min(100.0, float(red_fv.value) * 1000.0), 2) if (red_fv and red_fv.value is not None) else 0.0
+
+    signals: dict[str, float] = {
+        "equity_pledge_ratio_pct": pledge_pct,
+        "st_delist_risk_score": st_score,
+    }
+    if insider_intensity > 0:
+        signals["insider_net_sell_intensity"] = insider_intensity
+
+    return {
+        "schema_version": "1.0.0",
+        "symbol": security_id,
+        "name": canonical.name,
+        "as_of_date": eff_as_of,
+        "evaluated_rules_count": len(rules),
+        "triggered_count": len(triggered_alerts),
+        "clear_count": clear_count,
+        "degraded_count": degraded_count,
+        "max_severity": max_sev,
+        "gate_action": gate_action,
+        "triggered_rule_ids": [a["rule_id"] for a in triggered_alerts],
+        "triggered_alerts": triggered_alerts,
+        "signals": signals,
+    }
+
+
+def ledger_to_forensics_payload(
+    ledger: CanonicalFinancialLedger | dict[str, Any],
+    *,
+    decision_at: str | None = None,
+    risk_monitor_payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Convert an EVR ``CanonicalFinancialLedger`` into a Fundamental Forensics v2.0 payload."""
+    canonical = _ensure_ledger(ledger)
+    eff_as_of, periods, annual_periods = _select_pit_periods(canonical, decision_at)
+    eval_periods = annual_periods if len(annual_periods) >= 2 else periods
+    latest = eval_periods[-1]
+    prev = eval_periods[-2] if len(eval_periods) >= 2 else None
+    gov = canonical.governance
+
+    archetype_map = {
+        AccountingArchetype.FINANCIAL: "FINANCIAL",
+        AccountingArchetype.REAL_ESTATE: "CONTRACT_HEAVY",
+        AccountingArchetype.CONTRACT_HEAVY: "CONTRACT_HEAVY",
+        AccountingArchetype.DEFENSE_SEASONAL: "DEFENSE_SEASONAL",
+    }
+    profile = archetype_map.get(canonical.archetype) or classify_sector_profile(
+        "", canonical.name or ""
+    )
+    fin_subtype = (
+        classify_financial_subtype("", canonical.name or "")
+        if profile == "FINANCIAL"
+        else None
+    )
+
+    cash = latest.monetary_funds if latest.monetary_funds else latest.cash_and_equivalents_end
+    ta = latest.total_assets
+    tl = latest.total_liabilities
+    eq = latest.parent_equity
+    short_debt = latest.short_term_debt + latest.noncurrent_liab_1y
+    interest_debt = short_debt + latest.long_term_debt + latest.bonds_payable + latest.lease_liabilities
+
+    def _yoy_pct(cur_val: float, prev_val: float | None) -> float | None:
+        if prev_val is None or prev_val <= 0:
+            return None
+        return round((cur_val - prev_val) / prev_val * 100.0, 2)
+
+    rev_yoy = _yoy_pct(latest.revenue, prev.revenue if prev else None)
+    ar_yoy = _yoy_pct(latest.accounts_receivable, prev.accounts_receivable if prev else None)
+    inv_yoy = _yoy_pct(latest.inventory, prev.inventory if prev else None)
+
+    signals: dict[str, float | None] = {
+        "ocf_ltm": round(latest.ocf, 2),
+        "net_income_ltm": round(latest.net_profit_parent, 2),
+        "ocf_to_net_income": (
+            round(latest.ocf / latest.net_profit_parent, 4)
+            if latest.net_profit_parent > 0
+            else None
+        ),
+        "revenue_growth_yoy_pct": rev_yoy,
+        "receivables_to_revenue_pct": (
+            round(latest.accounts_receivable / latest.revenue * 100.0, 2)
+            if latest.revenue > 0
+            else None
+        ),
+        "ar_rev_scissors_pct": (
+            round(ar_yoy - rev_yoy, 2)
+            if (ar_yoy is not None and rev_yoy is not None)
+            else None
+        ),
+        "sloan_accrual_ratio_pct": (
+            round((latest.net_profit_parent - latest.ocf) / ta * 100.0, 2)
+            if ta > 0
+            else None
+        ),
+        "inventory_to_assets_pct": (
+            round(latest.inventory / ta * 100.0, 2)
+            if ta > 0
+            else None
+        ),
+        "inventory_growth_yoy_pct": inv_yoy,
+        "inv_rev_scissors_pct": (
+            round(inv_yoy - rev_yoy, 2)
+            if (inv_yoy is not None and rev_yoy is not None)
+            else None
+        ),
+        "goodwill_to_equity_pct": (
+            (100.0 if latest.goodwill > 0 else 0.0)
+            if eq <= 0
+            else round(latest.goodwill / eq * 100.0, 2)
+        ),
+        "other_receivables_to_assets_pct": (
+            round(latest.other_receivables / ta * 100.0, 2)
+            if ta > 0
+            else None
+        ),
+        "cash_to_short_debt": (
+            round(cash / short_debt, 3)
+            if short_debt > 0
+            else (9.99 if cash > 0 else None)
+        ),
+        "cash_to_assets_pct": (
+            round(cash / ta * 100.0, 2)
+            if ta > 0
+            else None
+        ),
+        "interest_debt_to_assets_pct": (
+            round(interest_debt / ta * 100.0, 2)
+            if ta > 0
+            else None
+        ),
+        "interest_yield_spread_pct": (
+            round((latest.interest_expense / interest_debt - latest.interest_income / cash) * 100.0, 2)
+            if (interest_debt > 0 and cash > 0 and (latest.interest_expense > 0 or latest.interest_income > 0))
+            else None
+        ),
+        "debt_to_assets_pct": (
+            round(tl / ta * 100.0, 2)
+            if ta > 0
+            else None
+        ),
+    }
+
+    if profile == "FINANCIAL":
+        if ta > 0:
+            signals["equity_to_assets_pct"] = round(eq / ta * 100.0, 2)
+        ni_yoy = _yoy_pct(latest.net_profit_parent, prev.net_profit_parent if prev else None)
+        if ni_yoy is not None:
+            signals["net_income_growth_yoy_pct"] = ni_yoy
+
+    clean_name = str(canonical.name or "").strip()
+    if gov.is_st or bool(_CN_ST_NAME_RE.search(clean_name)) or "退" in clean_name:
+        signals["st_delist_risk_score"] = 90.0
+    elif eq <= 0 and ta > 0:
+        signals["st_delist_risk_score"] = 85.0
+    elif gov.delist_risk_flags:
+        signals["st_delist_risk_score"] = 70.0
+    else:
+        signals["st_delist_risk_score"] = 0.0
+
+    if gov.pledge_ratio_pct > 0:
+        signals["equity_pledge_ratio_pct"] = round(gov.pledge_ratio_pct, 2)
+
+    mit_notes: list[str] = []
+    mit_credit = 0.0
+    if profile != "FINANCIAL":
+        csd = signals.get("cash_to_short_debt")
+        if csd is not None and csd >= 3.0 and (signals.get("cash_to_assets_pct") or 0.0) < 35.0:
+            mit_credit += 2.5
+            mit_notes.append("现金对短债覆盖充裕 (>=3x)")
+        if latest.net_profit_parent > 0 and latest.ocf >= latest.net_profit_parent * 1.05:
+            mit_credit += 2.5
+            mit_notes.append("经营现金流完整覆盖归母净利润")
+
+    payload: dict[str, Any] = {
+        "schema_version": "2.0.0",
+        "as_of_date": eff_as_of,
+        "symbol": canonical.symbol or canonical.instrument_id or "UNKNOWN",
+        "name": canonical.name or canonical.symbol,
+        "market": _infer_market_from_symbol(canonical.symbol, canonical.instrument_id),
+        "industry_name": "",
+        "sector_profile": profile,
+        "report_period": latest.report_period,
+        "data_source": ", ".join(canonical.data_sources) if canonical.data_sources else "EVR CanonicalFinancialLedger",
+        "signals": signals,
+        "mitigants": {"credit": round(mit_credit, 2), "notes": mit_notes},
+        "invalidators": [
+            "连续两个报告期经营现金流净额/归母净利润回升至 1.0 以上",
+            "应收与存货同比增速回落至营收增速以下且现金短债比恢复至 1.5 以上",
+        ],
+    }
+    if fin_subtype:
+        payload["financial_subtype"] = fin_subtype
+    if risk_monitor_payload:
+        payload = merge_risk_monitor_signals(payload, risk_monitor_payload)
+    return payload
 
 
 def run_research_workbench(
@@ -145,6 +577,12 @@ def run_research_workbench(
     manual_adjustments: list[dict[str, Any]] | None = None,
     peer_ledgers: list[CanonicalFinancialLedger | dict[str, Any]] | None = None,
     run_evr_core: bool = True,
+    run_risk_monitor: bool = True,
+    risk_monitor_features: dict[str, Any] | None = None,
+    risk_monitor_report: dict[str, Any] | None = None,
+    run_forensics: bool = True,
+    forensics_preset: str = "standard",
+    forensics_payload: dict[str, Any] | None = None,
     run_fqe_engine: bool = True,
     init_cpe_scaffold: bool = False,
     run_qa_audit: bool = True,
@@ -242,7 +680,80 @@ def run_research_workbench(
             "dossier": dossier,
         }
 
-    # 2. Optional FQE engine
+    # 2. Optional Risk Monitor deterministic rule evaluation (runs before Forensics so signals feed forward)
+    rm_assessment: dict[str, Any] | None = None
+    if run_risk_monitor and (risk_monitor_report is not None or canonical is not None):
+        if risk_monitor_report is not None:
+            rm_assessment = dict(risk_monitor_report)
+        elif canonical is not None:
+            rm_assessment = run_ledger_risk_monitor(
+                canonical,
+                decision_at=resolved_as_of,
+                extra_features=risk_monitor_features,
+            )
+        if rm_assessment is not None:
+            case.risk_monitor_dir.mkdir(parents=True, exist_ok=True)
+            case.risk_assessment_path.write_text(
+                json.dumps(rm_assessment, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            record_module_status(
+                case.root,
+                "risk_monitor",
+                status="completed",
+                artifacts={"risk_assessment": str(case.risk_assessment_path)},
+                summary={
+                    "gate_action": rm_assessment.get("gate_action"),
+                    "max_severity": rm_assessment.get("max_severity"),
+                    "triggered_count": rm_assessment.get("triggered_count", 0),
+                    "triggered_rule_ids": rm_assessment.get("triggered_rule_ids") or [],
+                },
+            )
+            results["modules"]["risk_monitor"] = rm_assessment
+
+    # 3. Optional Fundamental Forensics v2.0 (combos, fragility scorecard, red-flag graph, gate)
+    forensics_gate_dict: dict[str, Any] | None = None
+    if run_forensics and (forensics_payload is not None or canonical is not None):
+        f_payload = (
+            merge_risk_monitor_signals(forensics_payload, rm_assessment)
+            if (forensics_payload is not None and rm_assessment is not None)
+            else (
+                dict(forensics_payload)
+                if forensics_payload is not None
+                else ledger_to_forensics_payload(
+                    canonical,  # type: ignore[arg-type]
+                    decision_at=resolved_as_of,
+                    risk_monitor_payload=rm_assessment,
+                )
+            )
+        )
+        forensics_res = run_forensics_payload(
+            f_payload,
+            case.root,
+            preset=forensics_preset,
+        )
+        forensics_gate_dict = forensics_res["forensics_gate"]
+        record_module_status(
+            case.root,
+            "forensics",
+            status="completed",
+            artifacts={
+                "forensics_gate": str(case.forensics_gate_path),
+                "fragility_scorecard": str(case.forensics_scorecard_path),
+                "red_flag_graph": str(case.forensics_graph_path),
+                "monitor_plan": str(case.forensics_monitor_plan_path),
+            },
+            summary={
+                "gate_action": forensics_gate_dict.get("gate_action"),
+                "fragility_score": forensics_gate_dict.get("fragility_score"),
+                "band": forensics_gate_dict.get("band"),
+                "combo_triggers": forensics_gate_dict.get("combo_triggers") or [],
+                "valuation_haircut_pct": forensics_gate_dict.get("valuation_haircut_pct", 0.0),
+            },
+        )
+        results["modules"]["forensics"] = forensics_res
+
+    # 4. Optional FQE engine
     if run_fqe_engine:
         if fqe_payload is None and canonical is not None:
             fqe_payload = ledger_to_fqe_facts(
@@ -258,7 +769,7 @@ def run_research_workbench(
             )
             results["modules"]["fqe"] = fqe_res["verdict"]
 
-    # 3. Optional CPE scaffolding or peer seeding
+    # 5. Optional CPE scaffolding or peer seeding
     if peer_ledgers and canonical is not None:
         seed_res = seed_cpe_from_ledgers(
             case.root,
@@ -277,7 +788,7 @@ def run_research_workbench(
         )
         results["modules"]["cpe"] = {k: str(v) for k, v in paths.items()}
 
-    # 4. Optional Deep Research QA (automatically cross-checks EVR verdict if present)
+    # 6. Optional Deep Research QA (automatically cross-checks EVR, Forensics, and Risk Monitor)
     if run_qa_audit and case.fq_verdict_path.exists():
         qa_report = run_qa(
             case.root,
@@ -287,7 +798,7 @@ def run_research_workbench(
         )
         results["modules"]["qa"] = qa_report
 
-    # 5. Optional IC Memo Markdown rendering
+    # 7. Optional IC Memo Markdown rendering
     if render_memo:
         from equity_valuation_risk.presentation.research_memo import render_case_memo
 

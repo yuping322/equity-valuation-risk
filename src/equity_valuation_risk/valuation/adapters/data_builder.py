@@ -194,14 +194,28 @@ def _is_cyclical_industry(industry_name: str) -> bool:
     )
 
 
-def infer_industry_routing(industry_name: str) -> Tuple[Optional[str], Dict[str, float], List[str]]:
+def infer_industry_routing(
+    industry_name: str,
+    company_name: str = "",
+    symbol: str = "",
+) -> Tuple[Optional[str], Dict[str, float], List[str]]:
     """
     Map Shenwan / EastMoney / HK industry label to valuation model weights and practical notes.
     Returns (industry_model_type, model_weights, routing_notes).
     NOTE: Weight key for industry models is `"industry"` (matching core/engine.py).
     """
     ind = (industry_name or "").lower()
-    # Guard: REITs and Real Estate companies (including 'Finance - Real Estate') must NOT be routed to Bank/Insurer P/B-ROE.
+    # Guard 1: Exchanges & Financial Data/Rating/Payment Infrastructure must NOT be routed to Bank/Insurer P/B-ROE.
+    sym_u = str(symbol or "").strip().upper()
+    sym_base = sym_u.split(".")[0] if sym_u else ""
+    comp_l = str(company_name or "").lower()
+    exch_tickers = {"ICE", "CME", "NDAQ", "CBOE", "MKTX", "SPGI", "MCO", "MSCI", "FDS", "V", "MA", "00388", "0388"}
+    exch_kw = ("exchange", "交易所", "clearing", "credit rating", "ratings", "credit bureau", "financial data", "market data", "payment")
+    if sym_u in exch_tickers or sym_base in exch_tickers or any(k in comp_l or k in ind for k in exch_kw):
+        return None, {"dcf": 0.6, "comps": 0.4}, [
+            f"检测到交易所/金融信息基础设施（{symbol or company_name or industry_name}），按轻资本现金流 DCF + 可比估值处理，避免误入银行/保险 P/B-ROE 模型。"
+        ]
+    # Guard 2: REITs and Real Estate companies (including 'Finance - Real Estate') must NOT be routed to Bank/Insurer P/B-ROE.
     if any(k in ind for k in ("real estate investment trust", "reit", "real estate", "不动产信托", "房产信托")):
         return None, {"dcf": 0.5, "comps": 0.5}, [
             f"检测到地产/REITs 行业（{industry_name}），按周期/资产型 DCF + 可比估值权重处理，避免误入银行/保险 P/B-ROE 模型。"
@@ -484,7 +498,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             comps_multiples[mk] = st
 
     # 7. Industry routing, WACC (`cost_of_capital`), and Industry Model assembly
-    industry_model_type, model_weights, routing_notes = infer_industry_routing(industry_name)
+    industry_model_type, model_weights, routing_notes = infer_industry_routing(industry_name, company_name=company_name, symbol=symbol)
     rf_spot = float(bundle.get("risk_free_rate", 0.022))
     # Use a long-term normalized risk-free floor (2.2% for CN) in perpetual DCF discounting to avoid spot deflation distortion
     rf = max(rf_spot, 0.022) if market == "CN" else max(rf_spot, 0.030)

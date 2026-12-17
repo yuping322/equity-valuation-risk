@@ -47,6 +47,14 @@ class ResearchCase:
         return self.root / "competitive_positioning"
 
     @property
+    def forensics_dir(self) -> Path:
+        return self.root / "forensics"
+
+    @property
+    def risk_monitor_dir(self) -> Path:
+        return self.root / "risk_monitor"
+
+    @property
     def integrated_dir(self) -> Path:
         return self.root / "integrated"
 
@@ -65,6 +73,26 @@ class ResearchCase:
     @property
     def evr_dossier_path(self) -> Path:
         return self.raw_evr_dir / "dossier.json"
+
+    @property
+    def forensics_gate_path(self) -> Path:
+        return self.forensics_dir / "forensics_gate.json"
+
+    @property
+    def forensics_scorecard_path(self) -> Path:
+        return self.forensics_dir / "fragility_scorecard.json"
+
+    @property
+    def forensics_graph_path(self) -> Path:
+        return self.forensics_dir / "red_flag_graph.json"
+
+    @property
+    def forensics_monitor_plan_path(self) -> Path:
+        return self.forensics_dir / "90d_monitor_plan.json"
+
+    @property
+    def risk_assessment_path(self) -> Path:
+        return self.risk_monitor_dir / "risk_assessment.json"
 
     @property
     def financial_facts_path(self) -> Path:

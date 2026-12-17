@@ -209,7 +209,7 @@ def test_unified_workbench_and_evr_cross_qa_checks(tmp_path: Path) -> None:
         run_fqe_engine=True,
         run_qa_audit=True,
     )
-    assert set(result["modules"].keys()) == {"evr_core", "fqe", "cpe", "qa"}
+    assert set(result["modules"].keys()) == {"evr_core", "risk_monitor", "forensics", "fqe", "cpe", "qa"}
     assert ResearchCase(case_dir).evr_verdict_path.is_file()
     assert ResearchCase(case_dir).evr_dossier_path.is_file()
     assert result["modules"]["qa"]["severity_counts"]["Critical"] == 0
@@ -327,7 +327,7 @@ def test_mcp_deep_research_tools_end_to_end(tmp_path: Path) -> None:
         run_qa_audit=True,
         render_memo=True,
     )
-    assert set(wb["modules"].keys()) == {"evr_core", "fqe", "cpe", "qa", "memo"}
+    assert set(wb["modules"].keys()) == {"evr_core", "risk_monitor", "forensics", "fqe", "cpe", "qa", "memo"}
 
     qa_res = evr_run_research_qa(case_dir)
     assert qa_res["severity_counts"]["Critical"] == 0
