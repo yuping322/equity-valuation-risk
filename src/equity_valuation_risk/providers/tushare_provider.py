@@ -636,7 +636,9 @@ class TushareProvider:
             "pledge_stat", {"ts_code": ts_code}, warnings, missing_endpoints
         )
         pledge_rows = [
-            r for r in pledge_rows if _fmt_ymd_iso(r.get("end_date")) <= cutoff
+            r
+            for r in pledge_rows
+            if (end_d := _fmt_ymd_iso(r.get("end_date"))) and end_d <= cutoff
         ]
         pledge_rows.sort(key=lambda r: _fmt_ymd_iso(r.get("end_date")))
         pledge_ratio = 0.0

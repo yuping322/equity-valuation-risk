@@ -74,6 +74,9 @@ TIER_2_ROOT_DOMAINS: frozenset[str] = frozenset(
         "apnews.com",
         "xinhuanet.com",
         "news.cn",
+        "businesswire.com",
+        "prnewswire.com",
+        "globenewswire.com",
     }
 )
 
@@ -138,7 +141,9 @@ _IR_PATH_HINTS: tuple[str, ...] = (
     "/annual-report",
     "/sec-filings",
     "/financial-reports",
+    "/financial-report",
     "/earnings",
+    "/media-releases/",
 )
 
 _HIGH_ACTION_RATINGS: frozenset[str] = frozenset(
@@ -169,6 +174,16 @@ _GENERIC_PORTAL_PATHS: frozenset[str] = frozenset(
 _SPECIFIC_DOC_QUERY_KEYS: tuple[str, ...] = ("seq=", "announcementid=", "docid=", "rptid=", "accession=")
 
 
+_SPECIFIC_DOC_PATH_HINTS: tuple[str, ...] = (
+    "/news-details/",
+    "/press-releases/",
+    "/news-releases/",
+    "/financial-releases/",
+    "/sec-filings-details/",
+    "/events-and-presentations/",
+)
+
+
 def _is_generic_portal_url(path: str, query: str) -> bool:
     norm_path = (path or "").strip().lower()
     norm_query = (query or "").strip().lower()
@@ -177,6 +192,8 @@ def _is_generic_portal_url(path: str, query: str) -> bool:
         return False
     if norm_path in _GENERIC_PORTAL_PATHS:
         return True
+    if any(hint in norm_path for hint in _SPECIFIC_DOC_PATH_HINTS):
+        return False
     if norm_path.endswith(("/index.html", "/index.shtml", "/default.aspx")):
         return True
     return "/search/" in norm_path

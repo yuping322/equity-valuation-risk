@@ -13,6 +13,7 @@ Transforms raw Lixinger or AkShare bundles into a schema-validated valuation inp
 
 from __future__ import annotations
 
+import math
 import statistics
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
@@ -306,7 +307,13 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
     da_raw, _ = compute_ltm_flow(fs_rows, "da")
 
     def _to_m(v: Optional[float]) -> Optional[float]:
-        return round(float(v) / SCALE, 2) if v is not None else None
+        if v is None or isinstance(v, bool):
+            return None
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return None
+        return round(fv / SCALE, 2) if math.isfinite(fv) else None
 
     rev_m = _to_m(rev_raw)
     ebit_m = _to_m(ebit_raw)
@@ -748,6 +755,17 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             },
             "multiples": comps_multiples,
         },
+        "historical_financials": [
+            {
+                "date": r.get("date"),
+                "revenue": _to_m(r.get("revenue")),
+                "ebit": _to_m(r.get("ebit")),
+                "net_income": _to_m(r.get("net_income")),
+                "operating_cash_flow": _to_m(r.get("operating_cash_flow")),
+            }
+            for r in (annuals or fs_rows)
+            if _to_m(r.get("revenue")) is not None
+        ],
         "historical_valuation": hist_val,
         "model_weights": model_weights,
         "scenarios": {

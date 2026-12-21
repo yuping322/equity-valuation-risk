@@ -1040,13 +1040,65 @@ class EastMoneyGlobalAdapter:
     # Historical Monthly Prices & Fundamental History
     # ------------------------------------------------------------------
 
+    def _fetch_tencent_monthly_prices(
+        self,
+        session: requests.Session,
+        secid: str,
+        months: int = 65,
+    ) -> List[Tuple[str, float]]:
+        """Fallback: fetch ~5Y monthly forward-adjusted closes from Tencent fqkline API."""
+        if "." not in secid:
+            return []
+        mkt_id, code = secid.split(".", 1)
+        code = code.strip().upper()
+        if not code:
+            return []
+        if mkt_id == "116":
+            candidates = [f"hk{code.zfill(5)}"]
+        elif mkt_id == "105":
+            candidates = [f"us{code}.OQ", f"us{code}.N", f"us{code}.A", f"us{code}"]
+        elif mkt_id == "106":
+            candidates = [f"us{code}.N", f"us{code}.OQ", f"us{code}.A", f"us{code}"]
+        elif mkt_id == "107":
+            candidates = [f"us{code}.A", f"us{code}.N", f"us{code}.OQ", f"us{code}"]
+        else:
+            candidates = [f"us{code}.N", f"us{code}.OQ", f"us{code}.A", f"us{code}"]
+
+        best: List[Tuple[str, float]] = []
+        for qt_sym in candidates:
+            try:
+                r = session.get(
+                    "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+                    params={"param": f"{qt_sym},month,,,{months},qfq"},
+                    timeout=self.timeout,
+                )
+                r.raise_for_status()
+                j = r.json()
+                data_obj = (j.get("data") or {}).get(qt_sym) or {}
+                klines = data_obj.get("qfqmonth") or data_obj.get("month") or []
+                parsed: List[Tuple[str, float]] = []
+                for row in klines:
+                    if isinstance(row, list) and len(row) >= 3:
+                        dt = str(row[0])[:10]
+                        px = _to_float(row[2])
+                        if dt and px is not None and px > 0:
+                            parsed.append((dt, float(px)))
+                if len(parsed) > len(best):
+                    best = parsed
+                if len(best) >= 12:
+                    break
+            except Exception:
+                continue
+        return best
+
     def fetch_historical_monthly_prices(
         self,
         session: requests.Session,
         secid: str,
         months: int = 65,
     ) -> List[Tuple[str, float]]:
-        """Fetch ~5Y monthly forward-adjusted closes from EastMoney push2his kline API."""
+        """Fetch ~5Y monthly forward-adjusted closes from EastMoney push2his kline API with Tencent fallback."""
+        out: List[Tuple[str, float]] = []
         try:
             j = self._get_json(
                 session,
@@ -1062,7 +1114,6 @@ class EastMoneyGlobalAdapter:
                 },
             )
             klines = (j.get("data") or {}).get("klines") or []
-            out: List[Tuple[str, float]] = []
             for item in klines:
                 parts = str(item).split(",")
                 if len(parts) >= 2:
@@ -1070,9 +1121,12 @@ class EastMoneyGlobalAdapter:
                     px = _to_float(parts[1])
                     if dt and px is not None and px > 0:
                         out.append((dt, float(px)))
-            return out
         except Exception:
-            return []
+            out = []
+        if len(out) >= 12:
+            return out
+        fallback = self._fetch_tencent_monthly_prices(session, secid, months=months)
+        return fallback if len(fallback) > len(out) else out
 
     @staticmethod
     def build_fundamental_history(

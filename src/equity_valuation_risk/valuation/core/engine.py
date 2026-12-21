@@ -85,6 +85,16 @@ def safe_float(value: Any, fallback: float = 0.0) -> float:
         return fallback
 
 
+def _opt_finite_float(value: Any) -> Optional[float]:
+    try:
+        if value is None or isinstance(value, bool):
+            return None
+        out = float(value)
+        return out if math.isfinite(out) else None
+    except (TypeError, ValueError):
+        return None
+
+
 def fmt_number(value: Optional[float], decimals: int = 2) -> str:
     if value is None or isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
         return "N/A"
@@ -2131,34 +2141,53 @@ def run_valuation(
     if hard_hist_warn:
         issues.add_warning(hard_hist_warn)
 
-    # v3.1.4: Wire P90 historical sanity guardrail to compute prudent_target_price
+    # v3.1.4 / v3.1.10: Wire P90 historical sanity guardrail to compute prudent_target_price
+    # Support both canonical lowercase anchor keys (pe_ttm, pb, ps_ttm, ev_ebitda) and uppercase aliases
     historical_sanity_guardrail = None
     if blended_tp is not None and current_price and isinstance(historical_anchor, dict):
         anchor_metrics = historical_anchor.get("metrics") or {}
-        for m_name in ("PE", "PB", "PS", "EV_EBITDA"):
-            m_obj = anchor_metrics.get(m_name)
+        candidate_specs = (
+            ("pe_ttm", "PE"),
+            ("PE", "PE"),
+            ("pb", "PB"),
+            ("PB", "PB"),
+            ("ev_ebitda", "EV_EBITDA"),
+            ("EV_EBITDA", "EV_EBITDA"),
+            ("ps_ttm", "PS"),
+            ("PS", "PS"),
+        )
+        valid_candidates = []
+        for raw_key, display_name in candidate_specs:
+            m_obj = anchor_metrics.get(raw_key)
             if isinstance(m_obj, dict) and m_obj.get("p90") and m_obj.get("implied_price_p90"):
-                p90_val = safe_float(m_obj.get("p90"))
-                p90_px = safe_float(m_obj.get("implied_price_p90"))
-                p50_val = safe_float(m_obj.get("p50"))
+                p90_val = _opt_finite_float(m_obj.get("p90"))
+                p90_px = _opt_finite_float(m_obj.get("implied_price_p90"))
+                p50_val = _opt_finite_float(m_obj.get("p50"))
                 if p90_val and p90_val > 0 and p90_px and p90_px > 0:
-                    mps = p90_px / p90_val
-                    historical_sanity_guardrail = apply_historical_sanity_guardrail(
-                        float(blended_tp),
-                        float(current_price),
-                        hist_p50=p50_val,
-                        hist_p90=p90_val,
-                        metric_per_share=mps,
-                        metric_name=m_name,
+                    is_distorted_pe = display_name == "PE" and (
+                        (p50_val is not None and p50_val > 50.0) or p90_val > 80.0
                     )
-                    market_outputs["prudent_target_price"] = historical_sanity_guardrail["prudent_target_price"]
-                    if historical_sanity_guardrail.get("prudent_upside_pct") is not None:
-                        market_outputs["prudent_upside"] = round(
-                            float(historical_sanity_guardrail["prudent_upside_pct"]), 4
-                        )
-                    if historical_sanity_guardrail.get("over_p90_warning") and historical_sanity_guardrail.get("warning_message"):
-                        issues.add_warning(f"PRUDENT_P90_CAP: {historical_sanity_guardrail['warning_message']}")
-                    break
+                    valid_candidates.append((is_distorted_pe, display_name, p50_val, p90_val, p90_px))
+        if valid_candidates:
+            # Prefer non-distorted multiples over extreme PE outliers
+            chosen = next((c for c in valid_candidates if not c[0]), valid_candidates[0])
+            _, m_name, p50_val, p90_val, p90_px = chosen
+            mps = p90_px / p90_val
+            historical_sanity_guardrail = apply_historical_sanity_guardrail(
+                float(blended_tp),
+                float(current_price),
+                hist_p50=p50_val,
+                hist_p90=p90_val,
+                metric_per_share=mps,
+                metric_name=m_name,
+            )
+            market_outputs["prudent_target_price"] = historical_sanity_guardrail["prudent_target_price"]
+            if historical_sanity_guardrail.get("prudent_upside_pct") is not None:
+                market_outputs["prudent_upside"] = round(
+                    float(historical_sanity_guardrail["prudent_upside_pct"]), 4
+                )
+            if historical_sanity_guardrail.get("over_p90_warning") and historical_sanity_guardrail.get("warning_message"):
+                issues.add_warning(f"PRUDENT_P90_CAP: {historical_sanity_guardrail['warning_message']}")
 
     # Fix v10 (2a): Recent IPO / limited history guard when historical_anchor.avg_percentile is None and upside > +100%
     hist_avg_pct = historical_anchor.get("avg_percentile") if isinstance(historical_anchor, dict) else None
@@ -2236,6 +2265,48 @@ def run_valuation(
             val_aligned_reason = (
                 f"Blended target implies {upside_val * 100:+.1f}% downside while Reverse DCF implied CAGR is below -35% range."
             )
+    elif implied_cagr is None and implied_cagr_status not in ("ABOVE_RANGE", "BELOW_RANGE"):
+        implied_wacc_val = _opt_finite_float(reverse_dcf.get("implied_wacc")) if isinstance(reverse_dcf, dict) else None
+        base_wacc_val = _opt_finite_float(reverse_dcf.get("base_wacc")) if isinstance(reverse_dcf, dict) else None
+        if (
+            implied_wacc_val is not None
+            and base_wacc_val is not None
+            and implied_wacc_val > 0.0
+            and base_wacc_val > 0.0
+        ):
+            if upside_val > 0.0 and implied_wacc_val > base_wacc_val:
+                val_aligned = True
+                val_aligned_reason = (
+                    f"Reverse DCF revenue CAGR is {implied_cagr_status or 'UNSOLVED'}; "
+                    f"implied WACC ({implied_wacc_val * 100:.1f}%) exceeds base WACC ({base_wacc_val * 100:.1f}%), "
+                    "directionally consistent with positive upside."
+                )
+            elif upside_val < -0.10 and implied_wacc_val < base_wacc_val:
+                val_aligned = True
+                val_aligned_reason = (
+                    f"Reverse DCF revenue CAGR is {implied_cagr_status or 'UNSOLVED'}; "
+                    f"implied WACC ({implied_wacc_val * 100:.1f}%) is below base WACC ({base_wacc_val * 100:.1f}%), "
+                    "directionally consistent with downside."
+                )
+            elif -0.10 <= upside_val <= 0.0 and abs(implied_wacc_val - base_wacc_val) <= 0.015:
+                val_aligned = True
+                val_aligned_reason = (
+                    f"Reverse DCF revenue CAGR is {implied_cagr_status or 'UNSOLVED'}; "
+                    f"implied WACC ({implied_wacc_val * 100:.1f}%) is within ±1.5pct of base WACC ({base_wacc_val * 100:.1f}%), "
+                    "consistent with near-fair-value band."
+                )
+            else:
+                val_aligned = False
+                val_aligned_reason = (
+                    f"Reverse DCF revenue CAGR is {implied_cagr_status or 'UNSOLVED'} and implied WACC "
+                    f"({implied_wacc_val * 100:.1f}% vs base {base_wacc_val * 100:.1f}%) does not confirm target direction."
+                )
+        else:
+            val_aligned = False
+            val_aligned_reason = (
+                f"Reverse DCF implied revenue CAGR is {implied_cagr_status or 'UNSOLVED'} and implied WACC is unavailable; "
+                "cannot verify directional alignment."
+            )
     else:
         val_aligned = True
         val_aligned_reason = "Blended target upside and Reverse DCF implied growth direction agree."
@@ -2283,6 +2354,8 @@ def run_valuation(
     raw_norm_shares = normalized_inputs.get("shares")
     norm_shares: Dict[str, Any] = raw_norm_shares if isinstance(raw_norm_shares, dict) else {}
     cur_sh = norm_shares.get("diluted") or norm_shares.get("basic")
+    _cur_px_opt = _opt_finite_float(cur_px)
+    _cur_sh_opt = _opt_finite_float(cur_sh)
     _scale_key = str(unit_scale or "millions").strip().lower()
     _mcap_to_millions = {
         "billions": 1000.0,
@@ -2292,11 +2365,11 @@ def run_valuation(
         "ones": 1e-6,
         "raw": 1e-6,
     }.get(_scale_key, 1.0)
-    if is_hk_market and cur_px is not None and float(cur_px) > 0:
-        hk_px_f = float(cur_px)
+    if is_hk_market and _cur_px_opt is not None and _cur_px_opt > 0:
+        hk_px_f = _cur_px_opt
         hk_mcap_m = (
-            (hk_px_f * float(cur_sh) * _mcap_to_millions)
-            if (cur_sh is not None and float(cur_sh) > 0)
+            (hk_px_f * _cur_sh_opt * _mcap_to_millions)
+            if (_cur_sh_opt is not None and _cur_sh_opt > 0)
             else None
         )
         if hk_px_f < 1.0 or (hk_mcap_m is not None and hk_mcap_m < 500.0):
@@ -2305,11 +2378,11 @@ def run_valuation(
                 + (f", mcap={hk_mcap_m:.1f}M HKD" if hk_mcap_m is not None else "")
                 + "); deep book-value discount may reflect liquidity or governance trap."
             )
-    elif is_us_market and cur_px is not None and float(cur_px) > 0:
-        us_px_f = float(cur_px)
+    elif is_us_market and _cur_px_opt is not None and _cur_px_opt > 0:
+        us_px_f = _cur_px_opt
         us_mcap_m = (
-            (us_px_f * float(cur_sh) * _mcap_to_millions)
-            if (cur_sh is not None and float(cur_sh) > 0)
+            (us_px_f * _cur_sh_opt * _mcap_to_millions)
+            if (_cur_sh_opt is not None and _cur_sh_opt > 0)
             else None
         )
         if us_px_f < 5.0 or (us_mcap_m is not None and us_mcap_m < 300.0):
@@ -2326,10 +2399,12 @@ def run_valuation(
     ).lower()
     _is_hdr_dr = any(k in _comp_name_low for k in ("预托证券", "depositary receipt", "hdr"))
     _rev_base_qc = safe_float(financials.get("revenue"))
-    _cur_px_qc = float(cur_px) if (cur_px is not None and float(cur_px) > 0) else None
+    _cur_px_val = safe_float(cur_px, 0.0)
+    _cur_sh_val = safe_float(cur_sh, 0.0)
+    _cur_px_qc = _cur_px_val if _cur_px_val > 0 else None
     _mcap_m_qc = (
-        (_cur_px_qc * float(cur_sh) * _mcap_to_millions)
-        if (_cur_px_qc is not None and cur_sh is not None and float(cur_sh) > 0)
+        (_cur_px_qc * _cur_sh_val * _mcap_to_millions)
+        if (_cur_px_qc is not None and _cur_sh_val > 0)
         else None
     )
     _is_penny_micro = (_cur_px_qc is not None and _cur_px_qc < 1.0) or (_mcap_m_qc is not None and _mcap_m_qc < 50.0)

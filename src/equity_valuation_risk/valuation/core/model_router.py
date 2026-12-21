@@ -170,6 +170,13 @@ CYCLICAL_COMMODITY_KEYWORDS: tuple[str, ...] = (
     "construction machinery",
     "heavy machinery",
     "原材料",
+    "能源",
+    "金属",
+    "矿石",
+    "一般金属",
+    "工用运输",
+    "海运",
+    "油气开采",
 )
 
 NON_CYCLICAL_EXCLUSION_KEYWORDS: tuple[str, ...] = (
@@ -192,6 +199,11 @@ NON_CYCLICAL_EXCLUSION_KEYWORDS: tuple[str, ...] = (
     "物业",
     "retail",
     "零售",
+    "新能源",
+    "新能源汽车",
+    "清洁能源",
+    "绿色能源",
+    "金属制品",
 )
 
 CYCLICAL_OP_MARGIN_STD_THRESHOLD: float = 0.08

@@ -545,8 +545,13 @@ def calc_historical_valuation_anchor(
                 "请复核永续增长率或利润率假设是否过于乐观。"
             )
 
+    has_valid_metrics = any(
+        isinstance(v, dict) and v.get("p50") is not None
+        for k, v in anchors.items()
+        if k != "dividend_yield"
+    )
     result = {
-        "status": "OK",
+        "status": "OK" if has_valid_metrics else "UNAVAILABLE",
         "window_years": hist.get("window_years", 5),
         "avg_percentile": round(avg_pct, 1) if avg_pct is not None else None,
         "regime": regime,
