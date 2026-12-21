@@ -28,7 +28,7 @@ def load_batch_targets(source_path: Path) -> List[Dict[str, Any]]:
     """
     if source_path.suffix.lower() == ".json":
         raw = json.loads(source_path.read_text(encoding="utf-8"))
-        targets = []
+        targets: List[Dict[str, Any]] = []
         for item in raw:
             if isinstance(item, str):
                 targets.append({"symbol": item, "market": "CN"})

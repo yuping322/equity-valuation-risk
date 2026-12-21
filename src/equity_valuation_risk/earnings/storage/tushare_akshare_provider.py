@@ -327,7 +327,7 @@ class TushareAkshareProvider(MarketDataProvider):
         return events
 
     def fetch_forward_returns(
-        self, stock_code: str, t0_date: date, horizons: list[int] = None
+        self, stock_code: str, t0_date: date, horizons: list[int] | None = None
     ) -> dict[int, float]:
         if horizons is None:
             horizons = [5, 10, 20]

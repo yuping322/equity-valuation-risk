@@ -78,6 +78,7 @@ class AkShareAdapter:
             self.rate_limiter.wait()
 
             def _fetch() -> list[dict[str, Any]]:
+                assert self._ak is not None
                 df = self._ak.stock_restricted_release_detail_em(**params)
                 return df.to_dict("records") if df is not None and len(df) > 0 else []
 
@@ -104,6 +105,7 @@ class AkShareAdapter:
         self.rate_limiter.wait()
 
         def _fetch() -> float | None:
+            assert self._ak is not None
             df = self._ak.stock_bid_ask_em(symbol=code)
             if df is None or len(df) == 0:
                 return None
@@ -133,6 +135,7 @@ class AkShareAdapter:
         self.rate_limiter.wait()
 
         def _fetch() -> list[str]:
+            assert self._ak is not None
             df = self._ak.stock_zh_a_st_em()
             return (
                 [str(x).strip() for x in df["代码"].tolist()]

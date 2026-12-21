@@ -69,7 +69,7 @@ def parse_snapshot_record(row: dict[str, Any]) -> EarningsEventSnapshot:
         forecast_deducted_np_mid=_opt_float(row.get("forecast_deducted_np_mid", row.get("deducted_np_mid"))),
         consensus_np=consensus_np,
         analyst_count=int(float(row.get("analyst_count") or 0)),
-        days_since_consensus_update=int(float(row.get("days_since_consensus_update") if row.get("days_since_consensus_update") not in (None, "") else 999)),
+        days_since_consensus_update=int(days_val) if (days_val := _opt_float(row.get("days_since_consensus_update"))) is not None else 999,
         implied_anchor_np=_opt_float(row.get("implied_anchor_np")),
         revision_up_diffusion=_opt_float(row.get("revision_up_diffusion")),
         valuation_percentile=_opt_float(row.get("valuation_percentile")),
@@ -78,7 +78,7 @@ def parse_snapshot_record(row: dict[str, Any]) -> EarningsEventSnapshot:
         t0_intraday_return=float(row.get("t0_intraday_return") or 0.0),
         t0_close_return=float(row.get("t0_close_return", row.get("open_day_ret")) or 0.0),
         t0_upper_shadow_ratio=float(row.get("t0_upper_shadow_ratio") or 0.0),
-        t0_vol_ratio_20d=float(row.get("t0_vol_ratio_20d") if row.get("t0_vol_ratio_20d") not in (None, "") else 1.0),
+        t0_vol_ratio_20d=vol_val if (vol_val := _opt_float(row.get("t0_vol_ratio_20d"))) is not None else 1.0,
         t0_is_limit_up_one_word=_opt_bool(row.get("t0_is_limit_up_one_word"), False),
         on_lhb=_opt_bool(row.get("on_lhb"), False),
         lhb_inst_buy_exists=_opt_bool(row.get("lhb_inst_buy_exists"), False),
@@ -126,7 +126,7 @@ class LocalFileProvider(MarketDataProvider):
         return [e for e in self._events if e.t0_trade_date == trade_date]
 
     def fetch_forward_returns(
-        self, stock_code: str, t0_date: date, horizons: list[int] = None
+        self, stock_code: str, t0_date: date, horizons: list[int] | None = None
     ) -> dict[int, float]:
         if horizons is None:
             horizons = [5, 10, 20]

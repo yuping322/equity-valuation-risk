@@ -19,7 +19,7 @@ from equity_valuation_risk.earnings.storage.tushare_akshare_provider import (
 
 
 def _to_float(val: Any) -> float | None:
-    if val is None or val == "" or (isinstance(val, float) and np.isnan(val)):
+    if val is None or isinstance(val, bool) or val == "" or (isinstance(val, float) and np.isnan(val)):
         return None
     try:
         num = float(val)
@@ -379,7 +379,7 @@ class LixingerEarningsProvider(MarketDataProvider):
         return events
 
     def fetch_forward_returns(
-        self, stock_code: str, t0_date: date, horizons: list[int] = None
+        self, stock_code: str, t0_date: date, horizons: list[int] | None = None
     ) -> dict[int, float]:
         if horizons is None:
             horizons = [5, 10, 20]

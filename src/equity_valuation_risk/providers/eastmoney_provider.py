@@ -43,7 +43,7 @@ _CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORE
 
 
 def _to_float(val: Any) -> float | None:
-    if val is None or val == "" or val == "--":
+    if val is None or isinstance(val, bool) or val == "" or val == "--":
         return None
     try:
         f = float(val)

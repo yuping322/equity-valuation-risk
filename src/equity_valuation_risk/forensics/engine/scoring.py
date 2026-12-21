@@ -31,7 +31,13 @@ SPECIALIZED_FINANCIAL_POINTS = frozenset({
 
 
 def clamp(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
-    return max(lo, min(hi, value))
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or value != value:
+        return lo
+    if value == float("inf"):
+        return hi
+    if value == float("-inf"):
+        return lo
+    return max(lo, min(hi, float(value)))
 
 
 @dataclass
@@ -595,10 +601,12 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
     missing_dims = [k for k in dim_weights if subscores[k] is None]
     total_active_w = sum(active_dim_weights.values())
 
+    weighted: float = 0.0
     if total_active_w > 0:
-        weighted = sum(subscores[k] * (w / total_active_w) for k, w in active_dim_weights.items())
-    else:
-        weighted = 0.0
+        for k, w in active_dim_weights.items():
+            sub_val = subscores[k]
+            if sub_val is not None:
+                weighted += float(sub_val) * (w / total_active_w)
 
     chain_amplifier = max(0.0, combo_score - 45.0) * 0.18 + len(combos) * 4.0
 

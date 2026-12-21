@@ -23,6 +23,7 @@ from equity_valuation_risk.core.periods import (
     PeriodObservation,
     derive_single_quarters,
     derive_ttm,
+    normalize_period_end,
 )
 from equity_valuation_risk.research.gaps import (
     DataGap,
@@ -88,7 +89,7 @@ def _pct_change(curr: float | None, prev: float | None) -> float | None:
 
 def _parse_quarter_end(period_end: str) -> tuple[int, int] | None:
     try:
-        d = date.fromisoformat(str(period_end).strip())
+        d = date.fromisoformat(normalize_period_end(str(period_end)))
     except ValueError:
         return None
     q = _MONTH_TO_QUARTER.get(d.month)
@@ -146,7 +147,7 @@ def _dedupe_periods_by_report_and_basis(periods: list[Any], market: str) -> list
     """Keep the latest PIT-visible revision per (report_period, basis)."""
     best: dict[tuple[str, str], tuple[str, int, Any]] = {}
     for idx, p in enumerate(periods):
-        rp = str(getattr(p, "report_period", "") or "").strip()
+        rp = normalize_period_end(str(getattr(p, "report_period", "") or ""))
         if not rp:
             continue
         basis = _infer_period_basis(p, market)
@@ -241,7 +242,7 @@ def _build_flow_observations(
     }
 
     for p, basis in period_entries:
-        rp = str(getattr(p, "report_period", "")).strip()
+        rp = normalize_period_end(str(getattr(p, "report_period", "")))
         known_iso = _normalize_utc_iso(getattr(p, "known_at", None))
         pub = str(getattr(p, "published_date", "") or "") or None
         credit_imp, asset_imp = _extract_impairment_components(p)
@@ -470,7 +471,7 @@ def evaluate_quarterly_drift(
     # Index latest period object per report_period for point-in-time balance-sheet items
     period_by_pe: dict[str, Any] = {}
     for p, _basis in period_entries:
-        period_by_pe[str(getattr(p, "report_period", "")).strip()] = p
+        period_by_pe[normalize_period_end(str(getattr(p, "report_period", "")))] = p
 
     obs_by_metric = _build_flow_observations(period_entries, instrument_id)
     sq_maps = {metric: _build_sq_map(obs_list) for metric, obs_list in obs_by_metric.items()}
@@ -1319,6 +1320,16 @@ def _prior_year_period_end(period_end: str) -> str | None:
     return f"{year:04d}-{parts[1]}-{parts[2]}"
 
 
+def _finite_float_or_none(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def detect_quarterly_drift(
     quarters: Sequence[QuarterlyPoint],
     *,
@@ -1331,6 +1342,9 @@ def detect_quarterly_drift(
     margin_metric: str = "gross_margin",
 ) -> dict[str, Any]:
     """Evaluate single-quarter gross margin, profit deceleration vs YTD, and 52-week drawdown."""
+    ytd_net_income_yoy = _finite_float_or_none(ytd_net_income_yoy)
+    current_price = _finite_float_or_none(current_price)
+    high_52w = _finite_float_or_none(high_52w)
     ordered = sorted(quarters, key=lambda q: q.period_end)
     alerts: list[QuarterlyDriftAlert] = []
 
@@ -1341,14 +1355,14 @@ def detect_quarterly_drift(
 
     if ordered:
         latest = ordered[-1]
-        latest_gm = latest.resolved_gross_margin
+        latest_gm = _finite_float_or_none(latest.resolved_gross_margin)
 
         # 1. Single-quarter gross margin at multi-year (up to 12Q / 3Y) low
         window = ordered[-gm_lookback_quarters:]
         gm_series = [
-            (q.period_end, q.resolved_gross_margin)
+            (q.period_end, gm_v)
             for q in window
-            if q.resolved_gross_margin is not None
+            if (gm_v := _finite_float_or_none(q.resolved_gross_margin)) is not None
         ]
         if latest_gm is not None and len(gm_series) >= 4:
             prior_gms = [gm for _, gm in gm_series[:-1]]
@@ -1381,13 +1395,14 @@ def detect_quarterly_drift(
         by_period = {q.period_end: q for q in ordered}
         prior_yr_key = _prior_year_period_end(latest.period_end)
         prior_yr_q = by_period.get(prior_yr_key) if prior_yr_key else None
+        latest_ni_f = _finite_float_or_none(latest.net_income)
+        prior_ni_f = _finite_float_or_none(prior_yr_q.net_income) if prior_yr_q is not None else None
         if (
-            latest.net_income is not None
-            and prior_yr_q is not None
-            and prior_yr_q.net_income is not None
-            and prior_yr_q.net_income > 0
+            latest_ni_f is not None
+            and prior_ni_f is not None
+            and prior_ni_f > 0
         ):
-            latest_sq_ni_yoy = (latest.net_income / prior_yr_q.net_income) - 1.0
+            latest_sq_ni_yoy = (latest_ni_f / prior_ni_f) - 1.0
             if ytd_net_income_yoy is not None:
                 gap = ytd_net_income_yoy - latest_sq_ni_yoy
                 if gap > decel_gap_threshold:
@@ -1454,6 +1469,7 @@ def detect_quarterly_drift(
 
 
 def _period_basis(report_period: str) -> str:
+    report_period = normalize_period_end(report_period)
     if report_period.endswith("-03-31"):
         return "SQ"
     if report_period.endswith(("-06-30", "-09-30")):
@@ -1487,15 +1503,16 @@ def _periods_to_observations(
             val = None
         if val is None:
             continue
-        basis = _period_basis(p.report_period)
-        known = _to_utc_timestamp(p.known_at or p.published_date, p.report_period)
+        norm_rp = normalize_period_end(p.report_period)
+        basis = _period_basis(norm_rp)
+        known = _to_utc_timestamp(p.known_at or p.published_date, norm_rp)
         obs.append(
             PeriodObservation(
-                observation_id=f"{instrument_id}:{metric}:{p.report_period}:{idx}",
+                observation_id=f"{instrument_id}:{metric}:{norm_rp}:{idx}",
                 instrument_id=instrument_id,
                 metric=metric,
                 scope="consolidated",
-                period_end=p.report_period,
+                period_end=norm_rp,
                 basis=basis,
                 value=float(val),
                 status="reported",
@@ -1522,7 +1539,7 @@ def extract_quarterly_drift_from_ledger(
     periods = (
         canonical.pit_periods(eff_as_of)
         if eff_as_of
-        else sorted(canonical.periods, key=lambda p: p.report_period)
+        else sorted(canonical.periods, key=lambda p: normalize_period_end(p.report_period))
     )
 
     instrument_id = canonical.instrument_id or canonical.symbol or "UNKNOWN"

@@ -137,7 +137,7 @@ class SafeExpressionEvaluator:
             op_fn = _UNARY_OPS.get(type(node.op))
             if op_fn is None:
                 raise ValueError(f"Unsupported unary op: {type(node.op).__name__}")
-            return op_fn(self._eval_node(node.operand, env))
+            return op_fn(self._eval_node(node.operand, env))  # type: ignore[operator]
 
         if isinstance(node, ast.BinOp):
             op_fn = _BIN_OPS.get(type(node.op))

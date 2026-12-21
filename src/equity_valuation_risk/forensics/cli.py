@@ -156,7 +156,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"[OK] {g['symbol']} | profile={g['sector_profile']} | score={g['fragility_score']} ({g['band']}) "
             f"| gate={g['gate_action']} | haircut={g['valuation_haircut_pct']}% | combos={g['combo_triggers']}"
         )
-        return
+        return 0
 
     fetcher = ForensicsFinancialFetcher(cache_dir=args.cache_dir)
 
@@ -172,7 +172,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"[OK] {g['symbol']} {g['name']} | {g['report_period']} | profile={g['sector_profile']} "
             f"| score={g['fragility_score']} ({g['band']}) | gate={g['gate_action']} | combos={g['combo_triggers']}"
         )
-        return
+        return 0
 
     # Batch mode
     symbols: List[str] = []
@@ -205,6 +205,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     export_batch_artifacts(gates, args.output_dir)
     veto_n = sum(1 for g in gates if g["gate_action"] == "VETO")
     print(f"[BATCH OK] Processed {len(gates)}/{len(symbols)} symbols | VETO={veto_n}")
+
+    return 0
 
 
 if __name__ == "__main__":

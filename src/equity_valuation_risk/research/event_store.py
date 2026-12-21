@@ -11,9 +11,11 @@ Implements ``docs/FUNDAMENTAL_RESEARCH_DESIGN.md`` (§6.1, §6.2, §7.3, §9.2):
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import sqlite3
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -50,26 +52,35 @@ def make_event_key(
     return f"evt_{_canonical_hash(material)[:24]}"
 
 
-def _period_sort_key(report_period: str) -> tuple[int, int]:
+def _period_sort_key(report_period: str) -> tuple[int, int, int]:
     text = str(report_period or "").strip().upper()
     if len(text) < 4 or not text[:4].isdigit():
-        return (0, 0)
+        return (0, 0, 0)
     year = int(text[:4])
     rest = text[4:].lstrip("-/")
     order = {
-        "Q1": 1,
-        "03-31": 1,
-        "H1": 2,
-        "Q2": 2,
-        "06-30": 2,
-        "Q3": 3,
-        "09-30": 3,
-        "FY": 4,
-        "Q4": 4,
-        "12-31": 4,
-        "": 4,
+        "Q1": (3, 31),
+        "03-31": (3, 31),
+        "H1": (6, 30),
+        "Q2": (6, 30),
+        "06-30": (6, 30),
+        "Q3": (9, 30),
+        "09-30": (9, 30),
+        "FY": (12, 31),
+        "Q4": (12, 31),
+        "12-31": (12, 31),
+        "": (12, 31),
     }
-    return (year, order.get(rest, 0))
+    if rest in order:
+        m, d = order[rest]
+        return (year, m, d)
+    # Support arbitrary non-calendar-year fiscal period dates like YYYY-05-31 or YYYY-08-31
+    parts = rest.split("-")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        m, d = int(parts[0]), int(parts[1])
+        if 1 <= m <= 12 and 1 <= d <= 31:
+            return (year, m, d)
+    return (0, 0, 0)
 
 
 def check_data_readiness(
@@ -88,6 +99,8 @@ def check_data_readiness(
         return False, ["Structured ledger contains no financial periods."]
 
     expected_norm = _period_sort_key(expected_period)
+    if expected_norm == (0, 0, 0):
+        return False, [f"Invalid expected_period format: {expected_period!r}."]
     matched: list[dict[str, Any]] = []
     for p in periods:
         if not isinstance(p, dict):
@@ -143,11 +156,16 @@ class ResearchEventStore:
         self.db_path = self.research_root / "index.sqlite"
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(self.db_path)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -447,7 +465,8 @@ class ResearchEventStore:
                 )
 
         try:
-            assert ledger is not None
+            if ledger is None:
+                raise ValueError(f"Structured ledger is required for mode={mode!r}.")
             # Guard against late-arriving older event overwriting a newer official snapshot (§6.2)
             is_older_late_event = (
                 latest_official is not None

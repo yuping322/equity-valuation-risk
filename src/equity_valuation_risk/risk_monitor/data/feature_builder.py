@@ -260,7 +260,7 @@ class FeatureBuilder:
             prev_c = float(bars[i - 1].get("close", 0) or 0)
             o = float(bars[i].get("open", 0) or 0)
             h = float(bars[i].get("high", 0) or 0)
-            l = float(bars[i].get("low", 0) or 0)
+            low_px = float(bars[i].get("low", 0) or 0)
             c = float(bars[i].get("close", 0) or 0)
             if prev_c <= 0:
                 continue
@@ -271,7 +271,7 @@ class FeatureBuilder:
             upper_shadow = (h - max(o, c)) / prev_c
             max_upper_shadow = max(max_upper_shadow, upper_shadow)
             if h > 0:
-                dd = (l - h) / h
+                dd = (low_px - h) / h
                 min_intraday_dd = min(min_intraday_dd, dd)
 
         bundle.features["limit_up_open_board_count_5d"] = FeatureValue(

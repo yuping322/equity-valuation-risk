@@ -13,6 +13,8 @@ Reuses the verified Valuation v4 dual-source pattern:
 
 from __future__ import annotations
 
+import math
+
 import json
 import re
 import time
@@ -50,11 +52,11 @@ _BROKER_FIN_ASSET_COLS = (
 
 
 def _to_float(v: Any) -> Optional[float]:
-    if v is None or v == "" or v == "--":
+    if v is None or isinstance(v, bool) or v == "" or v == "--":
         return None
     try:
         f = float(v)
-        return None if f != f else f
+        return f if math.isfinite(f) else None
     except (TypeError, ValueError):
         return None
 
@@ -399,8 +401,8 @@ class ForensicsFinancialFetcher:
         for dt in sorted(by_dt.keys()):
             r = by_dt[dt]
 
-            def _g(col: str) -> Optional[float]:
-                return _to_float(r.get(col))
+            def _g(col: str, _row: Any = r) -> Optional[float]:
+                return _to_float(_row.get(col))
 
             row_out: Dict[str, Any] = {
                 "date": dt,

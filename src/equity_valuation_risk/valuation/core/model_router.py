@@ -149,6 +149,27 @@ CYCLICAL_COMMODITY_KEYWORDS: tuple[str, ...] = (
     "shipbuilding",
     "homebuilder",
     "homebuilding",
+    "房地产",
+    "房地产开发",
+    "地产开发",
+    "real estate development",
+    "property development",
+    "畜牧",
+    "养殖",
+    "生猪",
+    "livestock",
+    "poultry",
+    "hog",
+    "航空机场",
+    "民航",
+    "航空",
+    "airline",
+    "airlines",
+    "air transport",
+    "工程机械",
+    "construction machinery",
+    "heavy machinery",
+    "原材料",
 )
 
 NON_CYCLICAL_EXCLUSION_KEYWORDS: tuple[str, ...] = (
@@ -163,6 +184,14 @@ NON_CYCLICAL_EXCLUSION_KEYWORDS: tuple[str, ...] = (
     "biotechnology",
     "medical devices",
     "health care",
+    "航空航天",
+    "航空装备",
+    "aerospace & defense",
+    "aerospace and defense",
+    "房地产服务",
+    "物业",
+    "retail",
+    "零售",
 )
 
 CYCLICAL_OP_MARGIN_STD_THRESHOLD: float = 0.08
@@ -591,5 +620,52 @@ __all__ = [
     "P90_WARNING_BUFFER",
     "ValuationRoute",
     "apply_historical_sanity_guardrail",
+    "compute_mid_cycle_normalized_target",
     "resolve_valuation_route",
 ]
+
+
+def compute_mid_cycle_normalized_target(
+    raw_target_price: float | None,
+    current_margin: float | None,
+    hist_margins: list[float] | tuple[float, ...] | None,
+    peak_ratio_threshold: float = 1.25,
+) -> dict[str, Any]:
+    """Compute mid-cycle normalized target price when cyclical current margin exceeds 5Y median."""
+    raw_tp_f = _safe_float(raw_target_price)
+    cur_m_f = _safe_float(current_margin)
+    if raw_tp_f is None or not math.isfinite(raw_tp_f) or raw_tp_f <= 0:
+        return {
+            "applicable": False,
+            "peak_cycle_warning": False,
+            "median_margin": None,
+            "current_margin": cur_m_f,
+            "peak_ratio": None,
+            "mid_cycle_target_price": None,
+        }
+    valid_m = [
+        val
+        for x in (hist_margins or [])
+        if (val := _safe_float(x)) is not None and math.isfinite(val) and val > 0
+    ]
+    if len(valid_m) < 3 or cur_m_f is None or not math.isfinite(cur_m_f) or cur_m_f <= 0:
+        return {
+            "applicable": False,
+            "peak_cycle_warning": False,
+            "median_margin": round(statistics.median(valid_m), 4) if valid_m else None,
+            "current_margin": round(cur_m_f, 4) if cur_m_f is not None else None,
+            "peak_ratio": None,
+            "mid_cycle_target_price": round(raw_tp_f, 2),
+        }
+    med_m = float(statistics.median(valid_m))
+    ratio = cur_m_f / med_m if med_m > 0 else 1.0
+    is_peak = ratio > peak_ratio_threshold
+    norm_tp = round(raw_tp_f / ratio, 2) if is_peak else round(raw_tp_f, 2)
+    return {
+        "applicable": True,
+        "peak_cycle_warning": is_peak,
+        "median_margin": round(med_m, 4),
+        "current_margin": round(cur_m_f, 4),
+        "peak_ratio": round(ratio, 2),
+        "mid_cycle_target_price": norm_tp,
+    }

@@ -40,8 +40,11 @@ MULTIPLE_DEFINITIONS: Dict[str, Tuple[str, str, bool]] = {
 # ---------------------------------------------------------------------------
 
 def _safe_float(value: Any, fallback: float = 0.0) -> float:
+    if value is None or isinstance(value, bool):
+        return fallback
     try:
-        return float(value)
+        num = float(value)
+        return num if math.isfinite(num) else fallback
     except (TypeError, ValueError):
         return fallback
 

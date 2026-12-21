@@ -640,7 +640,6 @@ review track remains structurally decoupled from the bullish competitive-positio
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
 
 from equity_valuation_risk.deep_research.source_authority import (
     SourceAuthorityTier,

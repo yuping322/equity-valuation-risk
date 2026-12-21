@@ -455,3 +455,219 @@ def test_qa_conservative_target_prose_exempt_while_stale_target_caught(tmp_path:
         drift_loc="drift.json",
     )
     assert any("THESIS_PROSE_STALE_TARGET" in i.description for i in issues_stale)
+
+
+# ---------------------------------------------------------------------------
+# 5. 100-Stock Stress-Test Discovered Regression Fixes
+# ---------------------------------------------------------------------------
+
+
+def test_data_builder_sustained_high_margin_not_misclassified_as_non_recurring() -> None:
+    """Multi-year >40% EBIT margin leaders (e.g. NVDA) must NOT be clamped to <=25% margin / 10% growth."""
+    from equity_valuation_risk.valuation.adapters.data_builder import (
+        build_valuation_input,
+    )
+
+    bundle = {
+        "provider": "akshare",
+        "symbol": "NVDA",
+        "market": "US",
+        "industry_name": "Technology - Semiconductors",
+        "profile": {"name": "NVIDIA"},
+        "latest_candle": {"close": 137.77, "date": "2026-12-18"},
+        "fs_history": [
+            {"date": "2021-12-31", "revenue": 26914e6, "ebit": 10041e6, "net_income": 9752e6, "cash": 21208e6, "total_debt": 10946e6, "equity": 26612e6},
+            {"date": "2022-12-31", "revenue": 26974e6, "ebit": 4224e6, "net_income": 4368e6, "cash": 13296e6, "total_debt": 10953e6, "equity": 22101e6},
+            {"date": "2023-12-31", "revenue": 60922e6, "ebit": 32972e6, "net_income": 29760e6, "cash": 25984e6, "total_debt": 9709e6, "equity": 42978e6},
+            {"date": "2024-12-31", "revenue": 130497e6, "ebit": 81453e6, "net_income": 72880e6, "cash": 43210e6, "total_debt": 10270e6, "equity": 79327e6},
+            {"date": "2025-12-31", "revenue": 215938e6, "ebit": 130387e6, "net_income": 120067e6, "cash": 50000e6, "total_debt": 10000e6, "equity": 120000e6},
+        ],
+    }
+    payload = build_valuation_input(bundle)
+    ebit_sched = payload["assumptions"]["ebit_margin"]
+    growth_sched = payload["assumptions"]["revenue_growth"]
+    assert ebit_sched[0] > 0.45, f"Sustained high-margin leader falsely clamped: {ebit_sched}"
+    assert growth_sched[0] > 0.15, f"Sustained high-growth leader falsely capped at 10%: {growth_sched}"
+
+
+def test_engine_missing_financials_and_zero_target_price_fail_qc() -> None:
+    """Missing financial statements (e.g. Link REIT 00823) must FAIL QC instead of emitting PASS_WITH_ISSUES + tp=0.0."""
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+
+    payload = {
+        "meta": {"symbol": "00823", "company": "Link REIT", "currency": "HKD", "listing_market": "HK"},
+        "basis": "MISSING",
+        "market": {"current_price": 38.88, "listing_market": "HK", "trading_currency": "HKD"},
+        "financials": {"revenue": None, "net_income": None, "ebit": None},
+        "balance_sheet": {"total_equity": None, "cash": None, "debt": None},
+        "shares": {"diluted": 2580.0, "basic": 2580.0},
+        "assumptions": {"revenue_growth": [0.05] * 5, "ebit_margin": [0.12] * 5, "wacc": 0.09},
+    }
+    summary, _ = run_valuation(payload, outdir=None, generate_charts=False)
+    assert summary["qc_status"] == "FAIL"
+    errs = (summary.get("issues") or {}).get("errors") or []
+    assert any("MISSING_FINANCIAL_STATEMENTS" in e for e in errs)
+    assert summary["market_outputs"]["valuation_aligned"] is False
+
+
+def test_ranker_resolves_currency_from_meta_and_market_fallback(tmp_path: Path) -> None:
+    cdir = tmp_path / "case_HKCUR"
+    cdir.mkdir()
+    (cdir / "valuation_v10_4_result.json").write_text(
+        json.dumps(
+            {
+                "meta": {"symbol": "00700", "company": "Tencent", "currency": "HKD", "listing_market": "HK"},
+                "market": {"trading_currency": "HKD"},
+                "market_outputs": {"current_price": 340.0, "target_price": 500.0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    cand = evaluate_case_for_ic(cdir)
+    assert cand.currency == "HKD"
+
+
+def test_data_builder_normalizes_market_a_alias_to_cn(monkeypatch: pytest.MonkeyPatch) -> None:
+    from equity_valuation_risk.valuation.adapters.data_builder import DataBuilder
+
+    builder = DataBuilder()
+    called: list[str] = []
+
+    def _fake_fetch(symbol: str, market: str = "CN", **kwargs: Any) -> dict[str, Any]:
+        called.append(market)
+        return {
+            "symbol": symbol,
+            "company": "TestCN",
+            "market": market,
+            "price": 100.0,
+            "shares": 1000.0,
+            "annuals": [{"date": "2025-12-31", "revenue": 1000.0, "ebit": 200.0, "net_income": 150.0}],
+            "balance_sheet": {"date": "2025-12-31", "cash": 300.0, "total_debt": 50.0, "equity": 800.0},
+        }
+
+    monkeypatch.setattr(type(builder.lixinger), "is_configured", property(lambda self: False))
+    monkeypatch.setattr(type(builder.akshare), "is_available", property(lambda self: True))
+    monkeypatch.setattr(builder.akshare, "fetch_company_bundle", _fake_fetch)
+    payload = builder.fetch_and_build("600519", market="A", auto_peers=False)
+    assert called == ["CN"]
+    assert payload["meta"]["currency"] == "CNY"
+
+
+# ---------------------------------------------------------------------------
+# v4 Stress-Test Regression Tests (from 200-stock + 1,500-stock live runs)
+# ---------------------------------------------------------------------------
+
+
+def test_v4_missing_basis_and_default_revenue_must_fail_and_unalign() -> None:
+    """Missing financial statements (basis='MISSING' or revenue defaulted to 1.0) must FAIL QC and set valuation_aligned=False."""
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+
+    payload = {
+        "meta": {"company": "BST Closed-End Fund", "currency": "USD", "unit_scale": "millions", "industry": "Finance"},
+        "basis": "MISSING",
+        "market": {"current_price": 43.58, "listing_market": "US", "trading_currency": "USD"},
+        "financials": {"revenue": None, "ebit": None, "ebitda": None, "net_income": None},
+        "balance_sheet": {"cash": 0.0, "debt": 0.0, "preferred": 0.0, "minority_interest": 0.0, "book_value": None},
+        "shares": {"basic": 30.0, "diluted": 30.0},
+        "assumptions": {"revenue_growth": [0.05] * 5, "ebit_margin": [0.10] * 5, "wacc": 0.09, "terminal_growth": 0.025},
+        "comps": {},
+        "model_weights": {"dcf": 1.0},
+    }
+    summary, _ = run_valuation(payload, outdir=None, generate_charts=False)
+    assert summary["qc_status"] == "FAIL"
+    assert summary["market_outputs"]["valuation_aligned"] is False
+    assert any("MISSING_FINANCIAL_STATEMENTS" in e for e in summary["issues"]["errors"])
+
+
+def test_v4_rounded_zero_target_price_must_fail_and_unalign() -> None:
+    """Tiny positive equity value that rounds to 0.00/share (e.g. 600446) must FAIL QC and set valuation_aligned=False."""
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+
+    payload = {
+        "meta": {"company": "Tiny Equity Test", "currency": "CNY", "unit_scale": "millions", "industry": "Software"},
+        "basis": "FY2025",
+        "market": {"current_price": 9.44, "listing_market": "A", "trading_currency": "CNY"},
+        "financials": {"revenue": 2000.0, "ebit": 10.0, "ebitda": 30.0, "net_income": 5.0},
+        "balance_sheet": {"cash": 100.0, "debt": 450.0, "preferred": 0.0, "minority_interest": 0.0, "book_value": 500.0},
+        "shares": {"basic": 1000.0, "diluted": 1000.0},
+        "assumptions": {"revenue_growth": [0.01] * 5, "ebit_margin": [0.005] * 5, "wacc": 0.09, "terminal_growth": 0.02},
+        "comps": {},
+        "model_weights": {"dcf": 1.0},
+    }
+    summary, _ = run_valuation(payload, outdir=None, generate_charts=False)
+    assert summary["qc_status"] == "FAIL"
+    assert summary["market_outputs"]["valuation_aligned"] is False
+
+
+def test_v4_stale_financials_and_extreme_upside_fail_gates() -> None:
+    """Financials >2 years old (e.g. FY2021) and extreme >+500% upside must FAIL QC with valuation_aligned=False."""
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+
+    payload = {
+        "meta": {"company": "Stale Reverse-Split Test", "currency": "USD", "unit_scale": "millions", "industry": "Tech"},
+        "basis": "FY2021",
+        "market": {"current_price": 1.0, "listing_market": "US", "trading_currency": "USD"},
+        "financials": {"revenue": 150.0, "ebit": 30.0, "ebitda": 35.0, "net_income": 25.0},
+        "balance_sheet": {"cash": 200.0, "debt": 5.0, "preferred": 0.0, "minority_interest": 0.0, "book_value": 300.0},
+        "shares": {"basic": 2.0, "diluted": 2.0},
+        "assumptions": {"revenue_growth": [0.05] * 5, "ebit_margin": [0.18] * 5, "wacc": 0.09, "terminal_growth": 0.025},
+        "comps": {},
+        "model_weights": {"dcf": 1.0},
+    }
+    summary, _ = run_valuation(payload, outdir=None, generate_charts=False)
+    errs = summary["issues"]["errors"]
+    assert summary["qc_status"] == "FAIL"
+    assert summary["market_outputs"]["valuation_aligned"] is False
+    assert any("STALE_FINANCIAL_STATEMENTS" in e for e in errs)
+    assert any("EXTREME_UPSIDE_DATA_ANOMALY" in e for e in errs)
+
+
+def test_v4_impairment_and_high_sbc_ocf_normalization() -> None:
+    """One-time non-cash impairment (KHC-like) and high-SBC OCF growth (CRWD-like) must not project multi-year negative EBIT."""
+    from equity_valuation_risk.valuation.adapters.data_builder import build_valuation_input
+
+    # Case 1: KHC-like one-time goodwill impairment (GAAP EBIT < 0, OCF margin 15%, hist EBIT median 18%)
+    khc_bundle = {
+        "provider": "eastmoney_global",
+        "symbol": "KHC",
+        "market": "US",
+        "currency": "USD",
+        "profile": {"stockCode": "KHC", "name": "Kraft Heinz", "total_shares": 1.2e9},
+        "industry_name": "Consumer Staples - Packaged Foods",
+        "latest_candle": {"date": "2026-12-18", "close": 23.5},
+        "fs_history": [
+            {"date": f"{yr}-12-31", "revenue": 26000e6, "ebit": 4800e6, "net_income": 2800e6, "operating_cash_flow": 4000e6, "capex": 900e6, "da": 950e6, "cash": 3500e6, "debt": 19000e6, "book_value": 45000e6}
+            for yr in (2022, 2023, 2024)
+        ] + [
+            {"date": "2025-12-31", "revenue": 24942e6, "ebit": -4669e6, "net_income": -5846e6, "operating_cash_flow": 3900e6, "capex": 850e6, "da": 968e6, "cash": 3675e6, "debt": 19311e6, "book_value": 41664e6},
+        ],
+        "fundamental_history": [],
+        "peers_raw": [],
+        "risk_free_rate": 0.042,
+    }
+    khc_inp = build_valuation_input(khc_bundle)
+    assert khc_inp["assumptions"]["ebit_margin"][0] >= 0.05
+    assert khc_inp["assumptions"]["ebit_margin"][-1] >= 0.12
+
+    # Case 2: CRWD-like high-SBC SaaS (GAAP EBIT -2%, OCF margin 33%, revenue CAGR >20%)
+    crwd_bundle = {
+        "provider": "eastmoney_global",
+        "symbol": "CRWD",
+        "market": "US",
+        "currency": "USD",
+        "profile": {"stockCode": "CRWD", "name": "CrowdStrike", "total_shares": 250e6},
+        "industry_name": "Technology - Computer Software",
+        "latest_candle": {"date": "2026-12-18", "close": 240.0},
+        "fs_history": [
+            {"date": "2022-12-31", "revenue": 2241e6, "ebit": -190e6, "net_income": -183e6, "operating_cash_flow": 941e6, "capex": 200e6, "da": 110e6, "cash": 2700e6, "debt": 750e6, "book_value": 1500e6},
+            {"date": "2023-12-31", "revenue": 3055e6, "ebit": -2e6, "net_income": 89e6, "operating_cash_flow": 1166e6, "capex": 230e6, "da": 150e6, "cash": 3400e6, "debt": 750e6, "book_value": 2300e6},
+            {"date": "2024-12-31", "revenue": 3953e6, "ebit": -120e6, "net_income": -19e6, "operating_cash_flow": 1380e6, "capex": 260e6, "da": 190e6, "cash": 4300e6, "debt": 750e6, "book_value": 3200e6},
+            {"date": "2025-12-31", "revenue": 4812e6, "ebit": -130e6, "net_income": -50e6, "operating_cash_flow": 1612e6, "capex": 290e6, "da": 220e6, "cash": 4900e6, "debt": 750e6, "book_value": 3900e6},
+        ],
+        "fundamental_history": [],
+        "peers_raw": [],
+        "risk_free_rate": 0.042,
+    }
+    crwd_inp = build_valuation_input(crwd_bundle)
+    assert crwd_inp["assumptions"]["ebit_margin"][0] > 0.05
+    assert crwd_inp["assumptions"]["revenue_growth"][0] > 0.10

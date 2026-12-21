@@ -48,7 +48,7 @@ def _nested_get(d: Dict[str, Any], dotted_key: str) -> Optional[float]:
 def _normalize_fs_row(row: Dict[str, Any], provider: str) -> Dict[str, Any]:
     """Map provider-specific financial statement fields into canonical keys (in raw currency units)."""
     dt = str(row.get("date", ""))[:10]
-    if provider == "akshare":
+    if provider in ("akshare", "eastmoney_global"):
         debt_parts = [
             row.get("short_term_debt"),
             row.get("noncurrent_liab_1year"),
@@ -139,7 +139,7 @@ def compute_ltm_flow(rows: List[Dict[str, Any]], field: str) -> Tuple[Optional[f
     return float(latest[field]), f"YTD ({dt})"
 
 
-def _percentile_stats(series: List[float]) -> Optional[Dict[str, float]]:
+def _percentile_stats(series: List[float]) -> Optional[Dict[str, Optional[float]]]:
     clean = sorted(x for x in series if x is not None and x > 0)
     if len(clean) < 10:
         return None
@@ -151,7 +151,7 @@ def _percentile_stats(series: List[float]) -> Optional[Dict[str, float]]:
         return round(clean[idx], 2)
 
     pct = sum(1 for x in clean if x <= current) / n * 100.0 if (current is not None and current > 0) else None
-    return {
+    res_stats: Dict[str, Optional[float]] = {
         "current": round(current, 2) if current is not None else None,
         "percentile": round(pct, 1) if pct is not None else None,
         "p10": _q(0.10),
@@ -160,6 +160,7 @@ def _percentile_stats(series: List[float]) -> Optional[Dict[str, float]]:
         "p75": _q(0.75),
         "p90": _q(0.90),
     }
+    return res_stats
 
 
 def _infer_sector_beta(industry_name: str) -> float:
@@ -362,12 +363,18 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
     clean_hist_margins = [m for m in prior_hist_margins if 0.0 < m < 0.50] or [
         m for m in hist_margins if 0.0 < m < 0.50
     ]
+    sustained_high_margin = (
+        len(hist_margins) >= 2
+        and hist_margins[-1] > 0.40
+        and hist_margins[-2] > 0.40
+    )
     non_recurring_distorted = bool(
         rev_m and rev_m > 0 and (
             (ebit_m is not None and ebit_m > rev_m * 0.85)
             or (ni_m is not None and ni_m > rev_m * 0.80)
             or (
-                ltm_margin is not None
+                not sustained_high_margin
+                and ltm_margin is not None
                 and ltm_margin > 0.40
                 and len(prior_hist_margins) >= 1
                 and (ltm_margin - prior_med_margin) > 0.25
@@ -395,6 +402,48 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
         modeling_notes.append(
             f"检测到盈利拐点/扭亏高成长特征（LTM EBIT Margin {ltm_margin*100:.1f}% 显著高于历史中位数 {hist_med_margin*100:.1f}%），"
             f"预测利润率锚定 LTM 水平（{yr1_margin*100:.1f}% -> {yr5_margin*100:.1f}%）而非历史早期亏损中位数。"
+        )
+    elif (
+        (not is_cyclical)
+        and ltm_margin is not None
+        and ltm_margin < 0.05
+        and rev_m is not None
+        and rev_m > 0
+        and ocf_raw is not None
+        and ((float(ocf_raw) / SCALE) / rev_m) >= 0.20
+        and hist_cagr >= 0.12
+    ):
+        # High-SBC cash-generative growth / SaaS (e.g., CRWD, PANW, SNOW, DDOG, NET):
+        # strong OCF margin (>=20%) contradicts low/negative GAAP EBIT margin; avoid crushing growth to <=5%.
+        ocf_margin = (float(ocf_raw) / SCALE) / rev_m
+        yr1_margin = max(0.02, min(0.14, ocf_margin * 0.30))
+        yr5_margin = max(yr1_margin + 0.04, min(0.24, ocf_margin * 0.58))
+        m_schedule = [round(yr1_margin + (yr5_margin - yr1_margin) * (i / 4.0), 4) for i in range(5)]
+        hist_cagr = max(0.06, min(0.22, hist_cagr))
+        modeling_notes.append(
+            f"HIGH_SBC_OCF_BACKED_GROWTH: 检测到高现金流成长型标的（OCF Margin {ocf_margin*100:.1f}%，GAAP EBIT Margin {ltm_margin*100:.1f}%），"
+            f"采用经营现金流背书的渐进利润率释放路径（{yr1_margin*100:.1f}% -> {yr5_margin*100:.1f}%），避免误按困境企业压低增速。"
+        )
+    elif (
+        ltm_margin is not None
+        and ltm_margin < 0.0
+        and rev_m is not None
+        and rev_m > 0
+        and ocf_raw is not None
+        and ((float(ocf_raw) / SCALE) / rev_m) >= 0.08
+        and hist_med_margin >= 0.08
+    ):
+        # One-time non-cash goodwill/asset impairment distortion (e.g., KHC):
+        # GAAP EBIT turned negative while OCF margin (>=8%) and historical median EBIT margin (>=8%) remain healthy.
+        ocf_margin = (float(ocf_raw) / SCALE) / rev_m
+        yr1_margin = max(0.05, min(0.20, min(hist_med_margin, ocf_margin) * 0.75))
+        yr5_margin = max(yr1_margin, min(0.25, hist_med_margin * 0.90))
+        m_schedule = [round(yr1_margin + (yr5_margin - yr1_margin) * (i / 4.0), 4) for i in range(5)]
+        hist_cagr = max(-0.02, min(0.06, hist_cagr))
+        modeling_notes.append(
+            f"IMPAIRMENT_OR_NON_CASH_EBIT_DISTORTION: 检测到疑似一次性非现金减值（GAAP EBIT Margin {ltm_margin*100:.1f}%，"
+            f"但 OCF Margin {ocf_margin*100:.1f}% 且历史 EBIT 中位数 {hist_med_margin*100:.1f}%），"
+            f"预测利润率回锚至现金流与历史稳态中枢（{yr1_margin*100:.1f}% -> {yr5_margin*100:.1f}%）。"
         )
     elif ltm_margin is not None and ltm_margin < 0.0:
         # Currently loss-making (distressed / cyclical trough): distinguish cyclical trough vs structural distress
@@ -523,9 +572,9 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
 
     comps_multiples: Dict[str, Any] = {}
     for mk in ("pe", "pb", "ps"):
-        st = _peer_mult_stats(mk)
-        if st:
-            comps_multiples[mk] = st
+        peer_st = _peer_mult_stats(mk)
+        if peer_st:
+            comps_multiples[mk] = peer_st
 
     # 7. Industry routing, WACC (`cost_of_capital`), and Industry Model assembly
     industry_model_type, model_weights, routing_notes = infer_industry_routing(industry_name, company_name=company_name, symbol=symbol)
@@ -581,7 +630,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             if r.get("net_income") is not None and r.get("book_value") and r["book_value"] > 0
         ]
         ltm_roe = (ni_m / bv_m) if (ni_m is not None and bv_m > 0) else None
-        med_roe = statistics.median(hist_roes) if hist_roes else (ltm_roe or 0.10)
+        med_roe = statistics.median(hist_roes) if hist_roes else (ltm_roe if ltm_roe is not None else 0.10)
         base_roe = (0.5 * ltm_roe + 0.5 * med_roe) if ltm_roe is not None else med_roe
         base_roe = max(0.04, min(0.22, base_roe))
         is_bank_sub = any(k in (industry_name or "").lower() for k in ("银行", "bank"))
@@ -744,19 +793,22 @@ class DataBuilder:
         include_history: bool = True,
     ) -> Dict[str, Any]:
         errors: List[str] = []
+        mkt_upper = market.strip().upper()
+        if mkt_upper in {"A", "SH", "SZ", "CHINA", "A_SHARE", "CN_A"}:
+            mkt_upper = "CN"
+
         if self.lixinger.is_configured:
             try:
-                bundle = self.lixinger.fetch_company_bundle(symbol, market=market, lookback_years=lookback_years)
+                bundle = self.lixinger.fetch_company_bundle(symbol, market=mkt_upper, lookback_years=lookback_years)
                 return build_valuation_input(bundle)
             except Exception as exc:
                 errors.append(f"Lixinger failed: {exc}")
 
-        mkt_upper = market.upper()
         if self.akshare.is_available and mkt_upper == "CN":
             try:
                 bundle = self.akshare.fetch_company_bundle(
                     symbol,
-                    market=market,
+                    market=mkt_upper,
                     lookback_years=lookback_years,
                     auto_peers=auto_peers,
                     include_history=include_history,

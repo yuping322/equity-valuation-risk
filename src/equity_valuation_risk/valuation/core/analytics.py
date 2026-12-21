@@ -9,6 +9,7 @@ Advanced practical valuation analytics (v2):
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
@@ -190,7 +191,16 @@ def calc_reverse_dcf(
     Reverse DCF: solve for what constant revenue CAGR (and separately what WACC)
     is currently implied by current_price.
     """
-    if current_price is None or float(current_price) <= 0 or not diluted_shares or float(diluted_shares) <= 0:
+    if (
+        current_price is None
+        or isinstance(current_price, bool)
+        or not math.isfinite(float(current_price))
+        or float(current_price) <= 0
+        or diluted_shares is None
+        or isinstance(diluted_shares, bool)
+        or not math.isfinite(float(diluted_shares))
+        or float(diluted_shares) <= 0
+    ):
         return {"status": "SKIPPED", "reason": "Missing or non-positive current_price / diluted_shares"}
 
     cp = float(current_price)
@@ -199,10 +209,13 @@ def calc_reverse_dcf(
     if isinstance(base_g_raw, list) and base_g_raw:
         base_avg_growth = sum(float(x) for x in base_g_raw) / len(base_g_raw)
     else:
-        base_avg_growth = float(base_g_raw or 0.05)
+        base_avg_growth = float(base_g_raw) if base_g_raw is not None else 0.05
 
-    base_wacc = dcf_res.get("wacc") or assumptions.get("wacc")
-    tg = float(dcf_res.get("terminal_growth") or assumptions.get("terminal_growth") or 0.025)
+    base_wacc = dcf_res.get("wacc") if dcf_res.get("wacc") is not None else assumptions.get("wacc")
+    raw_tg = dcf_res.get("terminal_growth")
+    if raw_tg is None:
+        raw_tg = assumptions.get("terminal_growth")
+    tg = float(raw_tg) if raw_tg is not None else 0.025
 
     locked_assump = copy.deepcopy(assumptions)
     if base_wacc is not None:
@@ -287,11 +300,29 @@ def calc_sensitivity_matrices(
     1) WACC x Terminal Growth (g)
     2) Revenue Growth Shift x EBIT Margin Shift
     """
-    base_wacc = dcf_res.get("wacc") or assumptions.get("wacc")
-    base_tg = dcf_res.get("terminal_growth") or assumptions.get("terminal_growth", 0.025)
-    cp = float(current_price) if current_price is not None and float(current_price) > 0 else None
+    base_wacc = dcf_res.get("wacc") if dcf_res.get("wacc") is not None else assumptions.get("wacc")
+    raw_base_tg = dcf_res.get("terminal_growth")
+    if raw_base_tg is None:
+        raw_base_tg = assumptions.get("terminal_growth", 0.025)
+    base_tg = raw_base_tg if raw_base_tg is not None else 0.025
+    cp = (
+        float(current_price)
+        if current_price is not None
+        and not isinstance(current_price, bool)
+        and math.isfinite(float(current_price))
+        and float(current_price) > 0
+        else None
+    )
 
-    if base_wacc is None or not diluted_shares or float(diluted_shares) <= 0:
+    if (
+        base_wacc is None
+        or isinstance(base_wacc, bool)
+        or not math.isfinite(float(base_wacc))
+        or diluted_shares is None
+        or isinstance(diluted_shares, bool)
+        or not math.isfinite(float(diluted_shares))
+        or float(diluted_shares) <= 0
+    ):
         return {"status": "SKIPPED", "reason": "Missing base WACC or diluted_shares"}
 
     base_wacc = float(base_wacc)

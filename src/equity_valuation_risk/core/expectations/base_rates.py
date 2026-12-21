@@ -70,6 +70,8 @@ class BaseRateDistribution:
     def survival_probability(self, implied_cagr: float) -> float:
         """Return P(g >= implied_cagr) = 1 - CDF(implied_cagr), clamped to [0.0, 1.0]."""
         prob = 1.0 - self.cdf(implied_cagr)
+        if not math.isfinite(prob):
+            return 0.0
         return max(0.0, min(1.0, prob))
 
     @classmethod

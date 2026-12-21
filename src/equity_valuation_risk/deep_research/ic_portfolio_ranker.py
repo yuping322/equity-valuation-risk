@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any
 
 _BEARISH_OR_HOLD_RATINGS = frozenset({"HOLD", "SELL", "AVOID", "REDUCE", "UNDERPERFORM"})
-_BULLISH_RATINGS = frozenset({"BUY", "ACCUMULATE"})
+_BULLISH_RATINGS = frozenset({"BUY", "STRONG BUY", "STRONG_BUY", "ACCUMULATE", "OUTPERFORM", "OVERWEIGHT"})
+_FAILING_QA_VERDICTS = frozenset({"FAIL", "FAILED", "BLOCKED", "VETO", "REJECT", "REJECTED"})
 
 
 @dataclass(frozen=True)
@@ -141,7 +142,9 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
     market = str(meta.get("listing_market") or thesis.get("market") or "CN").upper()
     if market == "A":
         market = "CN"
-    currency = str(val.get("currency") or "CNY")
+    raw_market = val.get("market")
+    market_dict: dict[str, Any] = raw_market if isinstance(raw_market, dict) else {}
+    currency = str(val.get("currency") or meta.get("currency") or market_dict.get("trading_currency") or "CNY")
 
     cur_px = _safe_float(mo.get("current_price"))
     tp = _safe_float(mo.get("target_price"))
@@ -179,9 +182,16 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
 
     rdcf_cagr = _safe_float(rdcf.get("implied_revenue_cagr"))
     rdcf_base = _safe_float(rdcf.get("base_avg_revenue_growth"))
-    val_aligned = bool(mo.get("valuation_aligned", True))
+    raw_val_aligned = mo.get("valuation_aligned", True)
+    if isinstance(raw_val_aligned, str):
+        val_aligned = raw_val_aligned.strip().lower() not in {"false", "0", "no", "off", ""}
+    elif raw_val_aligned is None:
+        val_aligned = True
+    else:
+        val_aligned = bool(raw_val_aligned)
 
     qa_verdict = str(qa.get("qa_verdict") or "Unknown")
+    qa_verdict_failed = qa_verdict.strip().upper() in _FAILING_QA_VERDICTS
     raw_sev = qa.get("severity_counts")
     sev_counts: dict[str, Any] = raw_sev if isinstance(raw_sev, dict) else {}
     crit_cnt = max(0, _safe_int(sev_counts.get("Critical"), 0))
@@ -210,6 +220,8 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
 
     if crit_cnt > 0:
         disqualifiers.append(f"QA 存在 {crit_cnt} 项 Critical 阻断")
+    elif qa_verdict_failed:
+        disqualifiers.append(f"QA 终审未通过（qa_verdict={qa_verdict}）")
     if unresolved_rt:
         disqualifiers.append("存在未闭环的高危/致命红队挑战（如政策/税率断崖）")
     if has_sq_det:
@@ -236,7 +248,7 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
         strengths.append(
             f"市场预期充分悲观（Reverse DCF 隐含 {rdcf_cagr * 100:+.1f}% vs 基准 {rdcf_base * 100:+.1f}%）"
         )
-    if not has_mdiv and not has_hist_ov and val_aligned:
+    if tp is not None and cur_px is not None and not has_mdiv and not has_hist_ov and val_aligned:
         strengths.append("多维估值锚一致（无方法分歧、无历史分位越界）")
 
     # Kill switches
@@ -271,7 +283,7 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
         hygiene_pts -= 10.0
     if unresolved_rt:
         hygiene_pts -= 10.0
-    if crit_cnt > 0:
+    if crit_cnt > 0 or qa_verdict_failed:
         hygiene_pts -= 15.0
     hygiene_pts = max(0.0, hygiene_pts)
 
@@ -281,12 +293,13 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
     ic_rec = str(thesis.get("ic_recommendation") or "").strip().upper()
     hard_blocked = (
         crit_cnt > 0
+        or qa_verdict_failed
         or unresolved_rt
         or has_sq_det
         or not val_aligned
         or fqe_grade in {"C", "D", "F"}
     )
-    if ic_rec in _BEARISH_OR_HOLD_RATINGS or crit_cnt > 0 or fqe_grade in {"D", "F"}:
+    if ic_rec in _BEARISH_OR_HOLD_RATINGS or crit_cnt > 0 or qa_verdict_failed or fqe_grade in {"D", "F"}:
         tier = "TIER_D_HOLD_AVOID"
     elif (
         not hard_blocked

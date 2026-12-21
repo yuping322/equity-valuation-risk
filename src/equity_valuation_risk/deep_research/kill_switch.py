@@ -8,6 +8,8 @@ rather than triggering false-positive vetoes or reductions.
 
 from __future__ import annotations
 
+import math
+
 from enum import Enum
 from typing import Any
 
@@ -131,7 +133,13 @@ def _extract_evr_gate(
         reduce_reasons = [f"[evr_gate] {w}" for w in warns] or ["[evr_gate] EVR Stage 1 gate action=REDUCE"]
     else:
         cap_val = gate_dict.get("max_weight_cap")
-        if raw_action == "PASS" and isinstance(cap_val, (int, float)) and 0.0 < float(cap_val) <= 0.05:
+        if (
+            raw_action == "PASS"
+            and isinstance(cap_val, (int, float))
+            and not isinstance(cap_val, bool)
+            and math.isfinite(float(cap_val))
+            and 0.0 < float(cap_val) <= 0.05
+        ):
             raw_action = "WATCH"
             warnings.append(
                 f"[evr_gate:limited_scope] EVR 仓位上限受限 ({float(cap_val):.0%})，金融/特殊分型需人工核验专属指标"

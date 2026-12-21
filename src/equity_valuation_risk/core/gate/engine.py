@@ -244,7 +244,8 @@ def _apply_qualitative_facts(
             or fact_type
         ).strip()
         severity = str(fact.get("severity") or fact.get("severity_level") or "").strip().lower()
-        corroborated_count = int(fact.get("corroborated_count") or 1)
+        raw_corr = fact.get("corroborated_count")
+        corroborated_count = 1 if raw_corr is None else int(raw_corr)
         severe = _is_severe_fact(fact, fact_type, summary)
 
         if source_tier == "official_filing":

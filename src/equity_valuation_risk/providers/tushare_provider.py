@@ -100,6 +100,34 @@ def _extract_opt(
     return 0.0
 
 
+def _extract_nullable_opt(
+    row: dict[str, Any],
+    keys: tuple[str, ...],
+    *,
+    field_name: str,
+    missing_fields: list[str],
+    scale: float = 1.0,
+) -> float | None:
+    """Extract an optional numeric field returning ``None`` when absent."""
+    for key in keys:
+        if key in row and row[key] is not None and row[key] != "":
+            val, status = parse_optional_float(row[key])
+            if status == ObservationStatus.REPORTED and val is not None:
+                return val * scale
+    missing_fields.append(field_name)
+    return None
+
+
+def _infer_period_type(end_iso: str) -> str:
+    if end_iso.endswith("-03-31"):
+        return "Q1"
+    if end_iso.endswith("-06-30"):
+        return "H1"
+    if end_iso.endswith("-09-30"):
+        return "Q3"
+    return "FY"
+
+
 def _pick_pit_revision(
     rows: list[dict[str, Any]],
     as_of: str,
@@ -440,6 +468,54 @@ class TushareProvider:
             fv_gain = _extract_opt(inc, ("fv_value_chg_gain",), field_name="fair_value_change_gain", missing_fields=missing_fields)
             nr_gain = _extract_opt(fi, ("extra_item",), field_name="non_recurring_gain", missing_fields=missing_fields)
             total_rd = _extract_opt(inc, ("rd_exp",), field_name="total_rd", missing_fields=missing_fields)
+            cost_of_revenue = _extract_nullable_opt(
+                inc, ("oper_cost", "total_cogs"), field_name="cost_of_revenue", missing_fields=missing_fields
+            )
+            gross_profit = (
+                (revenue - cost_of_revenue)
+                if ("revenue" not in missing_fields and cost_of_revenue is not None)
+                else None
+            )
+            sell_exp_val = parse_optional_float(inc.get("sell_exp"))[0]
+            admin_exp_val = parse_optional_float(inc.get("admin_exp"))[0]
+            if sell_exp_val is not None or admin_exp_val is not None:
+                sga_expense: float | None = (sell_exp_val or 0.0) + (admin_exp_val or 0.0)
+            else:
+                missing_fields.append("sga_expense")
+                sga_expense = None
+            contract_liabilities = _extract_opt(
+                bs, ("contract_liab", "adv_receipts"), field_name="contract_liabilities", missing_fields=missing_fields
+            )
+            accounts_payable = _extract_opt(
+                bs, ("acct_payable",), field_name="accounts_payable", missing_fields=missing_fields
+            )
+            notes_payable = _extract_opt(
+                bs, ("notes_payable",), field_name="notes_payable", missing_fields=missing_fields
+            )
+            cip = _extract_opt(
+                bs, ("cip", "cip_total"), field_name="cip", missing_fields=missing_fields
+            )
+            fixed_assets = _extract_opt(
+                bs, ("fix_assets", "fix_assets_total"), field_name="fixed_assets", missing_fields=missing_fields
+            )
+            minority_equity = _extract_opt(
+                bs, ("minority_int",), field_name="minority_equity", missing_fields=missing_fields
+            )
+            minority_profit = _extract_opt(
+                inc, ("minority_gain",), field_name="minority_profit", missing_fields=missing_fields
+            )
+            credit_imp_inc = parse_optional_float(inc.get("credit_impa_loss"))[0]
+            credit_imp_cf = parse_optional_float(cf.get("credit_impa_loss"))[0]
+            if credit_imp_inc is not None:
+                credit_impairment_loss = credit_imp_inc
+            elif credit_imp_cf is not None:
+                credit_impairment_loss = credit_imp_cf
+            else:
+                missing_fields.append("credit_impairment_loss")
+                credit_impairment_loss = 0.0
+            asset_impairment_loss = _extract_opt(
+                inc, ("assets_impair_loss",), field_name="asset_impairment_loss", missing_fields=missing_fields
+            )
 
             # Restatement diff if both update_flag=0 (original) and update_flag=1 (updated) exist
             restatement_np_diff = 0.0
@@ -495,6 +571,19 @@ class TushareProvider:
                     "total_rd": total_rd,
                     "fair_value_change_gain": fv_gain,
                     "non_recurring_gain": nr_gain,
+                    "period_type": _infer_period_type(end_iso),
+                    "cost_of_revenue": cost_of_revenue,
+                    "gross_profit": gross_profit,
+                    "sga_expense": sga_expense,
+                    "contract_liabilities": contract_liabilities,
+                    "accounts_payable": accounts_payable,
+                    "notes_payable": notes_payable,
+                    "cip": cip,
+                    "fixed_assets": fixed_assets,
+                    "minority_equity": minority_equity,
+                    "minority_profit": minority_profit,
+                    "credit_impairment_loss": credit_impairment_loss,
+                    "asset_impairment_loss": asset_impairment_loss,
                     "audit_opinion": normalize_audit_opinion(aud.get("audit_result")),
                     "restatement_net_profit_diff": restatement_np_diff,
                     "restatement_equity_diff": restatement_eq_diff,
@@ -544,7 +633,7 @@ class TushareProvider:
 
         # 4. Governance snapshot (pledge_stat + auditor change detection + ST flag)
         pledge_rows = self._safe_query(
-            "pledge_stat", {"ts_code": ts_code, "end_date": end_compact}, warnings, missing_endpoints
+            "pledge_stat", {"ts_code": ts_code}, warnings, missing_endpoints
         )
         pledge_rows = [
             r for r in pledge_rows if _fmt_ymd_iso(r.get("end_date")) <= cutoff

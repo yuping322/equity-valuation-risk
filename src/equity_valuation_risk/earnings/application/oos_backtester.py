@@ -18,7 +18,7 @@ class OOSBacktester:
         self,
         trade_dates: list[date],
         top_n_per_day: int = 5,
-        horizons: list[int] = None,
+        horizons: list[int] | None = None,
     ) -> pd.DataFrame:
         if horizons is None:
             horizons = [5, 10, 20]

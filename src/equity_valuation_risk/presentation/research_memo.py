@@ -8,6 +8,7 @@ marks modules that were not run, supporting independent module execution.
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,10 @@ def _fmt_num(val: Any, decimals: int = 2) -> str:
     if val is None or isinstance(val, bool):
         return "N/A"
     try:
-        return f"{float(val):,.{decimals}f}"
+        num = float(val)
+        if not math.isfinite(num):
+            return "N/A"
+        return f"{num:,.{decimals}f}"
     except (TypeError, ValueError):
         return _esc(val)
 
@@ -42,7 +46,10 @@ def _fmt_pct(val: Any, decimals: int = 1) -> str:
     if val is None or isinstance(val, bool):
         return "N/A"
     try:
-        return f"{float(val) * 100:.{decimals}f}%"
+        num = float(val)
+        if not math.isfinite(num):
+            return "N/A"
+        return f"{num * 100:.{decimals}f}%"
     except (TypeError, ValueError):
         return _esc(val)
 
@@ -292,9 +299,13 @@ def render_research_memo(
         if px is not None or tgt is not None:
             lines.append("### 1.4 量化估值区间与敏感性提示")
             lines.append("")
-            up_str = f"{float(up)*100:+.1f}%" if isinstance(up, (int, float)) else "N/A"
-            bear_px = mo.get("bear_price") or (round(float(tgt) * 0.80, 2) if isinstance(tgt, (int, float)) else None)
-            bull_px = mo.get("bull_price") or (round(float(tgt) * 1.20, 2) if isinstance(tgt, (int, float)) else None)
+            up_num = float(up) if isinstance(up, (int, float)) and not isinstance(up, bool) and math.isfinite(float(up)) else None
+            tgt_num = float(tgt) if isinstance(tgt, (int, float)) and not isinstance(tgt, bool) and math.isfinite(float(tgt)) else None
+            up_str = f"{up_num*100:+.1f}%" if up_num is not None else "N/A"
+            raw_bear = mo.get("bear_price")
+            raw_bull = mo.get("bull_price")
+            bear_px = raw_bear if raw_bear is not None else (round(tgt_num * 0.80, 2) if tgt_num is not None else None)
+            bull_px = raw_bull if raw_bull is not None else (round(tgt_num * 1.20, 2) if tgt_num is not None else None)
             lines.append(
                 f"- **现价 / 模型基准估测**：`{_fmt_num(px, 2)}` / `{_fmt_num(tgt, 2)}` {_esc(ccy)}（隐含空间 `{up_str}`）"
             )
@@ -302,7 +313,7 @@ def render_research_memo(
                 lines.append(
                     f"- **敏感性估值区间（Bear / Base / Bull）**：`{_fmt_num(bear_px, 2)}` ~ `{_fmt_num(tgt, 2)}` ~ `{_fmt_num(bull_px, 2)}` {_esc(ccy)}"
                 )
-            if isinstance(up, (int, float)) and abs(float(up)) >= 0.80:
+            if up_num is not None and abs(up_num) >= 0.80:
                 lines.append(
                     "- **高敏感度提示**：模型隐含空间幅度超过 ±80%，DCF/可比结果对远期增速、利润率中枢与折现率假设高度敏感，不可作为单一精确目标价使用。"
                 )

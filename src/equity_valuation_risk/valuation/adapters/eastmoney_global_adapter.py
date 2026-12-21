@@ -171,7 +171,7 @@ _CURRENCY_LABEL_MAP: Dict[str, str] = {
 
 
 def _to_float(v: Any) -> Optional[float]:
-    if v is None or v == "" or v == "--" or v == "-":
+    if v is None or isinstance(v, bool) or v == "" or v == "--" or v == "-":
         return None
     try:
         f = float(v)
@@ -345,7 +345,11 @@ def _pick_first(mapping: Dict[str, Optional[float]], keys: Tuple[str, ...]) -> O
 
 
 def _sum_present(mapping: Dict[str, Optional[float]], keys: Tuple[str, ...]) -> Optional[float]:
-    vals = [float(mapping[k]) for k in keys if mapping.get(k) is not None]
+    vals: List[float] = []
+    for k in keys:
+        v = mapping.get(k)
+        if v is not None and not isinstance(v, bool) and math.isfinite(float(v)):
+            vals.append(float(v))
     return sum(vals) if vals else None
 
 
@@ -596,27 +600,37 @@ class EastMoneyGlobalAdapter:
             qt_candidates = [f"us{code}"]
 
         parts: List[str] = []
-        price: Optional[float] = None
+        price = None
         for qt_sym in qt_candidates:
-            try:
-                r = session.get(f"https://qt.gtimg.cn/q={qt_sym}", timeout=self.timeout)
-                r.raise_for_status()
-                cand_parts = r.text.strip().split("~")
-                if len(cand_parts) >= 46:
-                    cand_px = _to_float(cand_parts[3]) or _to_float(cand_parts[4])
-                    if cand_px is not None and cand_px > 0:
-                        parts = cand_parts
-                        price = cand_px
-                        break
-            except Exception:
-                continue
+            for attempt in range(3):
+                try:
+                    r = session.get(f"https://qt.gtimg.cn/q={qt_sym}", timeout=self.timeout)
+                    r.raise_for_status()
+                    cand_parts = r.text.strip().split("~")
+                    if len(cand_parts) >= 46:
+                        cand_px = _to_float(cand_parts[3]) or _to_float(cand_parts[4])
+                        if cand_px is not None and cand_px > 0:
+                            parts = cand_parts
+                            price = cand_px
+                            break
+                except Exception:
+                    pass
+                if attempt < 2:
+                    time.sleep(0.35 * (attempt + 1))
+            if parts and price is not None and price > 0:
+                break
 
         if not parts or price is None or price <= 0:
             raise RuntimeError(f"Failed to fetch quote for {symbol} ({mkt}) from both EastMoney and Tencent.")
         name = parts[1].strip() or code
         mv_yi = _to_float(parts[45])
         market_cap = mv_yi * 1e8 if (mv_yi and mv_yi > 0) else None
-        total_shares = (market_cap / price) if market_cap else (_to_float(parts[62]) if len(parts) > 62 else None)
+        # Note: On Tencent qt.gtimg.cn, HK total_shares is parts[69] (parts[62] is a change/ratio field); US is parts[62].
+        raw_sh_idx = 69 if mkt == "HK" else 62
+        fallback_shares = _to_float(parts[raw_sh_idx]) if len(parts) > raw_sh_idx else None
+        if fallback_shares is not None and fallback_shares <= 0:
+            fallback_shares = None
+        total_shares = (market_cap / price) if market_cap else fallback_shares
         pe_ttm = _to_float(parts[39])
         pb = _to_float(parts[58]) if mkt == "HK" and len(parts) > 58 else (_to_float(parts[51]) if len(parts) > 51 else None)
         return {
@@ -681,10 +695,10 @@ class EastMoneyGlobalAdapter:
         """Multiply all monetary fields in a canonical fs_row by fx_mult."""
         if abs(fx_mult - 1.0) < 1e-9:
             return row
-        non_monetary = {"date", "report_date", "fiscal_year"}
+        non_monetary = {"date", "report_date", "fiscal_year", "date_type_code"}
         out: Dict[str, Any] = {}
         for k, v in row.items():
-            if k in non_monetary or v is None:
+            if k in non_monetary or v is None or isinstance(v, bool) or not isinstance(v, (int, float)):
                 out[k] = v
             else:
                 out[k] = round(float(v) * fx_mult, 2)
@@ -1300,9 +1314,10 @@ class EastMoneyGlobalAdapter:
                         continue
                     lhs, rhs = line.split("=", 1)
                     qt_key = lhs.replace("v_", "").strip()
-                    sym = qt_map.get(qt_key)
-                    if not sym:
+                    matched_sym = qt_map.get(qt_key)
+                    if not matched_sym:
                         continue
+                    sym = matched_sym
                     parts = rhs.strip().strip('";').split("~")
                     if len(parts) < 52:
                         continue
@@ -1404,8 +1419,10 @@ class EastMoneyGlobalAdapter:
             mults = self._fetch_tencent_batch_multiples(session, [x["stockCode"] for x in raw_entries], "US")
             for item in raw_entries:
                 m = mults.get(item["stockCode"]) or {}
-                pe_ok = round(m["pe_ttm"], 2) if m.get("pe_ttm") is not None else None
-                pb_ok = round(m["pb"], 2) if m.get("pb") is not None else None
+                raw_pe = m.get("pe_ttm")
+                raw_pb = m.get("pb")
+                pe_ok = round(float(raw_pe), 2) if raw_pe is not None else None
+                pb_ok = round(float(raw_pb), 2) if raw_pb is not None else None
                 if pe_ok is None and pb_ok is None:
                     continue
                 _u_sec, _ = lookup_us_industry(item["stockCode"])
@@ -1424,6 +1441,73 @@ class EastMoneyGlobalAdapter:
     # ------------------------------------------------------------------
     # Main Entry Point: fetch_company_bundle
     # ------------------------------------------------------------------
+
+    def fetch_latest_interim(
+        self,
+        symbol: str,
+        market: str = "HK",
+        latest_annual_date: str = "",
+        fx_mult: float = 1.0,
+    ) -> Optional[Dict[str, Any]]:
+        """Fetch the latest interim/quarterly summary row newer than latest_annual_date (HK/US)."""
+        mkt = market.upper()
+        cutoff = latest_annual_date[:10] if latest_annual_date else f"{date.today().year - 1}-12-31"
+        try:
+            sess = self._make_session()
+            if mkt == "HK":
+                code = str(symbol).upper().replace(".HK", "").zfill(5)
+                flt = f'(SECUCODE="{code}.HK")(REPORT_DATE>\'{cutoff}\')'
+                rows = self._dc_query(sess, "RPT_HKF10_FN_MAININDICATOR", flt, 6)
+                if not rows:
+                    return None
+                rows.sort(key=lambda r: str(r.get("REPORT_DATE") or ""), reverse=True)
+                top = rows[0]
+                rdate = str(top.get("REPORT_DATE") or "")[:10]
+                if not rdate or rdate <= cutoff:
+                    return None
+                return self._scale_row(
+                    {
+                        "report_date": rdate,
+                        "date_type_code": str(top.get("DATE_TYPE_CODE") or ""),
+                        "revenue": _to_float(top.get("OPERATE_INCOME")),
+                        "net_income": _to_float(top.get("HOLDER_PROFIT")),
+                        "operating_cash_flow": _to_float(top.get("NETCASH_OPERATE")),
+                        "book_value": _to_float(top.get("TOTAL_PARENT_EQUITY")),
+                        "cash": _to_float(top.get("END_CASH")),
+                    },
+                    fx_mult,
+                )
+            else:
+                sym = str(symbol).upper().split(".")[0]
+                for tbl in ("RPT_USF10_FN_GMAININDICATOR", "RPT_USF10_FN_BMAININDICATOR", "RPT_USF10_FN_IMAININDICATOR"):
+                    flt = f'(SECURITY_CODE="{sym}")(REPORT_DATE>\'{cutoff}\')'
+                    rows = self._dc_query(sess, tbl, flt, 8)
+                    if rows:
+                        rows.sort(key=lambda r: str(r.get("REPORT_DATE") or ""), reverse=True)
+                        # Prefer cumulative YTD interim (002/004/001) over standalone quarter if same date
+                        best = rows[0]
+                        top_dt = str(best.get("REPORT_DATE") or "")[:10]
+                        for cand in rows:
+                            if str(cand.get("REPORT_DATE") or "")[:10] == top_dt and str(cand.get("DATE_TYPE_CODE") or "") in ("001", "004", "002"):
+                                best = cand
+                                break
+                        if not top_dt or top_dt <= cutoff:
+                            return None
+                        return self._scale_row(
+                            {
+                                "report_date": top_dt,
+                                "date_type_code": str(best.get("DATE_TYPE_CODE") or ""),
+                                "revenue": _to_float(best.get("OPERATE_INCOME") or best.get("TOTAL_OPERATE_INCOME")),
+                                "net_income": _to_float(best.get("PARENT_HOLDER_NETPROFIT") or best.get("NET_PROFIT")),
+                                "operating_cash_flow": _to_float(best.get("NETCASH_OPERATE")),
+                                "book_value": _to_float(best.get("TOTAL_PARENT_EQUITY") or best.get("HOLDER_EQUITY")),
+                                "cash": _to_float(best.get("END_CASH") or best.get("CASH_EQUIVALENT")),
+                            },
+                            fx_mult,
+                        )
+        except Exception:
+            return None
+        return None
 
     def fetch_company_bundle(
         self,
@@ -1641,6 +1725,8 @@ class EastMoneyGlobalAdapter:
             except Exception as exc:
                 fetch_warnings.append(f"Auto-peers fetch failed: {exc}")
 
+        latest_annual_dt = str(fs_rows[-1].get("report_date") or "")[:10] if fs_rows else ""
+        latest_interim = self.fetch_latest_interim(norm_sym, market=mkt, latest_annual_date=latest_annual_dt, fx_mult=fx_mult)
         return {
             # Use "akshare" provider tag so unmodified data_builder._normalize_fs_row reads flat canonical fields
             "provider": "akshare",
@@ -1664,6 +1750,7 @@ class EastMoneyGlobalAdapter:
             "latest_candle": latest_candle,
             "fundamental_history": fund_hist,
             "fs_history": fs_rows,
+            "latest_interim": latest_interim,
             "peers_raw": resolved_peers,
             "risk_free_rate": rf_rate,
             "fetch_meta": {

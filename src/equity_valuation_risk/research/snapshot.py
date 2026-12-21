@@ -359,7 +359,7 @@ def build_research_snapshot(
     eff_fixed_wacc = request.fixed_wacc
     if request.mode == "price_refresh" and eff_fixed_wacc is None and prev_verdict:
         prev_wacc = prev_verdict.get("expectations", {}).get("wacc_used")
-        if isinstance(prev_wacc, (int, float)) and prev_wacc > 0.0:
+        if isinstance(prev_wacc, (int, float)) and not isinstance(prev_wacc, bool) and math.isfinite(float(prev_wacc)) and float(prev_wacc) > 0.0:
             eff_fixed_wacc = float(prev_wacc)
 
     canonical_ledger = (

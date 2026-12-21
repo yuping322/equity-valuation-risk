@@ -81,6 +81,8 @@ _OIL_GAS_KEYWORDS = (
     "炼化",
     "海油",
     "油服",
+    "midstream",
+    "drilling",
 )
 
 _INDUSTRIAL_METALS_KEYWORDS = (
@@ -115,6 +117,11 @@ _INDUSTRIAL_METALS_KEYWORDS = (
     "化肥",
     "建材",
     "化工",
+    "原材料",
+    "造纸",
+    "resources",
+    "minerals",
+    "royalty",
 )
 
 _RATE_FIN_UTILITY_KEYWORDS = (
@@ -160,6 +167,31 @@ _RATE_FIN_UTILITY_KEYWORDS = (
     "高速",
     "基建",
     "地产",
+    "建筑",
+    "基础建设",
+    "房屋建筑",
+    "专业工程",
+    "路桥",
+    "水利",
+    "城轨",
+    "工程建设",
+    "铁路",
+    "公路",
+    "机场",
+    "燃气",
+    "水务",
+    "construction",
+    "engineering",
+    "rail",
+    "railroad",
+    "airport",
+    "water",
+    "综合",
+    "综合企业",
+    "bancorp",
+    "bancshares",
+    "properties",
+    "realty",
 )
 
 _CN_SOE_EXPLICIT_KEYWORDS = (
@@ -216,6 +248,15 @@ _AI_SEMI_KEYWORDS = (
     "信息技术",
     "资讯科技",
     "电子元件",
+    "电子设备",
+    "半导体设备",
+    "电子制造",
+    "semiconductor equipment",
+    "electronic equipment",
+    "electronics",
+    "systems",
+    "networks",
+    "photonics",
 )
 
 _GLOBAL_CONSUMER_KEYWORDS = (
@@ -254,6 +295,65 @@ _GLOBAL_CONSUMER_KEYWORDS = (
     "电商",
     "纺织",
     "旅游",
+    "农林牧渔",
+    "畜牧",
+    "养殖",
+    "农业",
+    "农产品",
+    "饲料",
+    "种业",
+    "物流",
+    "快递",
+    "航空",
+    "餐饮",
+    "酒店",
+    "博彩",
+    "娱乐",
+    "服饰",
+    "鞋服",
+    "agriculture",
+    "livestock",
+    "farming",
+    "agribusiness",
+    "logistics",
+    "courier",
+    "delivery",
+    "airline",
+    "airlines",
+    "aviation",
+    "communication services",
+    "media",
+    "entertainment",
+    "gaming",
+    "casino",
+    "hotel",
+    "hotels",
+    "grocery",
+    "supermarket",
+    "packaged foods",
+    "轻工制造",
+    "包装印刷",
+    "家具",
+    "珠宝首饰",
+    "文娱用品",
+    "文化用品",
+    "文化传媒",
+    "平面媒体",
+    "营销服务",
+    "影视",
+    "动漫",
+    "广播电视",
+    "教育",
+    "体育",
+    "专业服务",
+    "休闲服务",
+    "景区",
+    "食物饮品",
+    "支援服务",
+    "brands",
+    "foods",
+    "stores",
+    "restaurants",
 )
 
 _GEOPOLITICS_TARIFF_KEYWORDS = (
@@ -284,6 +384,22 @@ _GEOPOLITICS_TARIFF_KEYWORDS = (
     "跨境",
     "外贸",
     "地缘",
+    "机械",
+    "机械设备",
+    "工程机械",
+    "专用设备",
+    "通用设备",
+    "仪器仪表",
+    "重工",
+    "液压",
+    "工业工程",
+    "工用支援",
+    "工业",
+    "machinery",
+    "industrial equipment",
+    "automation",
+    "equipment",
+    "manufacturing",
 )
 
 _LONG_DURATION_GROWTH_KEYWORDS = (
@@ -320,6 +436,28 @@ _LONG_DURATION_GROWTH_KEYWORDS = (
     "电源设备",
     "机器人",
     "成长",
+    "医疗",
+    "器械",
+    "药品",
+    "生物科技",
+    "medical",
+    "devices",
+    "diagnostics",
+    "life sciences",
+    "therapeutics",
+    "biosciences",
+    "bioscience",
+    "biotherapeutics",
+    "oncology",
+    "health",
+    "genomics",
+    "biopharma",
+    "technologies",
+    "technology",
+    "quantum",
+    "digital",
+    "education",
+    "科技",
 )
 
 
@@ -503,6 +641,8 @@ def pearson_correlation(series_a: Sequence[float], series_b: Sequence[float]) ->
         return None
 
     corr = cov / math.sqrt(var_x * var_y)
+    if not math.isfinite(corr):
+        return None
     return max(-1.0, min(1.0, corr))
 
 
@@ -566,13 +706,22 @@ def construct_decorrelated_portfolio(
     if max_per_cluster < 1:
         raise ValueError("max_per_cluster must be >= 1")
 
+    def _sanitize_json_val(v: Any) -> Any:
+        if isinstance(v, float):
+            return v if math.isfinite(v) else None
+        if isinstance(v, dict):
+            return {k: _sanitize_json_val(val) for k, val in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [_sanitize_json_val(x) for x in v]
+        return v
+
     enriched: list[dict[str, Any]] = []
     for idx, raw in enumerate(candidates):
         ticker = _resolve_ticker(raw, idx)
         score = compute_composite_score(raw)
         buckets = _resolve_buckets(raw)
         track = _resolve_track(raw)
-        item = dict(raw)
+        item = _sanitize_json_val(dict(raw))
         item["ticker"] = ticker
         item["composite_score"] = score
         item["macro_buckets"] = buckets

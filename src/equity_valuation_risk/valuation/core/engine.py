@@ -14,7 +14,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
@@ -67,17 +67,20 @@ def ensure_list(values: Any, length: int, default: float) -> List[float]:
     if isinstance(values, list):
         if len(values) == 0:
             return [default for _ in range(length)]
-        if len(values) < length:
-            values = values + [values[-1]] * (length - len(values))
-        return values[:length]
-    return [float(values) for _ in range(length)]
+        cleaned = [safe_float(v, default) for v in values]
+        if len(cleaned) < length:
+            cleaned = cleaned + [cleaned[-1]] * (length - len(cleaned))
+        return cleaned[:length]
+    scalar = safe_float(values, default)
+    return [scalar for _ in range(length)]
 
 
 def safe_float(value: Any, fallback: float = 0.0) -> float:
     try:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return fallback
-        return float(value)
+        out = float(value)
+        return out if math.isfinite(out) else fallback
     except (TypeError, ValueError):
         return fallback
 
@@ -89,7 +92,7 @@ def fmt_number(value: Optional[float], decimals: int = 2) -> str:
 
 
 def fmt_percent(value: Optional[float]) -> str:
-    if value is None:
+    if value is None or isinstance(value, bool) or (isinstance(value, float) and not math.isfinite(value)):
         return "N/A"
     return f"{value * 100:.2f}%"
 
@@ -97,6 +100,8 @@ def fmt_percent(value: Optional[float]) -> str:
 def discount_cash_flows(cash_flows: List[float], rate: float, start_at_zero: bool = False) -> float:
     if not cash_flows:
         return 0.0
+    if isinstance(rate, bool) or not math.isfinite(float(rate)) or float(rate) <= -1.0:
+        return float("nan")
     npv = 0.0
     for idx, cf in enumerate(cash_flows):
         t = idx if start_at_zero else idx + 1
@@ -107,18 +112,22 @@ def discount_cash_flows(cash_flows: List[float], rate: float, start_at_zero: boo
 def compute_irr(cash_flows: List[float]) -> Optional[float]:
     if not cash_flows:
         return None
+    if any(isinstance(cf, bool) or not isinstance(cf, (int, float)) or not math.isfinite(float(cf)) for cf in cash_flows):
+        return None
     if all(cf >= 0 for cf in cash_flows) or all(cf <= 0 for cf in cash_flows):
         return None
 
     low, high = -0.9, 5.0
     npv_low = discount_cash_flows(cash_flows, low, start_at_zero=True)
     npv_high = discount_cash_flows(cash_flows, high, start_at_zero=True)
-    if npv_low * npv_high > 0:
+    if not (math.isfinite(npv_low) and math.isfinite(npv_high)) or npv_low * npv_high > 0:
         return None
 
     for _ in range(100):
         mid = (low + high) / 2
         npv_mid = discount_cash_flows(cash_flows, mid, start_at_zero=True)
+        if not math.isfinite(npv_mid):
+            return None
         if abs(npv_mid) < 1e-7:
             return mid
         if npv_low * npv_mid < 0:
@@ -141,9 +150,17 @@ def deep_merge(base: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str, Any
 
 
 def safe_ratio(numerator: float, denominator: float) -> Optional[float]:
-    if abs(denominator) < 1e-10:
+    if isinstance(numerator, bool) or isinstance(denominator, bool):
         return None
-    return numerator / denominator
+    try:
+        num = float(numerator)
+        den = float(denominator)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(num) and math.isfinite(den)) or abs(den) < 1e-10:
+        return None
+    res = num / den
+    return res if math.isfinite(res) else None
 
 
 def sum_mapping_values(values: Any) -> float:
@@ -505,8 +522,14 @@ def run_additional_qc(
     base_equity = (scenarios.get("base") or {}).get("equity_value")
     upside_equity = (scenarios.get("upside") or {}).get("equity_value")
     downside_equity = (scenarios.get("downside") or {}).get("equity_value")
-    if all(value is not None for value in [base_equity, upside_equity, downside_equity]):
-        if base_equity > 0 and not (upside_equity > base_equity > downside_equity):
+    if (
+        isinstance(base_equity, (int, float))
+        and isinstance(upside_equity, (int, float))
+        and isinstance(downside_equity, (int, float))
+        and not any(isinstance(v, bool) for v in (base_equity, upside_equity, downside_equity))
+        and all(math.isfinite(float(v)) for v in (base_equity, upside_equity, downside_equity))
+    ):
+        if float(base_equity) > 0 and not (float(upside_equity) > float(base_equity) > float(downside_equity)):
             issues.add_warning("Scenario ordering is inconsistent; expected upside > base > downside.")
 
     projections = dcf.get("projections") or {}
@@ -609,7 +632,7 @@ def build_projections(
     capex_pct = safe_float(assumptions.get("capex_pct_revenue"), 0.05)
     nwc_pct = safe_float(assumptions.get("nwc_pct_revenue"), 0.01)
 
-    projections = {
+    projections: Dict[str, List[float]] = {
         "revenue": [],
         "ebit": [],
         "nopat": [],
@@ -674,6 +697,18 @@ def calc_dcf(
 
     wacc = safe_float(assumptions.get("wacc"), 0.10)
     terminal_growth = safe_float(assumptions.get("terminal_growth"), 0.02)
+    if wacc <= 0:
+        issues.add_error(f"WACC ({fmt_percent(wacc)}) must be positive for DCF discounting.")
+        return {
+            "wacc": wacc,
+            "terminal_growth": terminal_growth,
+            "projections": projections,
+            "pv_fcf": None,
+            "terminal_value": None,
+            "pv_terminal": None,
+            "enterprise_value": None,
+            "equity_value": None,
+        }
     if terminal_growth >= wacc:
         issues.add_error(
             f"Terminal growth ({fmt_percent(terminal_growth)}) must be less than WACC ({fmt_percent(wacc)})."
@@ -901,6 +936,9 @@ def calc_financials_model(inputs: Dict[str, Any], issues: Issues) -> Dict[str, A
     cost_of_equity = safe_float(inputs.get("cost_of_equity"), 0.12)
     if inputs.get("cost_of_equity") is None:
         issues.add_warning("Financials model missing cost_of_equity; defaulted to 12%.")
+    elif cost_of_equity <= 0:
+        issues.add_warning("Financials model cost_of_equity <= 0; defaulted to 12%.")
+        cost_of_equity = 0.12
 
     growth_input = inputs.get("growth")
     payout_ratio = inputs.get("payout_ratio")
@@ -915,7 +953,7 @@ def calc_financials_model(inputs: Dict[str, Any], issues: Issues) -> Dict[str, A
         growth_series = [roe * retention_ratio for roe in roe_series]
     else:
         if isinstance(growth_input, list):
-            growth_series = ensure_list(growth_input, projection_years, safe_float(growth_input[-1]))
+            growth_series = ensure_list(growth_input, projection_years, safe_float(growth_input[-1] if growth_input else 0.0))
         else:
             growth_series = ensure_list(safe_float(growth_input), projection_years, safe_float(growth_input))
 
@@ -1075,14 +1113,14 @@ def compute_weighted_value(weights: Dict[str, float], values: Dict[str, Optional
     total = 0.0
     used = False
     for key, value in values.items():
-        if value is None:
+        if value is None or isinstance(value, bool) or not math.isfinite(float(value)):
             continue
         weight = weights.get(key)
-        if weight is None:
+        if weight is None or isinstance(weight, bool) or not math.isfinite(float(weight)):
             continue
-        total += value * weight
+        total += float(value) * float(weight)
         used = True
-    return total if used else None
+    return total if (used and math.isfinite(total)) else None
 
 
 def compute_market_outputs(
@@ -1486,7 +1524,17 @@ def main() -> int:
 
     if _is_st_company(meta, market):
         issues.add_warning("Target carries ST/*ST risk warning; standalone valuation assumes going-concern and must be gated by Forensics.")
-    qc_status = determine_qc_status(issues)
+    mid_cycle_guardrail = None
+    qc_status = _apply_final_qc_guards(
+        issues=issues,
+        basis=basis,
+        model_financials=model_financials,
+        model_balance_sheet=model_balance_sheet,
+        market_outputs=market_outputs,
+        dcf=dcf,
+        meta=meta,
+        market=market,
+    )
     summary = {
         "meta": meta,
         "basis": basis,
@@ -1504,6 +1552,7 @@ def main() -> int:
         "bridge": bridge,
         "weights": model_weights,
         "market_outputs": market_outputs,
+        "mid_cycle_guardrail": mid_cycle_guardrail,
         "qc_status": qc_status,
         "issues": {
             "errors": issues.errors,
@@ -1587,7 +1636,7 @@ def _apply_limited_history_growth_cap(
         else:
             capped_g = [round(min(cap, x), 4) for x in orig_g]
         assumptions["revenue_growth"] = capped_g
-        deltas = [c - o for c, o in zip(capped_g, orig_g)]
+        deltas = [c - o for c, o in zip(capped_g, orig_g, strict=True)]
         for sk in ("upside", "downside"):
             sc = updated_scenarios.get(sk)
             if not isinstance(sc, dict):
@@ -1595,7 +1644,7 @@ def _apply_limited_history_growth_cap(
             target_dict = sc["assumptions"] if (isinstance(sc.get("assumptions"), dict) and len(sc) == 1) else sc
             sc_g = target_dict.get("revenue_growth")
             if isinstance(sc_g, list) and len(sc_g) == len(deltas):
-                target_dict["revenue_growth"] = [round(safe_float(v) + d, 4) for v, d in zip(sc_g, deltas)]
+                target_dict["revenue_growth"] = [round(safe_float(v) + d, 4) for v, d in zip(sc_g, deltas, strict=True)]
         assumption_notes["limited_history_growth_cap"] = {"original": orig_g, "capped": capped_g}
         issues.add_info(f"Limited/missing historical data: capped aggressive base revenue_growth at {cap * 100:.1f}%.")
     else:
@@ -1606,6 +1655,108 @@ def _apply_limited_history_growth_cap(
             issues.add_info(f"Limited/missing historical data: capped aggressive base revenue_growth at {cap * 100:.1f}%.")
     return updated_scenarios
 
+
+
+def _apply_final_qc_guards(
+    issues: Any,
+    basis: Any,
+    model_financials: Dict[str, Any],
+    model_balance_sheet: Dict[str, Any],
+    market_outputs: Dict[str, Any],
+    dcf: Optional[Dict[str, Any]] = None,
+    meta: Optional[Dict[str, Any]] = None,
+    market: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Enforce hard QC FAIL gates and synchronize market_outputs.valuation_aligned with qc_status."""
+    _core_rev = safe_float(model_financials.get("revenue"))
+    _core_ni = safe_float(model_financials.get("net_income"))
+    _core_eq = safe_float(
+        model_balance_sheet.get("total_equity")
+        or model_balance_sheet.get("shareholders_equity")
+        or model_balance_sheet.get("book_value")
+    )
+    _rev_defaulted = any("defaulting revenue to 1." in str(w) for w in (issues.warnings or []))
+    if (
+        str(basis or "").strip().upper() == "MISSING"
+        or _rev_defaulted
+        or (_core_rev <= 0 and _core_ni == 0 and _core_eq <= 0)
+    ):
+        issues.add_error(
+            "MISSING_FINANCIAL_STATEMENTS: Core financial statements (revenue/net_income/equity) are missing; "
+            "valuation output is not actionable."
+        )
+
+    # Stale financial statements gate: >2 fiscal years old -> FAIL; 2 fiscal years old -> WARNING
+    _basis_str = str(basis or "").strip()
+    _yr_match = re.search(r"(?:FY|LTM\s*\()(\d{4})", _basis_str)
+    if _yr_match:
+        _basis_yr = int(_yr_match.group(1))
+        _ref_date_raw = (
+            (meta.get("as_of_date") or meta.get("valuation_date"))
+            if isinstance(meta, dict)
+            else None
+        ) or (market.get("price_date") if isinstance(market, dict) else None)
+        _ref_yr_match = re.match(r"^(\d{4})", str(_ref_date_raw or "").strip())
+        _cur_yr = int(_ref_yr_match.group(1)) if _ref_yr_match else date.today().year
+        if _basis_yr <= _cur_yr - 3:
+            issues.add_error(
+                f"STALE_FINANCIAL_STATEMENTS: Latest financial basis ({_basis_str}) is {_cur_yr - _basis_yr} years old; "
+                "valuation is stale and not actionable."
+            )
+        elif _basis_yr == _cur_yr - 2:
+            issues.add_warning(
+                f"STALE_FINANCIAL_STATEMENTS: Latest financial basis ({_basis_str}) lags current year by 2 fiscal years; "
+                "verify recent filings."
+            )
+
+    # High minority-interest JV consolidation distortion check (e.g. BAIC 01958 consolidating Beijing Benz)
+    _mi = safe_float(model_balance_sheet.get("minority_interest"))
+    _ebit = safe_float(model_financials.get("ebit"))
+    if (
+        _mi > 0
+        and _core_eq > 0
+        and (_mi / (_core_eq + _mi)) >= 0.22
+        and _ebit > 0
+        and _core_ni > 0
+        and (_core_ni / _ebit) < 0.15
+    ):
+        issues.add_warning(
+            "HIGH_MINORITY_INTEREST_DISTORTION: Minority interest exceeds 22% of total equity while parent net income "
+            "is <15% of consolidated EBIT; consolidated FCFF likely overstates parent-attributable value."
+        )
+
+    # Extreme upside hard FAIL gate (>+500% indicates reverse-split, share-count, currency, or JV distortion)
+    _upside = market_outputs.get("upside") if isinstance(market_outputs, dict) else None
+    if _upside is not None and safe_float(_upside) > 5.0:
+        issues.add_error(
+            f"EXTREME_UPSIDE_DATA_ANOMALY: Implied upside ({fmt_percent(safe_float(_upside))}) exceeds +500%; "
+            "likely reverse-split, share-count, currency, or minority-interest distortion."
+        )
+
+    # Non-positive target price gate (checks BOTH raw and 2-decimal rounded target_price)
+    _final_tp = market_outputs.get("target_price") if isinstance(market_outputs, dict) else None
+    if _final_tp is not None and (safe_float(_final_tp) <= 0 or round(safe_float(_final_tp), 2) <= 0):
+        issues.add_error(
+            f"NON_POSITIVE_TARGET_PRICE: Computed target_price ({_final_tp}) is non-positive; "
+            "check missing financials, distress, or unit scale."
+        )
+
+    # Ensure terminal_share outside [0%, 100%] also marks terminal_share_elevated
+    if isinstance(dcf, dict) and isinstance(market_outputs, dict):
+        _ts = dcf.get("terminal_share")
+        if _ts is not None and (safe_float(_ts) > 1.0 or safe_float(_ts) < 0.0):
+            market_outputs["terminal_share_elevated"] = True
+
+    qc_status = determine_qc_status(issues)
+    # Invariant: FAIL QC can NEVER claim valuation_aligned=True
+    if qc_status == "FAIL" and isinstance(market_outputs, dict):
+        market_outputs["valuation_aligned"] = False
+        _reason = str(market_outputs.get("valuation_aligned_reason") or "")
+        if not _reason or "agree" in _reason.lower():
+            market_outputs["valuation_aligned_reason"] = (
+                "Valuation failed QC checks; target price is not actionable."
+            )
+    return qc_status
 
 def run_valuation(
     data: Dict[str, Any],
@@ -1629,6 +1780,7 @@ def run_valuation(
     )
     from equity_valuation_risk.valuation.core.model_router import (
         apply_historical_sanity_guardrail,
+        compute_mid_cycle_normalized_target,
         resolve_valuation_route,
     )
     from equity_valuation_risk.valuation.reporting.charts import (
@@ -2128,7 +2280,8 @@ def run_valuation(
     is_hk_market = mkt_upper == "HK" or cur_upper == "HKD"
     is_us_market = mkt_upper == "US"
     cur_px = market_outputs.get("current_price")
-    norm_shares = normalized_inputs.get("shares") if isinstance(normalized_inputs.get("shares"), dict) else {}
+    raw_norm_shares = normalized_inputs.get("shares")
+    norm_shares: Dict[str, Any] = raw_norm_shares if isinstance(raw_norm_shares, dict) else {}
     cur_sh = norm_shares.get("diluted") or norm_shares.get("basic")
     _scale_key = str(unit_scale or "millions").strip().lower()
     _mcap_to_millions = {
@@ -2165,7 +2318,70 @@ def run_valuation(
                 + (f", mcap={us_mcap_m:.1f}M USD" if us_mcap_m is not None else "")
                 + "); elevated dilution, reverse-split, or delisting risk."
             )
-    qc_status = determine_qc_status(issues)
+    # v3.1.7 Hard-Fail Valuation QC Guards (distressed negative-DCF fallback, zero-revenue shell, HDR share-ratio mismatch)
+    _comp_name_low = str(
+        (meta.get("company_name") or meta.get("company") or meta.get("name") or "")
+        if isinstance(meta, dict)
+        else ""
+    ).lower()
+    _is_hdr_dr = any(k in _comp_name_low for k in ("预托证券", "depositary receipt", "hdr"))
+    _rev_base_qc = safe_float(financials.get("revenue"))
+    _cur_px_qc = float(cur_px) if (cur_px is not None and float(cur_px) > 0) else None
+    _mcap_m_qc = (
+        (_cur_px_qc * float(cur_sh) * _mcap_to_millions)
+        if (_cur_px_qc is not None and cur_sh is not None and float(cur_sh) > 0)
+        else None
+    )
+    _is_penny_micro = (_cur_px_qc is not None and _cur_px_qc < 1.0) or (_mcap_m_qc is not None and _mcap_m_qc < 50.0)
+    if _is_hdr_dr and upside_val is not None and upside_val > 2.0:
+        issues.add_error(
+            f"HDR_SHARE_RATIO_MISMATCH: Depositary receipt / HDR implied upside ({fmt_percent(upside_val)}) exceeds +200%; "
+            "likely ordinary-to-DR share ratio mismatch."
+        )
+    if _rev_base_qc <= 0.0 and upside_val is not None and upside_val > 1.0:
+        issues.add_error(
+            f"ZERO_REVENUE_DISTORTION: Non-positive base revenue ({_rev_base_qc}) with implied upside ({fmt_percent(upside_val)}) > +100%; "
+            "blended valuation is unreliable."
+        )
+    if upside_val is not None and upside_val > 5.0 and (dcf_is_non_positive or _rev_base_qc <= 0.0 or _is_penny_micro or _is_hdr_dr):
+        issues.add_error(
+            f"EXTREME_UPSIDE_HARD_FAIL: Implied upside ({fmt_percent(upside_val)}) exceeds +500% alongside distress/data anomaly "
+            f"(dcf_non_positive={dcf_is_non_positive}, rev_non_positive={_rev_base_qc <= 0.0}, penny_micro={_is_penny_micro}, hdr={_is_hdr_dr})."
+        )
+    mid_cycle_guardrail = None
+    if isinstance(valuation_route_dict, dict) and valuation_route_dict.get("primary_model") == "mid_cycle_dcf":
+        _hist_fin_rows = data.get("historical_financials") or data.get("fs_history") or []
+        _hist_margins = []
+        for _hr in _hist_fin_rows:
+            if isinstance(_hr, dict):
+                _hr_rev = safe_float(_hr.get("revenue"))
+                _hr_op = safe_float(_hr.get("ebit") or _hr.get("operating_profit") or _hr.get("net_income"))
+                if _hr_rev > 0 and _hr_op > 0:
+                    _hist_margins.append(_hr_op / _hr_rev)
+        _cur_rev_mc = safe_float(financials.get("revenue"))
+        _cur_op_mc = safe_float(financials.get("ebit") or financials.get("operating_profit") or financials.get("net_income"))
+        _cur_m_mc = (_cur_op_mc / _cur_rev_mc) if (_cur_rev_mc > 0 and _cur_op_mc > 0) else None
+        mid_cycle_guardrail = compute_mid_cycle_normalized_target(
+            raw_target_price=market_outputs.get("raw_target_price") or market_outputs.get("target_price"),
+            current_margin=_cur_m_mc,
+            hist_margins=_hist_margins,
+        )
+        if mid_cycle_guardrail.get("peak_cycle_warning"):
+            issues.add_warning(
+                f"PEAK_CYCLE_EARNINGS_WARNING: Cyclical current margin ({mid_cycle_guardrail['current_margin']:.1%}) is "
+                f"{mid_cycle_guardrail['peak_ratio']:.2f}x 5Y median ({mid_cycle_guardrail['median_margin']:.1%}); "
+                f"mid-cycle normalized target price is {mid_cycle_guardrail['mid_cycle_target_price']:.2f}."
+            )
+    qc_status = _apply_final_qc_guards(
+        issues=issues,
+        basis=basis,
+        model_financials=model_financials,
+        model_balance_sheet=model_balance_sheet,
+        market_outputs=market_outputs,
+        dcf=dcf,
+        meta=meta,
+        market=market,
+    )
     summary = {
         "meta": meta,
         "basis": basis,
@@ -2188,6 +2404,7 @@ def run_valuation(
         "sensitivity": sensitivity,
         "valuation_route": valuation_route_dict,
         "historical_sanity_guardrail": historical_sanity_guardrail,
+        "mid_cycle_guardrail": mid_cycle_guardrail,
         "historical_anchor": historical_anchor,
         "qc_status": qc_status,
         "issues": {"errors": issues.errors, "warnings": issues.warnings, "info": issues.info},

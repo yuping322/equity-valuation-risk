@@ -53,21 +53,31 @@ def _days_between(older: Optional[Tuple[int, int, int]], newer: Optional[Tuple[i
 
 def _annualize_factor(period_str: str) -> Optional[float]:
     s = str(period_str or "").strip().upper()
-    if s.endswith("-03-31") or s.endswith("Q1"):
+    if s.endswith(("-03-31", "Q1")):
         return 4.0
-    if s.endswith("-06-30") or s.endswith("H1") or s.endswith("Q2"):
+    if s.endswith(("-06-30", "H1", "Q2")):
         return 2.0
-    if s.endswith("-09-30") or s.endswith("Q3"):
+    if s.endswith(("-09-30", "Q3")):
         return 4.0 / 3.0
     return None
 
 
-def _safe_div(a: Optional[float], b: Optional[float]) -> Optional[float]:
-    if a is None or b is None:
+def _num(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
         return None
-    if b == 0:
+    try:
+        out = float(val)
+    except (TypeError, ValueError):
         return None
-    return a / b
+    return out if math.isfinite(out) else None
+
+
+def _safe_div(a: Any, b: Any) -> Optional[float]:
+    fa = _num(a)
+    fb = _num(b)
+    if fa is None or fb is None or fb == 0:
+        return None
+    return fa / fb
 
 
 def _pct_change(curr: Optional[float], prev: Optional[float]) -> Optional[float]:
@@ -79,6 +89,8 @@ def _pct_change(curr: Optional[float], prev: Optional[float]) -> Optional[float]
 
 
 def _clamp(x: float, lo: float, hi: float) -> float:
+    if isinstance(x, bool) or not math.isfinite(x):
+        return lo
     return max(lo, min(hi, x))
 
 
@@ -217,12 +229,14 @@ def _apply_adjustments_to_net_income(reported_ni: float, adjustments: List[Dict[
 
 def _ocf_ni_series(periods: List[Dict[str, Any]]) -> List[Optional[float]]:
     """Return OCF/NI ratio for each period (None if not computable or NI <= 0)."""
-    return [
-        _safe_div(p.get("operating_cash_flow"), p.get("net_income"))
-        if (p.get("net_income") is not None and p.get("net_income") > 0)
-        else None
-        for p in periods
-    ]
+    out: List[Optional[float]] = []
+    for p in periods:
+        ni_val = _num(p.get("net_income"))
+        if ni_val is not None and ni_val > 0:
+            out.append(_safe_div(p.get("operating_cash_flow"), ni_val))
+        else:
+            out.append(None)
+    return out
 
 
 def _count_below_in_window(series: List[Optional[float]], threshold: float, tail: int) -> int:
@@ -252,6 +266,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     latest = periods[-1]
     prev = periods[-2]
     latest_period = latest.get("period", "latest")
+    archetype = str(payload.get("archetype") or "INDUSTRIAL").upper()
 
     # Core metrics (latest period)
     rev = latest.get("revenue")
@@ -344,7 +359,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     # ------------------------------------------------------------------
     ocf_med = _rule_num(rules, "fq_cash_003", ["severity", "medium", "ocf_to_ni_lt"], 0.8)
     ocf_high = _rule_num(rules, "fq_cash_003", ["severity", "high", "ocf_to_ni_lt"], 0.5)
-    if ocf_to_ni is not None and ocf_med is not None and ocf_to_ni < ocf_med:
+    if archetype != "FINANCIAL" and ocf_to_ni is not None and ocf_med is not None and ocf_to_ni < ocf_med:
         flags.append(
             RedFlag(
                 id=f"flag_ocf_support_{latest_period}",
@@ -364,7 +379,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     # ------------------------------------------------------------------
     trend_min_run = int(_rule_num(rules, "fq_cash_003t", ["params", "min_run"], 2) or 2)
     trend_threshold = _rule_num(rules, "fq_cash_003t", ["params", "ocf_to_ni_lt"], 0.85)
-    if trend_threshold is not None and len(periods) >= trend_min_run:
+    if archetype != "FINANCIAL" and trend_threshold is not None and len(periods) >= trend_min_run:
         ocf_ni_series = _ocf_ni_series(periods)
         run_len = _latest_run_length_below(ocf_ni_series, trend_threshold)
         if run_len >= trend_min_run:
@@ -389,7 +404,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     # ------------------------------------------------------------------
     fcf_med = _rule_num(rules, "fq_cash_005", ["severity", "medium", "fcf_to_ni_lt"], 0.6)
     fcf_high = _rule_num(rules, "fq_cash_005", ["severity", "high", "fcf_to_ni_lt"], 0.3)
-    if fcf_to_ni is not None and fcf_med is not None and fcf_to_ni < fcf_med:
+    if archetype != "FINANCIAL" and fcf_to_ni is not None and fcf_med is not None and fcf_to_ni < fcf_med:
         flags.append(
             RedFlag(
                 id=f"flag_fcf_support_{latest_period}",
@@ -677,10 +692,10 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
                 )
 
     if len(periods) >= 3 and archetype != "FINANCIAL":
-        prior_nis = [p.get("net_income") for p in periods[:-1] if isinstance(p.get("net_income"), (int, float)) and p.get("net_income") > 0]
-        latest_ni = periods[-1].get("net_income")
+        prior_nis = [ni for p in periods[:-1] if (ni := _num(p.get("net_income"))) is not None and ni > 0]
+        latest_ni = _num(periods[-1].get("net_income"))
         cycle_triggered = False
-        if prior_nis and isinstance(latest_ni, (int, float)) and latest_ni > 0:
+        if prior_nis and latest_ni is not None and latest_ni > 0:
             sorted_p = sorted(prior_nis)
             med_ni = sorted_p[len(sorted_p) // 2]
             if med_ni > 0 and (latest_ni / med_ni) >= 1.65:
@@ -700,9 +715,9 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
         # v3.1.2: Also check annualized interim net_income vs historical annual median
         if not cycle_triggered and isinstance(interim, dict):
             ann_mult = _annualize_factor(str(interim.get("period") or ""))
-            i_ni_val = interim.get("net_income")
-            all_fy_nis = [p.get("net_income") for p in periods if isinstance(p.get("net_income"), (int, float)) and p.get("net_income") > 0]
-            if ann_mult and isinstance(i_ni_val, (int, float)) and i_ni_val > 0 and all_fy_nis:
+            i_ni_val = _num(interim.get("net_income"))
+            all_fy_nis = [ni for p in periods if (ni := _num(p.get("net_income"))) is not None and ni > 0]
+            if ann_mult and i_ni_val is not None and i_ni_val > 0 and all_fy_nis:
                 ann_ni = i_ni_val * ann_mult
                 sorted_all = sorted(all_fy_nis)
                 med_all = sorted_all[len(sorted_all) // 2]
@@ -758,39 +773,47 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
 
     # v3.1.2 Guard 2: SBC / FCF dilution guard (catches COIN 102.7% SBC/FCF)
     if archetype != "FINANCIAL":
-        sbc_val = active_p.get("sbc_expense")
+        sbc_src_p = active_p
+        sbc_lbl = active_lbl
+        sbc_val = _num(active_p.get("sbc_expense"))
         if sbc_val is None:
-            sbc_val = active_p.get("stock_based_compensation")
+            sbc_val = _num(active_p.get("stock_based_compensation"))
         if sbc_val is None and periods:
-            sbc_val = periods[-1].get("sbc_expense") or periods[-1].get("stock_based_compensation")
-        act_ocf = active_p.get("operating_cash_flow")
-        act_capex = active_p.get("capex") or 0.0
-        act_fcf = (act_ocf - abs(act_capex)) if isinstance(act_ocf, (int, float)) else None
-        if isinstance(sbc_val, (int, float)) and sbc_val > 0 and act_fcf is not None:
+            fy_sbc = _num(periods[-1].get("sbc_expense"))
+            if fy_sbc is None:
+                fy_sbc = _num(periods[-1].get("stock_based_compensation"))
+            if fy_sbc is not None:
+                sbc_val = fy_sbc
+                sbc_src_p = periods[-1]
+                sbc_lbl = str(periods[-1].get("period") or latest_period)
+        act_ocf = _num(sbc_src_p.get("operating_cash_flow"))
+        act_capex = _num(sbc_src_p.get("capex")) or 0.0
+        act_fcf = (act_ocf - abs(act_capex)) if act_ocf is not None else None
+        if sbc_val is not None and sbc_val > 0 and act_fcf is not None:
             if act_fcf <= 0 or (sbc_val / act_fcf) >= 0.50:
                 ratio_txt = "FCF≤0" if act_fcf <= 0 else f"{sbc_val / act_fcf * 100:.1f}%"
                 flags.append(
                     RedFlag(
-                        id=f"rf_sbc_dilution_{active_lbl}",
+                        id=f"rf_sbc_dilution_{sbc_lbl}",
                         severity="high",
                         category="earnings_quality",
                         title="股权激励严重吞噬自由现金流（SBC/FCF ≥ 50%）",
-                        description=f"报告期 {active_lbl} 股权激励费用 {sbc_val:,.0f}，占自由现金流比例高达 {ratio_txt}，扣除 SBC 后真实股东自由现金流严重恶化。",
+                        description=f"报告期 {sbc_lbl} 股权激励费用 {sbc_val:,.0f}，占自由现金流比例高达 {ratio_txt}，扣除 SBC 后真实股东自由现金流严重恶化。",
                         rule_id="fq_sbc_001",
-                        evidence_refs=[f"period:{active_lbl}:sbc_expense"],
+                        evidence_refs=[f"period:{sbc_lbl}:sbc_expense"],
                         possible_explanations=["高稀释科技/加密平台激励结构", "周期下行期现金流缩水导致SBC占比失控"],
                     )
                 )
             elif (sbc_val / act_fcf) >= 0.25:
                 flags.append(
                     RedFlag(
-                        id=f"rf_sbc_dilution_{active_lbl}",
+                        id=f"rf_sbc_dilution_{sbc_lbl}",
                         severity="medium",
                         category="earnings_quality",
                         title="股权激励占自由现金流偏高（SBC/FCF 25%–50%）",
-                        description=f"报告期 {active_lbl} 股权激励费用占自由现金流 {sbc_val / act_fcf * 100:.1f}%，估值须按扣除 SBC 后的真实 FCF 折算。",
+                        description=f"报告期 {sbc_lbl} 股权激励费用占自由现金流 {sbc_val / act_fcf * 100:.1f}%，估值须按扣除 SBC 后的真实 FCF 折算。",
                         rule_id="fq_sbc_001",
-                        evidence_refs=[f"period:{active_lbl}:sbc_expense"],
+                        evidence_refs=[f"period:{sbc_lbl}:sbc_expense"],
                         possible_explanations=["SaaS/成长型企业常态股权激励"],
                     )
                 )
@@ -847,23 +870,29 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
 
     # v3.1.2/3.1.3 Guard 4: Short-term debt maturity wall using unrestricted usable cash
     if archetype != "FINANCIAL":
-        td_val = active_p.get("total_debt") if active_p.get("total_debt") is not None else total_debt
-        sd_val = active_p.get("short_term_debt") if active_p.get("short_term_debt") is not None else st_debt
-        raw_ca = active_p.get("cash") if active_p.get("cash") is not None else cash
-        restr_ca = active_p.get("restricted_cash") or 0.0
-        client_dep = active_p.get("clearing_client_deposits") or 0.0
+        td_val = _num(active_p.get("total_debt"))
+        if td_val is None:
+            td_val = _num(total_debt)
+        sd_val = _num(active_p.get("short_term_debt"))
+        if sd_val is None:
+            sd_val = _num(st_debt)
+        raw_ca = _num(active_p.get("cash"))
+        if raw_ca is None:
+            raw_ca = _num(cash)
+        restr_ca = _num(active_p.get("restricted_cash")) or 0.0
+        client_dep = _num(active_p.get("clearing_client_deposits")) or 0.0
         ca_val = (
-            max(0.0, float(raw_ca) - max(0.0, float(restr_ca)) - max(0.0, float(client_dep)))
-            if isinstance(raw_ca, (int, float))
+            max(0.0, raw_ca - max(0.0, restr_ca) - max(0.0, client_dep))
+            if raw_ca is not None
             else None
         )
-        cr_val = active_p.get("current_ratio")
+        cr_val = _num(active_p.get("current_ratio"))
         if (
-            isinstance(td_val, (int, float)) and td_val > 0
-            and isinstance(sd_val, (int, float)) and (sd_val / td_val) >= 0.65
-            and isinstance(ca_val, (int, float)) and ca_val < sd_val
+            td_val is not None and td_val > 0
+            and sd_val is not None and (sd_val / td_val) >= 0.65
+            and ca_val is not None and ca_val < sd_val
         ):
-            severe_wall = (ca_val < 0.60 * sd_val) and (isinstance(cr_val, (int, float)) and cr_val < 1.0)
+            severe_wall = (ca_val < 0.60 * sd_val) and (cr_val is not None and cr_val < 1.0)
             flags.append(
                 RedFlag(
                     id=f"rf_st_debt_wall_{active_lbl}",
@@ -879,40 +908,47 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
 
     # v3.1.2/3.1.3 Guard 5: Debt-funded dividend deficit using unrestricted usable cash
     if archetype != "FINANCIAL":
-        div_val = active_p.get("cash_dividend_paid")
+        div_src_p = active_p
+        div_lbl = active_lbl
+        div_val = _num(active_p.get("cash_dividend_paid"))
         if div_val is None and periods:
-            div_val = periods[-1].get("cash_dividend_paid")
-        act_ocf2 = active_p.get("operating_cash_flow")
-        act_capex2 = active_p.get("capex") or 0.0
-        act_fcf2 = (act_ocf2 - abs(act_capex2)) if isinstance(act_ocf2, (int, float)) else fcf
-        raw_ca2 = active_p.get("cash")
-        restr_ca2 = active_p.get("restricted_cash") or 0.0
-        client_dep2 = active_p.get("clearing_client_deposits") or 0.0
+            fy_div = _num(periods[-1].get("cash_dividend_paid"))
+            if fy_div is not None:
+                div_val = fy_div
+                div_src_p = periods[-1]
+                div_lbl = str(periods[-1].get("period") or latest_period)
+        act_ocf2 = _num(div_src_p.get("operating_cash_flow"))
+        act_capex2 = _num(div_src_p.get("capex")) or 0.0
+        act_fcf2 = (act_ocf2 - abs(act_capex2)) if act_ocf2 is not None else _num(fcf)
+        raw_ca2 = _num(div_src_p.get("cash"))
+        restr_ca2 = _num(div_src_p.get("restricted_cash")) or 0.0
+        client_dep2 = _num(div_src_p.get("clearing_client_deposits")) or 0.0
         usable_ca2 = (
-            max(0.0, float(raw_ca2) - max(0.0, float(restr_ca2)) - max(0.0, float(client_dep2)))
-            if isinstance(raw_ca2, (int, float))
+            max(0.0, raw_ca2 - max(0.0, restr_ca2) - max(0.0, client_dep2))
+            if raw_ca2 is not None
             else None
         )
+        td2 = _num(div_src_p.get("total_debt"))
         act_nd = (
-            (active_p.get("total_debt") or 0.0) - usable_ca2
-            if active_p.get("total_debt") is not None and usable_ca2 is not None
-            else net_debt
+            (td2 - usable_ca2)
+            if td2 is not None and usable_ca2 is not None
+            else _num(net_debt)
         )
         if (
-            isinstance(div_val, (int, float)) and div_val > 0
-            and isinstance(act_nd, (int, float)) and act_nd > 0
-            and isinstance(act_fcf2, (int, float)) and act_fcf2 < div_val
+            div_val is not None and div_val > 0
+            and act_nd is not None and act_nd > 0
+            and act_fcf2 is not None and act_fcf2 < div_val
         ):
             severe_div = act_fcf2 <= 0 or (act_nd / max(act_fcf2, 1.0)) > 4.0
             flags.append(
                 RedFlag(
-                    id=f"rf_div_fcf_deficit_{active_lbl}",
+                    id=f"rf_div_fcf_deficit_{div_lbl}",
                     severity="high" if severe_div else "medium",
                     category="capital_allocation",
                     title="自由现金流无法覆盖现金分红（高杠杆耗现/借债分红风险）",
-                    description=f"报告期 {active_lbl} 现金分红 {div_val:,.0f} 高于同期自由现金流 {act_fcf2:,.0f}，且存在净债务 {act_nd:,.0f}，高股息可持续性存疑。",
+                    description=f"报告期 {div_lbl} 现金分红 {div_val:,.0f} 高于同期自由现金流 {act_fcf2:,.0f}，且存在净债务 {act_nd:,.0f}，高股息可持续性存疑。",
                     rule_id="fq_div_001",
-                    evidence_refs=[f"period:{active_lbl}:cash_dividend_paid"],
+                    evidence_refs=[f"period:{div_lbl}:cash_dividend_paid"],
                     possible_explanations=["专利悬崖或资本开支高峰期维持名义分红", "依靠资产处置或发债维持派息"],
                 )
             )
@@ -951,14 +987,14 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
             )
 
     # v3.1.3 Guard 7: Equity dilution surge (e.g. EQT all-stock M&A ~27% dilution, heavy SBC share expansion)
-    sh_curr = active_p.get("diluted_shares")
+    sh_curr = _num(active_p.get("diluted_shares"))
     sh_prev = None
-    if isinstance(sh_curr, (int, float)) and sh_curr > 0:
+    if sh_curr is not None and sh_curr > 0:
         if isinstance(interim, dict) and periods:
-            sh_prev = periods[-1].get("diluted_shares")
+            sh_prev = _num(periods[-1].get("diluted_shares"))
         elif len(periods) >= 2:
-            sh_prev = periods[-2].get("diluted_shares")
-    if isinstance(sh_curr, (int, float)) and isinstance(sh_prev, (int, float)) and sh_prev > 0:
+            sh_prev = _num(periods[-2].get("diluted_shares"))
+    if sh_curr is not None and sh_prev is not None and sh_prev > 0:
         dil_pct = (sh_curr - sh_prev) / sh_prev
         if dil_pct >= 0.10:
             flags.append(
@@ -976,18 +1012,20 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
 
     # v3.1.3 Guard 8: Material asset / credit impairment shock (e.g. PFE Seagen impairment, TTE Q3 impairment)
     if archetype != "FINANCIAL":
-        imp_asset = abs(active_p.get("asset_impairment_loss") or 0.0)
-        imp_credit = abs(active_p.get("credit_impairment_loss") or 0.0)
+        imp_asset = abs(_num(active_p.get("asset_impairment_loss")) or 0.0)
+        imp_credit = abs(_num(active_p.get("credit_impairment_loss")) or 0.0)
         total_imp = imp_asset + imp_credit
-        act_ni_imp = active_p.get("net_income")
-        act_op_imp = active_p.get("operating_profit")
-        act_eq_imp = active_p.get("equity") if active_p.get("equity") is not None else equity
+        act_ni_imp = _num(active_p.get("net_income"))
+        act_op_imp = _num(active_p.get("operating_profit"))
+        act_eq_imp = _num(active_p.get("equity"))
+        if act_eq_imp is None:
+            act_eq_imp = _num(equity)
         profit_base = max(
-            abs(act_op_imp) if isinstance(act_op_imp, (int, float)) else 0.0,
-            abs(act_ni_imp) if isinstance(act_ni_imp, (int, float)) else 0.0,
+            abs(act_op_imp) if act_op_imp is not None else 0.0,
+            abs(act_ni_imp) if act_ni_imp is not None else 0.0,
         )
         imp_vs_profit = (total_imp / profit_base) if profit_base > 0 else 0.0
-        imp_vs_eq = (total_imp / act_eq_imp) if isinstance(act_eq_imp, (int, float)) and act_eq_imp > 0 else 0.0
+        imp_vs_eq = (total_imp / act_eq_imp) if (act_eq_imp is not None and act_eq_imp > 0) else 0.0
         if total_imp > 0 and (imp_vs_profit >= 0.30 or imp_vs_eq >= 0.05):
             severe_imp = imp_vs_profit >= 0.50 or imp_vs_eq >= 0.10
             flags.append(
@@ -1004,13 +1042,10 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
             )
 
     # v3.1.3 Guard 9: Extreme customer / supplier concentration (e.g. Seres top supplier >70%)
-    top5_cust = active_p.get("top5_customer_ratio")
-    top5_supp = active_p.get("top5_supplier_ratio")
-    if (isinstance(top5_cust, (int, float)) and top5_cust >= 0.70) or (isinstance(top5_supp, (int, float)) and top5_supp >= 0.70):
-        max_conc = max(
-            float(top5_cust) if isinstance(top5_cust, (int, float)) else 0.0,
-            float(top5_supp) if isinstance(top5_supp, (int, float)) else 0.0,
-        )
+    top5_cust = _num(active_p.get("top5_customer_ratio"))
+    top5_supp = _num(active_p.get("top5_supplier_ratio"))
+    if (top5_cust is not None and top5_cust >= 0.70) or (top5_supp is not None and top5_supp >= 0.70):
+        max_conc = max(top5_cust or 0.0, top5_supp or 0.0)
         flags.append(
             RedFlag(
                 id=f"rf_counterparty_concentration_{active_lbl}",
@@ -1023,6 +1058,23 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
                 possible_explanations=["高度依赖单一生态合作伙伴或大客户", "垂直行业头部客户天然集中"],
             )
         )
+
+    # v3.1.8 High-growth benign working-capital expansion guard (e.g. NVDA hyper-growth with healthy OCF/NI)
+    if archetype != "FINANCIAL" and rev_yoy is not None and rev_yoy >= 0.40 and ocf_to_ni is not None and ocf_to_ni >= 0.80:
+        op_now = _num(latest.get("operating_profit"))
+        op_prv = _num(prev.get("operating_profit"))
+        rev_f = _num(rev)
+        rev_prev_f = _num(rev_prev)
+        margin_ok = True
+        if op_now is not None and op_prv is not None and rev_f is not None and rev_prev_f is not None and rev_f > 0 and rev_prev_f > 0:
+            margin_ok = (op_now / rev_f) >= (op_prv / rev_prev_f) - 0.03
+        if margin_ok:
+            _wc_rules = {"fq_rev_001", "fq_rev_001t", "fq_bs_002", "fq_cycle_001"}
+            for fl in flags:
+                if fl.rule_id in _wc_rules:
+                    fl.severity = "low"
+                    if "良性扩产备货" not in fl.title:
+                        fl.title = f"{fl.title}（高增长期良性扩产备货候选，需人工核验）"
 
     return flags
 
@@ -1140,23 +1192,21 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
         }
 
     latest = _latest_period(periods)
-    ni = latest.get("net_income")
-    ocf = latest.get("operating_cash_flow")
-    capex = latest.get("capex")
-    equity = latest.get("equity")
-    goodwill = latest.get("goodwill")
-    cash = latest.get("cash")
-    st_debt = latest.get("short_term_debt")
-    total_debt = latest.get("total_debt")
-    other_ar = latest.get("other_receivables")
-    total_assets = latest.get("total_assets")
+    ni = _num(latest.get("net_income"))
+    ocf = _num(latest.get("operating_cash_flow"))
+    capex = _num(latest.get("capex"))
+    equity = _num(latest.get("equity"))
+    goodwill = _num(latest.get("goodwill"))
+    cash = _num(latest.get("cash"))
+    total_debt = _num(latest.get("total_debt"))
+    other_ar = _num(latest.get("other_receivables"))
+    total_assets = _num(latest.get("total_assets"))
 
     ocf_to_ni = _safe_div(ocf, ni) if (ni is not None and ni > 0) else None
-    fcf = (ocf - capex) if (ocf is not None and capex is not None) else None
+    fcf = (ocf - abs(capex)) if (ocf is not None and capex is not None) else None
     fcf_to_ni = _safe_div(fcf, ni) if (ni is not None and ni > 0) else None
 
     goodwill_to_equity = _safe_div(goodwill, equity) if (equity is not None and equity > 0) else None
-    st_debt_to_cash = _safe_div(st_debt, cash) if (cash is not None and cash > 0) else None
     net_debt = (total_debt - cash) if (total_debt is not None and cash is not None) else None
     net_debt_to_equity = _safe_div(net_debt, equity) if (equity is not None and equity > 0) else None
     other_ar_to_assets = (
@@ -1165,8 +1215,12 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
         else None
     )
 
+    archetype = str(payload.get("archetype") or "INDUSTRIAL").upper()
     if ni is not None and ni <= 0:
         cash_score = 0.0 if (ocf is not None and ocf <= 0) else 0.35
+    elif archetype == "FINANCIAL":
+        # Banks/insurers carry deposits, loans, and policy float inside OCF; industrial OCF/FCF ratios do not apply.
+        cash_score = 0.75
     else:
         cash_score = (
             0.55 * _score_from_ratio(ocf_to_ni, good=(0.9, 1.2), bad=(0.3, 0.7))
@@ -1179,7 +1233,6 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
         cash_score = min(cash_score - 0.35, 0.65)
     cash_score = _clamp(cash_score, 0.0, 1.0)
 
-    archetype = str(payload.get("archetype") or "INDUSTRIAL").upper()
     if equity is not None and equity <= 0:
         bs_score = 0.0
     elif archetype == "FINANCIAL":
@@ -1216,7 +1269,7 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
     gov_score = _clamp(gov_score, 0.0, 1.0)
 
     # 独立应计质量维度（Sloan 简化版）
-    accrual_score = _compute_accrual_quality(periods)
+    accrual_score = (0.75 if (ni is None or ni > 0) else 0.35) if archetype == "FINANCIAL" else _compute_accrual_quality(periods)
 
     # earnings_quality = 应计质量 + 现金转化 + 治理基础的加权合成
     earnings_score = _clamp(0.40 * accrual_score + 0.40 * cash_score + 0.20 * gov_score, 0.0, 1.0)
@@ -1248,8 +1301,11 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
     if "fq_stale_001" in rf_rule_ids:
         overall = min(overall, 0.74)
     if archetype == "FINANCIAL":
+        interim_p = payload.get("latest_interim_period")
+        fin_sources = [p for p in (interim_p, latest) if isinstance(p, dict)]
         has_fin_metrics = any(
-            (payload.get("latest_interim_period") or latest).get(k) is not None
+            _num(src.get(k)) is not None
+            for src in fin_sources
             for k in ("cet1_ratio", "comprehensive_solvency_ratio", "comprehensive_income")
         )
         if not has_fin_metrics:
@@ -1343,7 +1399,7 @@ def evaluate_fqe(
         raise ValueError("Input missing periods[]")
 
     latest = _latest_period(periods)
-    reported_ni = float(latest.get("net_income") or 0.0)
+    reported_ni = _num(latest.get("net_income")) or 0.0
 
     adjustments = _build_adjustments(payload)
     adjusted_ni = _apply_adjustments_to_net_income(reported_ni, adjustments)
@@ -1409,8 +1465,17 @@ def evaluate_fqe(
         "rules_version": rules_version,
     }
 
+    def _sanitize_json(obj: Any) -> Any:
+        if isinstance(obj, float):
+            return obj if math.isfinite(obj) else None
+        if isinstance(obj, dict):
+            return {k: _sanitize_json(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_sanitize_json(x) for x in obj]
+        return obj
+
     return {
-        "financial_facts": payload,
+        "financial_facts": _sanitize_json(payload),
         "adjustments": adjustments_out,
         "red_flags": red_flags_out,
         "verdict": verdict_out,

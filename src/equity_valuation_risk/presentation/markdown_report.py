@@ -6,6 +6,8 @@ instance (via ``.to_dict()`` or dataclass conversion) or its dictionary form.
 
 from __future__ import annotations
 
+import math
+
 import dataclasses
 from typing import Any
 
@@ -66,28 +68,37 @@ def _escape_cell(text: Any) -> str:
 
 
 def _fmt_num(val: Any, decimals: int = 2) -> str:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return "N/A"
     try:
-        return f"{float(val):,.{decimals}f}"
+        num = float(val)
+        if not math.isfinite(num):
+            return "N/A"
+        return f"{num:,.{decimals}f}"
     except (TypeError, ValueError):
         return _escape_cell(val)
 
 
 def _fmt_signed_num(val: Any, decimals: int = 2) -> str:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return "N/A"
     try:
-        return f"{float(val):+,.{decimals}f}"
+        num = float(val)
+        if not math.isfinite(num):
+            return "N/A"
+        return f"{num:+,.{decimals}f}"
     except (TypeError, ValueError):
         return _escape_cell(val)
 
 
 def _fmt_pct(val: Any, decimals: int = 2) -> str:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return "N/A"
     try:
-        return f"{float(val) * 100:.{decimals}f}%"
+        num = float(val)
+        if not math.isfinite(num):
+            return "N/A"
+        return f"{num * 100:.{decimals}f}%"
     except (TypeError, ValueError):
         return _escape_cell(val)
 

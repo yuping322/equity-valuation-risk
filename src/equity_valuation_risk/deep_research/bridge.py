@@ -103,15 +103,31 @@ def _select_pit_periods(
         raise ValueError(
             f"No PIT-eligible financial periods found for {canonical.symbol} as of {eff_as_of}"
         )
+    _INTERIM_TYPES = {"interim", "quarterly", "q1", "q2", "q3", "h1", "semi_annual", "9m"}
     annual_periods = [
         p for p in periods
-        if str(p.report_period).endswith("-12-31")
-        or (
-            int(getattr(p, "fiscal_year_end_month", 12) or 12) != 12
-            and len(str(p.report_period)) >= 7
-            and str(p.report_period)[5:7] == f"{int(getattr(p, 'fiscal_year_end_month', 12)):02d}"
+        if str(getattr(p, "period_type", "") or "").strip().lower() not in _INTERIM_TYPES
+        and (
+            str(p.report_period).endswith("-12-31")
+            or (
+                int(getattr(p, "fiscal_year_end_month", 12) or 12) != 12
+                and len(str(p.report_period)) >= 7
+                and str(p.report_period)[5:7] == f"{int(getattr(p, 'fiscal_year_end_month', 12)):02d}"
+            )
         )
     ]
+    if len(annual_periods) < 2:
+        # Fallback for non-December FY HK/US ledgers whose annual periods lack explicit period_type='annual'
+        non_interim = [
+            p for p in periods
+            if str(getattr(p, "period_type", "") or "").strip().lower() not in _INTERIM_TYPES
+            and (
+                str(getattr(p, "period_type", "") or "").strip() != ""
+                or not str(p.report_period).endswith(("-03-31", "-06-30", "-09-30"))
+            )
+        ]
+        if len(non_interim) >= 2:
+            annual_periods = non_interim
     return eff_as_of, periods, annual_periods
 
 
@@ -191,12 +207,15 @@ def ledger_to_fqe_facts(
                 latest_interim_dict["inv_vs_fy_pct"] = round(
                     (lat_int.inventory - fy_ref.inventory) / fy_ref.inventory * 100.0, 2
                 )
-            fy_payables = (fy_ref.accounts_payable or 0.0) + (fy_ref.notes_payable or 0.0)
-            int_payables = (lat_int.accounts_payable or 0.0) + (lat_int.notes_payable or 0.0)
-            if fy_payables > 0:
-                latest_interim_dict["payables_vs_fy_pct"] = round(
-                    (int_payables - fy_payables) / fy_payables * 100.0, 2
-                )
+            has_fy_payables = fy_ref.accounts_payable is not None or fy_ref.notes_payable is not None
+            has_int_payables = lat_int.accounts_payable is not None or lat_int.notes_payable is not None
+            if has_fy_payables and has_int_payables:
+                fy_payables = (fy_ref.accounts_payable or 0.0) + (fy_ref.notes_payable or 0.0)
+                int_payables = (lat_int.accounts_payable or 0.0) + (lat_int.notes_payable or 0.0)
+                if fy_payables > 0:
+                    latest_interim_dict["payables_vs_fy_pct"] = round(
+                        (int_payables - fy_payables) / fy_payables * 100.0, 2
+                    )
             # Derive standalone single-quarter delta (Q1 standalone, Q2=H1-Q1, Q3=9M-H1)
             rp = str(lat_int.report_period)
             if rp.endswith("-03-31"):

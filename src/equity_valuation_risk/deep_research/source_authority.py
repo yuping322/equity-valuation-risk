@@ -166,18 +166,20 @@ _GENERIC_PORTAL_PATHS: frozenset[str] = frozenset(
 )
 
 
+_SPECIFIC_DOC_QUERY_KEYS: tuple[str, ...] = ("seq=", "announcementid=", "docid=", "rptid=", "accession=")
+
+
 def _is_generic_portal_url(path: str, query: str) -> bool:
     norm_path = (path or "").strip().lower()
     norm_query = (query or "").strip().lower()
+    has_doc_id = any(k in norm_query for k in _SPECIFIC_DOC_QUERY_KEYS)
+    if has_doc_id:
+        return False
     if norm_path in _GENERIC_PORTAL_PATHS:
         return True
-    if norm_path.endswith(("/index.html", "/index.shtml", "/default.aspx")) and not any(
-        k in norm_query for k in ("seq=", "announcementid=", "docid=", "rptid=")
-    ):
+    if norm_path.endswith(("/index.html", "/index.shtml", "/default.aspx")):
         return True
-    return "/search/" in norm_path and not any(
-        k in norm_query for k in ("seq=", "announcementid=", "docid=")
-    )
+    return "/search/" in norm_path
 
 
 @dataclass(frozen=True)

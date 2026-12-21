@@ -74,6 +74,8 @@ def _finite_float(value: Any) -> float | None:
 
 
 def _clamp(value: float, low: float, high: float) -> float:
+    if isinstance(value, bool) or not math.isfinite(value):
+        return low
     return max(low, min(high, value))
 
 
@@ -339,39 +341,55 @@ def _evaluate_track_a(
     if cliff_flags or not value_leg_ok:
         return False, None, cliff_flags, detail
 
+    # Smooth concave scoring avoids flat 100.0 saturation plateaus that otherwise
+    # cause alphabetical ticker tie-breaking among deep-value qualifiers.
     upside_score = 0.0
     if upside is not None:
         if upside >= config.track_a_min_upside:
-            upside_score = 60.0 + 40.0 * _clamp(
-                (upside - config.track_a_min_upside) / 0.50, 0.0, 1.0
-            )
+            excess_u = max(0.0, upside - config.track_a_min_upside)
+            upside_score = 52.0 + 33.0 * (excess_u / (excess_u + 0.65))
         else:
-            upside_score = _clamp((upside / config.track_a_min_upside) * 60.0, 0.0, 60.0)
+            upside_score = _clamp((upside / config.track_a_min_upside) * 52.0, 0.0, 52.0)
 
     div_score = 0.0
     if div_yield is not None and eff_fcf_coverage is not None and not has_critical_div_trap:
-        y_score = (
-            60.0
-            + 40.0
-            * _clamp((div_yield - config.track_a_min_dividend_yield) / 0.045, 0.0, 1.0)
-            if div_yield >= config.track_a_min_dividend_yield
-            else _clamp((div_yield / config.track_a_min_dividend_yield) * 60.0, 0.0, 60.0)
-        )
-        c_score = (
-            60.0
-            + 40.0
-            * _clamp(
-                (eff_fcf_coverage - config.track_a_min_fcf_dividend_coverage) / 1.30, 0.0, 1.0
+        if div_yield >= config.track_a_min_dividend_yield:
+            excess_y = max(0.0, div_yield - config.track_a_min_dividend_yield)
+            y_score = 52.0 + 33.0 * (excess_y / (excess_y + 0.04))
+        else:
+            y_score = _clamp((div_yield / config.track_a_min_dividend_yield) * 52.0, 0.0, 52.0)
+        if eff_fcf_coverage >= config.track_a_min_fcf_dividend_coverage:
+            excess_c = max(0.0, eff_fcf_coverage - config.track_a_min_fcf_dividend_coverage)
+            c_score = 52.0 + 33.0 * (excess_c / (excess_c + 1.20))
+        else:
+            c_score = _clamp(
+                (eff_fcf_coverage / config.track_a_min_fcf_dividend_coverage) * 52.0, 0.0, 52.0
             )
-            if eff_fcf_coverage >= config.track_a_min_fcf_dividend_coverage
-            else _clamp(
-                (eff_fcf_coverage / config.track_a_min_fcf_dividend_coverage) * 60.0, 0.0, 60.0
-            )
-        )
         div_score = 0.60 * y_score + 0.40 * c_score
 
-    synergy = 5.0 if (upside_ok and dividend_ok) else 0.0
-    score = round(_clamp(max(upside_score, div_score) + synergy, 0.0, 100.0), 4)
+    # Quality & value-trap discriminator (up to +12 pts) so high-ROIC cash cows
+    # outrank declining value traps with identical discount headlines.
+    roic_q = _finite_float(candidate.roic_5y_min)
+    roe_q = _finite_float(candidate.roe_5y_min)
+    prof_q = roic_q if roic_q is not None else roe_q
+    conv_q = _finite_float(candidate.owner_earnings_conversion)
+    rev_q = _finite_float(candidate.rev_cagr_5y)
+    quality_bonus = 0.0
+    if prof_q is not None:
+        if prof_q > 0.0:
+            quality_bonus += 6.0 * (prof_q / (prof_q + 0.12))
+        else:
+            quality_bonus -= 6.0
+    if conv_q is not None:
+        if conv_q >= 0.80:
+            quality_bonus += 3.0 * _clamp((conv_q - 0.80) / 0.70, 0.0, 1.0)
+        elif conv_q < 0.0:
+            quality_bonus -= 4.0
+    if rev_q is not None and rev_q < -0.10:
+        quality_bonus -= 3.0 * _clamp((-rev_q - 0.10) / 0.30, 0.0, 1.0)
+
+    synergy = 4.0 if (upside_ok and dividend_ok) else 0.0
+    score = round(_clamp(max(upside_score, div_score) + synergy + quality_bonus, 0.0, 99.99), 4)
     return True, score, cliff_flags, detail
 
 

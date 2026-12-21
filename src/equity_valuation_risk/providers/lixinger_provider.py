@@ -86,7 +86,7 @@ _RESTATEMENT_SPECS: tuple[tuple[str, str, str], ...] = (
 
 
 def _to_float(val: Any) -> float | None:
-    if val is None or val == "" or val == "--":
+    if val is None or isinstance(val, bool) or val == "" or val == "--":
         return None
     try:
         f = float(val)
@@ -366,7 +366,8 @@ class LixingerProvider:
             else None
         )
 
-        q_node = row.get("q") if isinstance(row.get("q"), dict) else {}
+        raw_q = row.get("q")
+        q_node: dict[str, Any] = raw_q if isinstance(raw_q, dict) else {}
         raw_opinion = (
             row.get("auditOpinionType")
             or q_node.get("auditOpinionType")

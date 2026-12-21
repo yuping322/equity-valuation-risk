@@ -14,6 +14,7 @@ from __future__ import annotations
 import calendar
 import logging
 import math
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -259,10 +260,42 @@ def _max_known_at(observations: Iterable[PeriodObservation]) -> str | None:
     return _format_utc(max(parsed)) if parsed else None
 
 
+_PERIOD_LABEL_RE = re.compile(
+    r"^(\d{4})[-_/]?(Q[1-4]|H1|FY)$",
+    re.IGNORECASE,
+)
+_PERIOD_LABEL_SUFFIX_TO_MD: dict[str, str] = {
+    "Q1": "03-31",
+    "Q2": "06-30",
+    "H1": "06-30",
+    "Q3": "09-30",
+    "Q4": "12-31",
+    "FY": "12-31",
+}
+
+
+def normalize_period_end(period_end: str) -> str:
+    """Normalize canonical period labels (e.g. ``2026Q3``, ``2025FY``, ``20260930``) to ``YYYY-MM-DD``."""
+    raw = str(period_end or "").strip()
+    if not raw:
+        return ""
+    if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+        return raw
+    if len(raw) == 8 and raw.isdigit():
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+    m = _PERIOD_LABEL_RE.match(raw)
+    if m:
+        year, suffix = m.group(1), m.group(2).upper()
+        md = _PERIOD_LABEL_SUFFIX_TO_MD.get(suffix)
+        if md:
+            return f"{year}-{md}"
+    return raw
+
+
 def _parse_period_date(period_end: str) -> date:
     if not isinstance(period_end, str) or not period_end.strip():
         raise ValueError(f"Invalid period_end date: {period_end!r}")
-    return date.fromisoformat(period_end.strip())
+    return date.fromisoformat(normalize_period_end(period_end))
 
 
 def _quarter_of_date(d: date) -> int | None:
@@ -1247,6 +1280,7 @@ __all__ = [
     "derive_hk_semiannual_periods",
     "derive_single_quarters",
     "derive_ttm",
+    "normalize_period_end",
     "parse_iso_utc",
     "select_visible_revisions",
 ]

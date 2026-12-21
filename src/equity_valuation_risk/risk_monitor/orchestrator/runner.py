@@ -241,7 +241,7 @@ class RiskMonitorOrchestrator:
         missing_fields_global: set[str] = set()
         warnings: list[str] = []
         degraded_count = 0
-        event_delta = {
+        event_delta: dict[str, Any] = {
             "new_events_count": len(events),
             "recomputed_securities": (
                 sorted(event_schedule.keys())

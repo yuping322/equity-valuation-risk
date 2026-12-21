@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import inspect
 from dataclasses import asdict, is_dataclass
 from pathlib import Path
@@ -245,24 +247,33 @@ def evr_export_fpe_restrictions(verdicts: list[dict[str, Any]]) -> dict[str, Any
         symbol = str(v.get("symbol") or instrument_id)
         gate = _extract_gate_action(v, track="augmented")
         reasons = _extract_gate_reasons(v)
-        max_weight_cap = (
+        raw_cap = (
             v["augmented_gate"].get("max_weight_cap")
             if isinstance(v.get("augmented_gate"), dict)
             else None
         )
+        max_weight_cap: float | None = None
+        if raw_cap is not None and not isinstance(raw_cap, bool):
+            try:
+                parsed_cap = float(raw_cap)
+                if math.isfinite(parsed_cap):
+                    max_weight_cap = parsed_cap
+            except (TypeError, ValueError):
+                max_weight_cap = None
 
+        cap: float | None
         if gate in _HARD_BLOCK_GATES:
             action = "BLOCK_BUY"
-            cap = 0.0 if max_weight_cap is None else min(0.0, float(max_weight_cap))
+            cap = 0.0 if max_weight_cap is None else min(0.0, max_weight_cap)
         elif gate in _SOFT_WATCH_GATES:
             action = "CAP_WEIGHT"
-            cap = float(max_weight_cap) if max_weight_cap is not None else None
+            cap = max_weight_cap
         elif gate in _CLEAR_GATES:
             action = "CLEAR"
-            cap = float(max_weight_cap) if max_weight_cap is not None else None
+            cap = max_weight_cap
         else:
             action = "MANUAL_REVIEW"
-            cap = float(max_weight_cap) if max_weight_cap is not None else None
+            cap = max_weight_cap
 
         existing = merged.get(instrument_id)
         if existing is None:
@@ -354,7 +365,7 @@ def evr_run_research_workbench(
     case_dir: str | None = None,
     ledger_dict: dict[str, Any] | None = None,
     qualitative_facts: dict[str, Any] | None = None,
-    peer_ledgers: list[dict[str, Any]] | None = None,
+    peer_ledgers: list[Any] | None = None,
     run_evr_core: bool = True,
     run_fqe_engine: bool = True,
     init_cpe_scaffold: bool = False,

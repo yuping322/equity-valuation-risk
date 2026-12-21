@@ -6,7 +6,13 @@ from typing import Dict, List, Optional, Tuple
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
-    return max(lo, min(hi, value))
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or value != value:
+        return lo
+    if value == float("inf"):
+        return hi
+    if value == float("-inf"):
+        return lo
+    return max(lo, min(hi, float(value)))
 
 
 def compute_combo_score(

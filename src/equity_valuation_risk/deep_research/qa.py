@@ -7,6 +7,8 @@ Phase 2 cross-engine checks against EVR ``FundamentalVerdict``.
 
 from __future__ import annotations
 
+import math
+
 from collections.abc import Sequence
 
 from equity_valuation_risk.common.paths import (
@@ -192,8 +194,11 @@ def _compare_versions(left: Optional[str], right: Optional[str]) -> Optional[int
         return 1
     return 0
 def _safe_float(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        return float(value)
+        num = float(value)
+        return num if math.isfinite(num) else None
     except (ValueError, TypeError):
         return None
 
@@ -201,12 +206,12 @@ def _safe_float(value: Any) -> Optional[float]:
 def _read_evidence_ids(path: Path) -> Tuple[Set[str], List[Issue]]:
     ids: Set[str] = set()
     issues: List[Issue] = []
-    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        line = line.strip()
-        if not line:
+    for line_no, raw_line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        stripped = raw_line.strip()
+        if not stripped:
             continue
         try:
-            obj = json.loads(line)
+            obj = json.loads(stripped)
         except (ValueError, TypeError, json.JSONDecodeError) as e:
             issues.append(
                 Issue(
@@ -473,7 +478,6 @@ def _check_cpe_files(case_dir: Path) -> Tuple[List[Issue], Dict[str, Optional[Pa
         return issues, {k: None for k in cpe_paths}
 
     # 目录存在：检查实际内容
-    existing_files = [p for p in cpe_paths.values() if p is not None and p.exists()]
     non_marker_files = [
         f for f in cpe_dir.iterdir() if f.is_file() and f.name != ".cpe_pending"
     ]
@@ -980,7 +984,7 @@ def _check_cpe_fqe_consistency(
             Issue(
                 severity="Warning",
                 location=loc,
-                description=f"FQE grade=D（财务质量差）但 CPE position=leader（竞争地位强），两者存在矛盾",
+                description="FQE grade=D（财务质量差）但 CPE position=leader（竞争地位强），两者存在矛盾",
                 impact="可能存在财务质量恶化先于竞争地位下滑的风险，或 CPE 结论过于乐观",
                 suggested_fix="核查 FQE 红旗是否反映结构性问题；重新评估 CPE position 是否需要降级",
             )
@@ -1862,8 +1866,8 @@ def _check_valuation_and_thesis_consistency(
             mo_prose = valuation_result.get("market_outputs") or {}
             tp_prose = _safe_float(mo_prose.get("target_price")) if isinstance(mo_prose, dict) else None
             if tp_prose is not None and tp_prose > 0:
-                for m_tp in re.finditer(r"(?<!保守)目标价[约]?\s*([0-9]+\.[0-9]+)", summary_prose):
-                    mentioned_tp = _safe_float(m_tp.group(1))
+                for m_tp in re.finditer(r"(?<!保守)目标价[约]?\s*([0-9][0-9,]*(?:\.[0-9]+)?)(?![倍%xX])", summary_prose):
+                    mentioned_tp = _safe_float(m_tp.group(1).replace(",", ""))
                     if mentioned_tp is not None and abs(mentioned_tp - tp_prose) / tp_prose > 0.03:
                         issues.append(
                             Issue(
@@ -1878,7 +1882,7 @@ def _check_valuation_and_thesis_consistency(
                             )
                         )
                         break
-            if ic_rec in {"WATCH", "HOLD", "SELL"} and any(k in summary_prose for k in ("高信念BUY", "高信念 BUY", "给予BUY", "给予 BUY")):
+            if ic_rec in {"WATCH", "HOLD", "SELL", "AVOID", "REDUCE", "UNDERPERFORM"} and any(k in summary_prose for k in ("高信念BUY", "高信念 BUY", "给予BUY", "给予 BUY")):
                 issues.append(
                     Issue(
                         severity="Warning",

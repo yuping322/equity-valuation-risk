@@ -17,11 +17,9 @@ Fixes applied in v2:
 from __future__ import annotations
 
 import json
-import statistics
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 from datetime import date, timedelta
 from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
@@ -36,11 +34,11 @@ DEFAULT_USER_AGENT = (
 
 
 def _to_float(v: Any) -> Optional[float]:
-    if v is None or v == "" or v == "--":
+    if v is None or isinstance(v, bool) or v == "" or v == "--":
         return None
     try:
         f = float(v)
-        return None if (f != f) else f
+        return f if math.isfinite(f) else None
     except (TypeError, ValueError):
         return None
 
@@ -302,8 +300,8 @@ class AkShareAdapter:
         for dt in sorted(by_dt.keys()):
             r = by_dt[dt]
 
-            def _g(col: str) -> Optional[float]:
-                return _to_float(r.get(col))
+            def _g(col: str, _row: Any = r) -> Optional[float]:
+                return _to_float(_row.get(col))
 
             fs_rows.append({
                 "date": dt,
@@ -898,7 +896,7 @@ class AkShareAdapter:
                 b["peers_raw"] = AkShareAdapter._filter_peers_by_size_and_sector(pool, target_mv_yi, is_fin, max_peers=10, min_peers=min_peers)
                 continue
 
-            pool: List[Dict[str, Any]] = []
+            pool = []
             if len(parts) >= 3:
                 pool = _raw_pool(grp_lvl3.get("-".join(parts[:3]), []), sym)
 
@@ -925,14 +923,18 @@ class AkShareAdapter:
                         seen.add(e["stockCode"])
                 return out
 
-            def _has_enough_valid(cands: List[Dict[str, Any]]) -> bool:
-                filt = AkShareAdapter._filter_peers_by_size_and_sector(cands, target_mv_yi, is_fin, max_peers=10, min_peers=min_peers)
+            def _has_enough_valid(
+                cands: List[Dict[str, Any]],
+                _target_mv: Optional[float] = target_mv_yi,
+                _is_fin: bool = is_fin,
+            ) -> bool:
+                filt = AkShareAdapter._filter_peers_by_size_and_sector(cands, _target_mv, _is_fin, max_peers=10, min_peers=min_peers)
                 if len(filt) < min_peers:
                     return False
-                if target_mv_yi and target_mv_yi > 0:
+                if _target_mv and _target_mv > 0:
                     # Ensure at least min_peers survive size band if possible
                     mv_map = {c["stockCode"]: float(c.get("_mv_yi") or 0.0) for c in cands}
-                    in_band = [f for f in filt if 0.1 * target_mv_yi <= mv_map.get(f["stockCode"], 0.0) <= 10.0 * target_mv_yi]
+                    in_band = [f for f in filt if 0.1 * _target_mv <= mv_map.get(f["stockCode"], 0.0) <= 10.0 * _target_mv]
                     return len(in_band) >= min_peers
                 return True
 

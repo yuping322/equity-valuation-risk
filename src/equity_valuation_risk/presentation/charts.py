@@ -7,6 +7,8 @@ only when a plotting function is invoked without ``matplotlib`` installed.
 
 from __future__ import annotations
 
+import math
+
 from pathlib import Path
 from typing import Any
 
@@ -34,10 +36,11 @@ def _import_matplotlib() -> Any:
 
 
 def _safe_float(val: Any) -> float | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
-        return float(val)
+        num = float(val)
+        return num if math.isfinite(num) else None
     except (TypeError, ValueError):
         return None
 
