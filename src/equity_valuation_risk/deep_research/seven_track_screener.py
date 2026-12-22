@@ -48,6 +48,17 @@ ALL_SEVEN_TRACKS: tuple[str, ...] = (
 
 ALL_EIGHT_TRACKS: tuple[str, ...] = ALL_SEVEN_TRACKS + (TRACK_K_CYCLE_TURNAROUND,)
 
+TRACK_FAMILIES: dict[str, str] = {
+    TRACK_A_DEEP_VALUE: "value_cash",
+    TRACK_G_CASH_COW: "value_cash",
+    TRACK_E_NET_CASH_FLOOR: "value_cash",
+    TRACK_I_WC_KING: "moat_quality",
+    TRACK_J_FORTRESS_COMPOUNDER: "moat_quality",
+    TRACK_C2_GARP_GROWTH: "growth_rd",
+    TRACK_F_HIGH_RD_MOAT: "growth_rd",
+    TRACK_K_CYCLE_TURNAROUND: "turnaround",
+}
+
 
 def _finite(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
@@ -79,7 +90,7 @@ class SevenTrackCandidateInput:
     name: str = ""
     industry: str = ""
     mv_yi: float | None = None
-    evr_gate: str = "PASS"
+    evr_gate: str | None = "NOT_EVALUATED"
     is_st: bool = False
 
     # Valuation
@@ -96,6 +107,7 @@ class SevenTrackCandidateInput:
     pe_pct_5y: float | None = None
     pb_pct_5y: float | None = None
     ann_date: str | None = None
+    report_period: str | None = None
 
     # Growth & orders
     rev_yoy_pct: float | None = None
@@ -275,7 +287,7 @@ def evaluate_evr_clean_base(
         reasons.append("ST_OR_DELISTING_RISK")
 
     if config.require_evr_pass and str(candidate.evr_gate or "").upper() != "PASS":
-        reasons.append(f"EVR_GATE_{str(candidate.evr_gate or 'UNKNOWN').upper()}")
+        reasons.append(f"EVR_GATE_{str(candidate.evr_gate or 'NOT_EVALUATED').upper()}")
 
     eq = _finite(candidate.parent_equity)
     if eq is None or eq <= 0.0:
@@ -618,6 +630,7 @@ def screen_seven_tracks(
     by_track: dict[str, list[dict[str, Any]]] = {t: [] for t in ALL_EIGHT_TRACKS if t in enabled}
     track_hit_counts: dict[str, int] = {t: 0 for t in ALL_EIGHT_TRACKS if t in enabled}
     resonance_distribution: dict[str, int] = {}
+    evr_gate_counts: dict[str, int] = {}
     evaluated_count = 0
     scope_filtered_count = 0
     seen_tickers: set[str] = set()
@@ -641,6 +654,8 @@ def screen_seven_tracks(
             continue
 
         evaluated_count += 1
+        gate_key = str(cand.evr_gate or "NOT_EVALUATED").strip().upper() or "NOT_EVALUATED"
+        evr_gate_counts[gate_key] = evr_gate_counts.get(gate_key, 0) + 1
         evr_clean, _ = evaluate_evr_clean_base(cand, cfg)
 
         scores: dict[str, float] = {}
@@ -673,6 +688,8 @@ def screen_seven_tracks(
 
         tracks_hit = [t for t in ALL_EIGHT_TRACKS if t in scores]
         n_tracks = len(tracks_hit)
+        families_hit = list(dict.fromkeys(TRACK_FAMILIES.get(t, t) for t in tracks_hit))
+        n_families = len(families_hit)
         avg_score = round(sum(scores.values()) / n_tracks, 2)
         pe = _finite(cand.pe_ttm)
         dedt_yoy = _finite(cand.dedt_yoy_pct)
@@ -698,8 +715,12 @@ def screen_seven_tracks(
             "pb_pct_5y": _round_opt(_finite(cand.pb_pct_5y), 3),
             "price_position": price_pos_label,
             "price_position_detail": price_pos_detail,
+            "evr_gate": gate_key,
             "ann_date": cand.ann_date,
+            "report_period": cand.report_period,
             "n_tracks": n_tracks,
+            "n_families": n_families,
+            "families_hit": families_hit,
             "tracks_hit": tracks_hit,
             "track_scores": scores,
             "avg_score": avg_score,
@@ -727,8 +748,16 @@ def screen_seven_tracks(
         for tname in tracks_hit:
             by_track[tname].append(row)
 
-    # Sort unified candidates by (n_tracks DESC, avg_score DESC, ticker ASC)
-    matched_rows.sort(key=lambda r: (-int(r["n_tracks"]), -float(r["avg_score"]), str(r["ticker"])))
+    # Sort unified candidates by (n_families DESC, n_tracks DESC, avg_score DESC, ticker ASC)
+    # to avoid overweighting correlated tracks within the same fundamental family.
+    matched_rows.sort(
+        key=lambda r: (
+            -int(r.get("n_families") or r["n_tracks"]),
+            -int(r["n_tracks"]),
+            -float(r["avg_score"]),
+            str(r["ticker"]),
+        )
+    )
 
     # Sort and cap each single track
     per_track_top: dict[str, list[dict[str, Any]]] = {}
@@ -755,6 +784,8 @@ def screen_seven_tracks(
             "evaluated_candidates": evaluated_count,
             "unique_matched_count": len(matched_rows),
             "strong_resonance_count": len(strong_resonance),
+            "evr_gate_counts": dict(sorted(evr_gate_counts.items())),
+            "require_evr_pass": cfg.require_evr_pass,
             "track_hit_counts": track_hit_counts,
             "resonance_distribution": dict(
                 sorted(resonance_distribution.items(), key=lambda kv: -int(kv[0]))
@@ -801,6 +832,9 @@ def format_seven_track_csv(result: dict[str, Any]) -> str:
         "net_cash_to_mv_pct",
         "rd_ratio_pct",
         "peg",
+        "evr_gate",
+        "n_families",
+        "report_period",
     ]
     writer = csv.writer(buf)
     writer.writerow(fields)
@@ -832,6 +866,9 @@ def format_seven_track_csv(result: dict[str, Any]) -> str:
             "" if row.get("net_cash_to_mv_pct") is None else row["net_cash_to_mv_pct"],
             "" if row.get("rd_ratio_pct") is None else row["rd_ratio_pct"],
             "" if row.get("peg") is None else row["peg"],
+            row.get("evr_gate", ""),
+            "" if row.get("n_families") is None else row["n_families"],
+            row.get("report_period") or "",
         ])
     return buf.getvalue()
 
@@ -842,6 +879,7 @@ __all__ = [
     "TRACK_A_DEEP_VALUE",
     "TRACK_C2_GARP_GROWTH",
     "TRACK_E_NET_CASH_FLOOR",
+    "TRACK_FAMILIES",
     "TRACK_F_HIGH_RD_MOAT",
     "TRACK_G_CASH_COW",
     "TRACK_I_WC_KING",

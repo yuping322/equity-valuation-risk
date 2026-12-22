@@ -186,9 +186,17 @@ def test_build_ashare_market_snapshot_with_mocked_tushare_http(tmp_path: Path) -
     c = cands[0]
     assert c.ticker == "600519.SH"
     assert c.price == 1450.0
-    assert c.pos_52w is not None and 0.0 <= c.pos_52w <= 1.0
-    assert c.pe_pct_5y is not None
+    assert c.evr_gate == "NOT_EVALUATED"
+    assert c.report_period == "2026-06-30"
+    # Sparse 5-month sample must NOT be mislabeled as 52W daily range or 5Y percentile
+    assert c.pos_52w is None
+    assert c.high_52w is None
+    assert c.low_52w is None
+    assert c.pe_pct_5y is None
+    assert c.pb_pct_5y is None
     assert c.gross_margin_chg_pp == 0.5
+    assert meta["evr_gate_not_evaluated_count"] == 1
+    assert meta["evr_gate_evaluated_count"] == 0
 
 
 def test_weekly_screen_diff_cards_and_cli_smoke(tmp_path: Path) -> None:
@@ -235,6 +243,10 @@ def test_weekly_screen_diff_cards_and_cli_smoke(tmp_path: Path) -> None:
         as_of="2026-08-22",
     )
     md1 = res1["markdown"]
+    assert res1["is_baseline"] is True
+    assert res1["new_entrants_count"] == 0
+    assert res1["featured_new"] == []
+    assert "首次基准快照" in md1
     assert "核心自选与持仓池体检（1）" in md1
     assert "主观研判卡片" in md1
     assert "周期底部 / 困境反转专项观察" in md1
@@ -281,7 +293,9 @@ def test_weekly_screen_diff_cards_and_cli_smoke(tmp_path: Path) -> None:
 
 def test_weekly_skip_empty_legacy_snapshot_and_reject_empty_online_inputs(tmp_path, monkeypatch):
     from equity_valuation_risk.cli import _dispatch_screen
-    from equity_valuation_risk.deep_research.weekly_screener import _load_previous_weekly_snapshot
+    from equity_valuation_risk.deep_research.weekly_screener import (
+        _load_previous_weekly_snapshot,
+    )
     from equity_valuation_risk.providers import market_snapshot
 
     good = '{"summary":{"evaluated_candidates":5},"all_matched":[]}'
@@ -304,10 +318,239 @@ def test_intraday_fallback_only_for_default_date(tmp_path):
         return {"code": 0, "data": {"fields": ["cal_date"], "items": rows}}
 
     tp = TushareProvider(token="dummy", post_json_fn=post)
-    cached = {"meta": {"as_of": prior.isoformat()}, "candidates": [{"ticker": "600519.SH", "name": "test"}]}
+    cached = {"meta": {"cache_version": 2, "as_of": prior.isoformat()}, "candidates": [{"ticker": "600519.SH", "name": "test"}]}
     (tmp_path / f"ashare_candidates_{prior.isoformat()}.json").write_text(json.dumps(cached))
     cands, meta = build_ashare_market_snapshot(tushare_provider=tp, cache_dir=tmp_path)
     assert len(cands) == 1 and meta["as_of"] == prior.isoformat()
     assert meta["warnings"]
     cands, meta = build_ashare_market_snapshot(today.isoformat(), tushare_provider=tp, cache_dir=tmp_path)
     assert not cands and meta["as_of"] == today.isoformat()
+
+
+def test_market_snapshot_no_cross_period_stitch_and_restatement_and_ttm(tmp_path: Path) -> None:
+    """Verify strict end_date alignment, unified update_flag=1 preference, TTM flow, and evr_gates."""
+    def _mock_post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        api = payload["api_name"]
+        p = (payload.get("params") or {}).get("period")
+        if api == "trade_cal":
+            return {"code": 0, "data": {"fields": ["cal_date"], "items": [["20260828"]]}}
+        if api == "stock_basic":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "name", "industry", "list_date"],
+                    "items": [["000001.SZ", "对齐测试股", "化工", "20000101"]],
+                },
+            }
+        if api == "daily_basic":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "close", "pe_ttm", "pb", "ps_ttm", "dv_ttm", "total_mv"],
+                    "items": [["000001.SZ", 10.0, 10.0, 1.0, 1.0, 3.0, 1000000.0]],
+                },
+            }
+        if api == "fina_indicator_vip" and p == "20260630":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "end_date", "update_flag", "profit_dedt", "dt_netprofit_yoy", "tr_yoy", "grossprofit_margin", "roic", "debt_to_assets", "ocfps", "q_dtprofit", "q_dtprofit_yoy"],
+                    "items": [
+                        ["000001.SZ", "20260820", "20260630", "0", 1e8, 10.0, 10.0, 20.0, 8.0, 30.0, 1.0, 5e7, 10.0],
+                        ["000001.SZ", "20260825", "20260630", "1", 1.2e8, 12.0, 15.0, 22.0, 9.0, 30.0, 1.0, 6e7, 12.0],
+                    ],
+                },
+            }
+        if api == "income_vip":
+            rev_map = {"20260630": 6e9, "20251231": 10e9, "20250630": 4e9}
+            if p in rev_map:
+                return {
+                    "code": 0,
+                    "data": {
+                        "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "update_flag", "total_revenue", "revenue", "n_income_attr_p", "rd_exp"],
+                        "items": [["000001.SZ", f"{p[:4]}0820" if p.endswith("0630") else "20260320", "20260820", p, "0", rev_map[p], rev_map[p], 5e8, 1e8]],
+                    },
+                }
+        if api == "balancesheet_vip" and p == "20260630":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "update_flag", "money_cap", "st_borr", "lt_borr", "non_cur_liab_due_1y", "bond_payable", "lease_liab", "st_bonds_payable", "accounts_receiv", "contract_liab", "adv_receipts", "goodwill", "total_hldr_eqy_exc_min_int", "total_assets", "total_liab"],
+                    "items": [["000001.SZ", "20260820", "20260820", "20260630", "0", 5e9, 1e9, 0, 0, 0, 0, 5e8, 1.2e9, 0, 0, 0, 8e9, 12e9, 4e9]],
+                },
+            }
+        if api == "cashflow_vip" and p == "20260331":
+            # Intentionally stale Q1 cashflow while fi/inc/bs are Q2: must NOT stitch!
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "update_flag", "n_cashflow_act"],
+                    "items": [["000001.SZ", "20260425", "20260425", "20260331", "0", 9e8]],
+                },
+            }
+        return {"code": 0, "data": {"fields": [], "items": []}}
+
+    tp = TushareProvider(token="dummy", post_json_fn=_mock_post)
+    cands, meta = build_ashare_market_snapshot(
+        "2026-08-29",
+        tushare_provider=tp,
+        cache_dir=tmp_path,
+        fetch_val_history=False,
+        fetch_daily_52w=False,
+        evr_gates={"000001.SZ": "WATCH"},
+    )
+    assert len(cands) == 1
+    c = cands[0]
+    assert c.evr_gate == "WATCH"
+    assert c.report_period == "2026-06-30"
+    assert c.dedt_profit == 1.2e8  # update_flag=1 preferred over update_flag=0
+    assert c.ann_date == "2026-08-25"  # max aligned ann_date
+    assert c.ocf is None  # Q1 cashflow must NOT be stitched onto Q2 fi/inc/bs
+    # TTM revenue = 6e9 + 10e9 - 4e9 = 12e9 -> ar_to_rev = 1.2e9 / 12e9 = 0.10
+    assert c.ar_to_rev == 0.1
+    # net_cash includes st_bonds_payable: 5e9 - (1e9 + 5e8) = 3.5e9
+    assert c.net_cash == 3.5e9
+    assert meta["incomplete_table_alignment_count"] == 1
+    assert meta["evr_gate_evaluated_count"] == 1
+
+
+def test_market_snapshot_daily_adjusted_52w_range(tmp_path: Path) -> None:
+    """Verify 52W range uses daily forward-adjusted (qfq) high/low when >= 180 sessions exist."""
+    import datetime as dt
+    base = dt.date(2025, 9, 1)
+    days = [(base + dt.timedelta(days=i)).strftime("%Y%m%d") for i in range(200)]
+
+    def _mock_post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        api = payload["api_name"]
+        td = (payload.get("params") or {}).get("trade_date")
+        if api == "trade_cal":
+            return {"code": 0, "data": {"fields": ["cal_date"], "items": [[d] for d in days]}}
+        if api == "stock_basic":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "name", "industry", "list_date"],
+                    "items": [["600001.SH", "复权测试股", "化工", "20000101"]],
+                },
+            }
+        if api == "daily_basic":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "close", "pe_ttm", "pb", "ps_ttm", "dv_ttm", "total_mv"],
+                    "items": [["600001.SH", 15.0, 12.0, 1.5, 1.0, 3.0, 1000000.0]],
+                },
+            }
+        if api == "daily":
+            # Raw price doubles before a 2-for-1 split on day 100 (raw 20 pre-split == adj 10 post-split)
+            idx = days.index(td)
+            hi, lo, cl = (22.0, 18.0, 20.0) if idx < 100 else (16.0, 10.0, 15.0)
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "high", "low", "close"],
+                    "items": [["600001.SH", hi, lo, cl]],
+                },
+            }
+        if api == "adj_factor":
+            idx = days.index(td)
+            fac = 1.0 if idx < 100 else 2.0
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "adj_factor"],
+                    "items": [["600001.SH", fac]],
+                },
+            }
+        if api == "fina_indicator_vip" and (payload.get("params") or {}).get("period") == "20251231":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "end_date", "update_flag", "profit_dedt", "dt_netprofit_yoy", "tr_yoy", "grossprofit_margin", "roic", "debt_to_assets", "ocfps", "q_dtprofit", "q_dtprofit_yoy"],
+                    "items": [["600001.SH", "20260301", "20251231", "0", 1e8, 10.0, 10.0, 20.0, 8.0, 30.0, 1.0, 5e7, 10.0]],
+                },
+            }
+        if api == "income_vip" and (payload.get("params") or {}).get("period") == "20251231":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "update_flag", "total_revenue", "revenue", "n_income_attr_p", "rd_exp"],
+                    "items": [["600001.SH", "20260301", "20260301", "20251231", "0", 1e9, 1e9, 1e8, 0]],
+                },
+            }
+        if api == "balancesheet_vip" and (payload.get("params") or {}).get("period") == "20251231":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "update_flag", "money_cap", "st_borr", "lt_borr", "non_cur_liab_due_1y", "bond_payable", "lease_liab", "st_bonds_payable", "accounts_receiv", "contract_liab", "adv_receipts", "goodwill", "total_hldr_eqy_exc_min_int", "total_assets", "total_liab"],
+                    "items": [["600001.SH", "20260301", "20260301", "20251231", "0", 5e8, 0, 0, 0, 0, 0, 0, 1e8, 0, 0, 0, 1e9, 1.2e9, 2e8]],
+                },
+            }
+        return {"code": 0, "data": {"fields": [], "items": []}}
+
+    from equity_valuation_risk.providers.cache import RateLimiter
+    tp = TushareProvider(token="dummy", rate_limiter=RateLimiter(calls_per_second=10000.0), post_json_fn=_mock_post)
+    cands, meta = build_ashare_market_snapshot(
+        "2026-03-20",
+        tushare_provider=tp,
+        cache_dir=tmp_path,
+        fetch_val_history=False,
+        fetch_daily_52w=True,
+    )
+    assert len(cands) == 1
+    c = cands[0]
+    # Pre-split high 22 * (1/2) = 11.0, low 18 * (1/2) = 9.0; post-split high = 16.0, low = 10.0
+    assert c.high_52w == 16.0
+    assert c.low_52w == 9.0
+    assert c.pos_52w == round((15.0 - 9.0) / (16.0 - 9.0), 4)
+    assert meta["px_52w_daily_sessions"] == 200
+
+
+def test_weekly_screen_industry_cap_and_family_diversity(tmp_path: Path) -> None:
+    """Verify max_per_industry caps industry crowding in featured_new on Week 2."""
+    out_dir = tmp_path / "weekly_cap"
+    # Week 1 baseline snapshot
+    seed = _make_turnaround(ticker="000999.SZ", name="基准股", industry="家电")
+    res1 = run_weekly_screen([seed], out_dir=out_dir, as_of="2026-08-22")
+    assert res1["is_baseline"] is True
+    assert res1["featured_new"] == []
+
+    # Week 2: 4 aluminum stocks + 1 chemical stock
+    al_stocks = [
+        _make_turnaround(
+            ticker=f"60010{i}.SH",
+            name=f"铝业{i}",
+            industry="有色金属",
+            dv_ttm_pct=5.0,
+            pe_ttm=8.0,
+            pb=1.1,
+            ocf_yield_pct=15.0,
+            ocf_to_ni=1.3,
+            pos_52w=0.25,
+            pb_pct_5y=0.20,
+        )
+        for i in range(4)
+    ]
+    chem = _make_turnaround(
+        ticker="600309.SH",
+        name="万华化学",
+        industry="化学原料",
+        dv_ttm_pct=4.5,
+        pe_ttm=11.0,
+        pb=1.2,
+        ocf_yield_pct=13.0,
+        ocf_to_ni=1.2,
+        pos_52w=0.22,
+        pb_pct_5y=0.18,
+    )
+    res2 = run_weekly_screen(
+        [*al_stocks, chem],
+        out_dir=out_dir,
+        as_of="2026-08-29",
+        max_per_industry=2,
+        max_total_new=5,
+    )
+    assert res2["is_baseline"] is False
+    featured_inds = [r["industry"] for r in res2["featured_new"]]
+    assert featured_inds.count("有色金属") == 2
+    assert "化学原料" in featured_inds

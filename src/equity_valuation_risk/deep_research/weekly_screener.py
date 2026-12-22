@@ -223,18 +223,25 @@ def render_weekly_research_pack_markdown(
     high_price_cautions: Sequence[dict[str, Any]],
     dropped_out: Sequence[dict[str, Any]],
     macro_counts: dict[str, int],
+    is_baseline: bool = False,
     warnings: Sequence[str] = (),
 ) -> str:
     """Render the weekly Chinese subjective research pack Markdown report."""
     sm = screener_result.get("summary") or {}
     track_counts = sm.get("track_hit_counts") or {}
 
+    require_evr_pass = bool(sm.get("require_evr_pass", True))
+    gate_counts = sm.get("evr_gate_counts") or {}
+    not_eval_n = int(gate_counts.get("NOT_EVALUATED", 0))
+    baseline_note = "首次基准快照（不计算周度新增/跌出）" if is_baseline else f"`{prev_as_of}` → `{as_of}`"
+
     lines: list[str] = [
         f"# EVR 周度主观基本面研究清单（{as_of}）",
         "",
-        f"- **对比基准**：`{prev_as_of or '首次快照（无上周基准）'}` → `{as_of}`",
+        f"- **对比基准**：{baseline_note}",
         f"- **覆盖范围**：评估 {sm.get('evaluated_candidates', 0)} 支 A 股 → 命中 **{sm.get('unique_matched_count', 0)}** 支（3轨+强共振 **{sm.get('strong_resonance_count', 0)}** 支）",
         f"- **本周精选研判**：新入轨精选 **{len(featured_new)}** 支 ｜ 周期/反转观察 **{len(turnaround_picks)}** 支 ｜ 高位警惕 **{len(high_price_cautions)}** 支 ｜ 跌出预警 **{len(dropped_out)}** 支",
+        "- **口径说明**：轨道共振分属于启发式初筛指标，**不代表预期收益率或统计验证后的 Alpha**；请结合单股深度研究与财务取证使用。",
         "",
         "## 总览：8 轨道命中分布与宏观集中度",
         "| 风格轨道 | 命中数 | 说明 |",
@@ -252,6 +259,13 @@ def render_weekly_research_pack_markdown(
         total_m = sum(macro_counts.values())
         if total_m > 0 and top_macros[0][1] / total_m > 0.45:
             lines.append(f"- **拥挤度提示**：本周候选集中偏向 `{top_macros[0][0]}`（占比 {top_macros[0][1] / total_m * 100:.0f}%），主观配置注意分散宏观暴露。")
+        lines.append("")
+
+    if not require_evr_pass or not_eval_n > 0:
+        lines.append(
+            f"> ⚠️ **门禁提示**：当前包含 **{not_eval_n}** 支未完成 EVR 财务取证/风险门禁评估的标的"
+            f"（`require_evr_pass={require_evr_pass}`），本报告仅供初筛观察，**不可直接作为实盘买入依据**。"
+        )
         lines.append("")
 
     if warnings:
@@ -280,7 +294,10 @@ def render_weekly_research_pack_markdown(
     lines.append(f"## 1. 本周重点新入轨标的 · 主观研判卡片（{len(featured_new)}）")
     lines.append("> 优先筛选**低位区 / 合理区**、多轨共振或单轨高分的新入池标的，方便你直接挑 1–3 支进入深度研究。")
     lines.append("")
-    if featured_new:
+    if is_baseline:
+        lines.append("- 本次为首次基准快照（无上一周快照可对比），不标记「本周新增」，仅保存全量池基准供下周对比。")
+        lines.append("")
+    elif featured_new:
         for idx, row in enumerate(featured_new, start=1):
             lines.extend(_render_candidate_card(row, rank_idx=idx))
     else:
@@ -350,6 +367,7 @@ def run_weekly_screen(
     max_new_per_track: int = 3,
     max_total_new: int = 15,
     max_turnaround: int = 5,
+    max_per_industry: int = 2,
     warnings: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run weekly 8-track subjective screen, diff against prior week, and write Markdown/JSON/CSV."""
@@ -377,36 +395,63 @@ def run_weekly_screen(
         row["entry_reason"] = _entry_reason(row, eff_as_of)
 
     prev_as_of, prev_snap = _load_previous_weekly_snapshot(snap_path, eff_as_of)
-    prev_matched_map: dict[str, dict[str, Any]] = {
-        _norm_sym(str(r["ticker"])): r
-        for r in (prev_snap.get("all_matched") or [])
-        if isinstance(r, dict) and r.get("ticker")
-    }
-
-    new_entrants = [r for r in matched_rows if _norm_sym(str(r["ticker"])) not in prev_matched_map]
-    dropped_out = [
-        {
-            "ticker": prev_r.get("ticker"),
-            "name": prev_r.get("name"),
-            "prev_tracks": prev_r.get("tracks_hit") or [],
+    is_baseline = prev_as_of is None
+    prev_matched_map: dict[str, dict[str, Any]] = (
+        {}
+        if is_baseline
+        else {
+            _norm_sym(str(r["ticker"])): r
+            for r in (prev_snap.get("all_matched") or [])
+            if isinstance(r, dict) and r.get("ticker")
         }
-        for sym, prev_r in sorted(prev_matched_map.items())
-        if sym not in matched_by_sym
-    ]
+    )
+
+    if is_baseline:
+        new_entrants: list[dict[str, Any]] = []
+        dropped_out: list[dict[str, Any]] = []
+    else:
+        new_entrants = [r for r in matched_rows if _norm_sym(str(r["ticker"])) not in prev_matched_map]
+        dropped_out = [
+            {
+                "ticker": prev_r.get("ticker"),
+                "name": prev_r.get("name"),
+                "prev_tracks": prev_r.get("tracks_hit") or [],
+            }
+            for sym, prev_r in sorted(prev_matched_map.items())
+            if sym not in matched_by_sym
+        ]
+
+    ind_cap = max(1, int(max_per_industry)) if max_per_industry and max_per_industry > 0 else None
+
+    def _ind_key(row: dict[str, Any]) -> str:
+        return str(row.get("industry") or "").strip() or "未分类"
 
     # Split high-price cautions from top new picks (avoid chasing overpriced stocks)
     high_price_cautions = [r for r in matched_rows if r.get("price_position") == "高位警惕"]
     actionable_new = [r for r in new_entrants if r.get("price_position") != "高位警惕"]
-    # Pick balanced top new entrants across tracks (excluding pure Track K which has its own spotlight)
+    # Pick balanced top new entrants across tracks with hard industry cap
     featured_new: list[dict[str, Any]] = []
     seen_featured: set[str] = set()
-    # First prioritize multi-track resonance (n_tracks >= 2)
+    featured_ind_counts: Counter[str] = Counter()
+
+    def _can_take_featured(row: dict[str, Any]) -> bool:
+        if len(featured_new) >= max_total_new or str(row["ticker"]) in seen_featured:
+            return False
+        if ind_cap is not None and featured_ind_counts[_ind_key(row)] >= ind_cap:
+            return False
+        return True
+
+    def _take_featured(row: dict[str, Any]) -> None:
+        featured_new.append(row)
+        seen_featured.add(str(row["ticker"]))
+        featured_ind_counts[_ind_key(row)] += 1
+
+    # First prioritize multi-family / multi-track resonance (n_tracks >= 2)
     for r in actionable_new:
         if len(featured_new) >= max_total_new:
             break
-        if int(r.get("n_tracks") or 0) >= 2 and str(r["ticker"]) not in seen_featured:
-            featured_new.append(r)
-            seen_featured.add(str(r["ticker"]))
+        if int(r.get("n_tracks") or 0) >= 2 and _can_take_featured(r):
+            _take_featured(r)
     # Then fill up to max_new_per_track per non-K track
     for tname in ALL_EIGHT_TRACKS:
         if tname == TRACK_K_CYCLE_TURNAROUND:
@@ -417,13 +462,15 @@ def run_weekly_screen(
             if tname in (r.get("tracks_hit") or []) and str(r["ticker"]) not in seen_featured
         ]
         t_rows.sort(key=lambda r: -float((r.get("track_scores") or {}).get(tname) or 0.0))
-        for r in t_rows[:max_new_per_track]:
-            if len(featured_new) >= max_total_new:
+        taken_this_track = 0
+        for r in t_rows:
+            if taken_this_track >= max_new_per_track or len(featured_new) >= max_total_new:
                 break
-            featured_new.append(r)
-            seen_featured.add(str(r["ticker"]))
+            if _can_take_featured(r):
+                _take_featured(r)
+                taken_this_track += 1
 
-    # Turnaround spotlight (Track K, prefer new & non-high-price)
+    # Turnaround spotlight (Track K, prefer new & non-high-price, with industry cap)
     k_all = [
         r
         for r in matched_rows
@@ -432,11 +479,20 @@ def run_weekly_screen(
     ]
     k_all.sort(
         key=lambda r: (
-            0 if _norm_sym(str(r["ticker"])) not in prev_matched_map else 1,
+            0 if (not is_baseline and _norm_sym(str(r["ticker"])) not in prev_matched_map) else 1,
             -float((r.get("track_scores") or {}).get(TRACK_K_CYCLE_TURNAROUND) or 0.0),
         )
     )
-    turnaround_picks = k_all[:max_turnaround]
+    turnaround_picks: list[dict[str, Any]] = []
+    k_ind_counts: Counter[str] = Counter()
+    for r in k_all:
+        if len(turnaround_picks) >= max_turnaround:
+            break
+        ik = _ind_key(r)
+        if ind_cap is not None and k_ind_counts[ik] >= ind_cap:
+            continue
+        turnaround_picks.append(r)
+        k_ind_counts[ik] += 1
 
     # Macro bucket crowding check across featured + turnaround
     macro_counter: Counter[str] = Counter()
@@ -501,6 +557,7 @@ def run_weekly_screen(
         high_price_cautions=high_price_cautions,
         dropped_out=dropped_out,
         macro_counts=dict(macro_counter),
+        is_baseline=is_baseline,
         warnings=warnings,
     )
 
@@ -509,6 +566,8 @@ def run_weekly_screen(
             "schema_version": "evr.weekly_research_pack.v1",
             "as_of": eff_as_of,
             "prev_as_of": prev_as_of,
+            "is_baseline": is_baseline,
+            "max_per_industry": ind_cap,
             "summary": screener_res.get("summary") or {},
             "macro_counts": dict(macro_counter),
             "watchlist_summary": watchlist_summary,

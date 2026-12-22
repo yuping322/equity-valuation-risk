@@ -349,14 +349,25 @@ def _dispatch_screen(args: list[str]) -> int:
     parser.add_argument("--input", default=None, help="Optional offline JSON list of SevenTrackCandidateInput dicts.")
     parser.add_argument("--max-new", type=int, default=15, help="Max featured new entrants in weekly report.")
     parser.add_argument("--max-turnaround", type=int, default=5, help="Max Track K turnaround picks.")
+    parser.add_argument("--max-per-industry", type=int, default=2, help="Max featured picks per industry (0 disables cap).")
     parser.add_argument("--include-financial", action="store_true", help="Include banking/insurance/brokerage stocks.")
     parser.add_argument("--no-val-history", action="store_true", help="Skip 5Y valuation percentile sampling.")
+    parser.add_argument(
+        "--allow-unevaluated-evr",
+        action="store_true",
+        help="Allow preliminary screening when EVR gates are NOT_EVALUATED (clearly flagged in report).",
+    )
     parser.add_argument("--json", dest="as_json", action="store_true", help="Print JSON summary to stdout.")
     ns = parser.parse_args(args[1:])
 
-    from equity_valuation_risk.deep_research.seven_track_screener import SevenTrackCandidateInput
+    from equity_valuation_risk.deep_research.seven_track_screener import (
+        SevenTrackCandidateInput,
+        SevenTrackConfig,
+    )
     from equity_valuation_risk.deep_research.weekly_screener import run_weekly_screen
-    from equity_valuation_risk.providers.market_snapshot import build_ashare_market_snapshot
+    from equity_valuation_risk.providers.market_snapshot import (
+        build_ashare_market_snapshot,
+    )
 
     warnings: list[str] = []
     if ns.input:
@@ -377,14 +388,20 @@ def _dispatch_screen(args: list[str]) -> int:
             return 1
         ns.as_of = meta["as_of"]
 
+    cfg = SevenTrackConfig.with_turnaround(
+        top_n_per_track=20,
+        require_evr_pass=not ns.allow_unevaluated_evr,
+    )
     res = run_weekly_screen(
         cands,
         out_dir=ns.out_dir,
         snapshot_dir=ns.snapshot_dir or ns.out_dir,
         watchlist=ns.watchlist,
         as_of=ns.as_of,
+        config=cfg,
         max_total_new=ns.max_new,
         max_turnaround=ns.max_turnaround,
+        max_per_industry=ns.max_per_industry,
         warnings=warnings,
     )
     if ns.as_json:
@@ -493,7 +510,10 @@ def _dispatch_thesis(args: list[str]) -> int:
         parser.add_argument("--thesis-id", default=None, help="Optional explicit thesis ID.")
         ns = parser.parse_args(rest)
 
-        from equity_valuation_risk.research.monitoring import ThesisRecord, save_thesis_ledger
+        from equity_valuation_risk.research.monitoring import (
+            ThesisRecord,
+            save_thesis_ledger,
+        )
 
         sym = str(ns.symbol).strip().upper()
         indicators = tuple(
@@ -519,7 +539,9 @@ def _dispatch_thesis(args: list[str]) -> int:
         parser.add_argument("--as-of", default="", help="PIT review date (YYYY-MM-DD).")
         ns = parser.parse_args(rest)
 
-        from equity_valuation_risk.deep_research.recurring_runner import _evaluate_thesis_monitoring
+        from equity_valuation_risk.deep_research.recurring_runner import (
+            _evaluate_thesis_monitoring,
+        )
         from equity_valuation_risk.research.monitoring import load_thesis_ledger
 
         case_dir = Path(ns.case)
