@@ -6,8 +6,12 @@ Feeds ``SevenTrackCandidateInput`` directly into the 8-track subjective screener
 adjusted 52-week price ranges locally so weekly runs stay fast and inexpensive.
 
 Data-integrity invariants:
-- ``evr_gate`` is never hardcoded to ``"PASS"``; callers must pass verified gate verdicts
-  via ``evr_gates`` or else the field defaults to ``"NOT_EVALUATED"``.
+- ``evr_gate`` is never hardcoded to ``"PASS"``; by default ``evaluate_evr_gates=True``
+  runs both the real financial forensics engine (``forensics.engine``) and fundamental
+  ``risk_monitor`` rules (``risk_monitor.engine.evaluator.RuleEvaluator``) on each stock's
+  aligned PIT statements, combining verdicts by worst-case severity
+  (``VETO > REDUCE > WATCH > PASS``) and falling back to ``"NOT_EVALUATED"`` when core
+  evidence is insufficient or gate evaluation is disabled.
 - Financial statements (``fina_indicator``, ``income``, ``balancesheet``, ``cashflow``)
   are strictly aligned to a single canonical ``end_date`` per stock; missing tables for
   that period remain empty rather than silently stitching values from older quarters.
@@ -31,12 +35,38 @@ from typing import Any
 from equity_valuation_risk.deep_research.seven_track_screener import (
     SevenTrackCandidateInput,
 )
+from equity_valuation_risk.forensics.adapters.financial_fetcher import (
+    assemble_forensics_input,
+)
+from equity_valuation_risk.forensics.engine.gate import build_forensics_gate
+from equity_valuation_risk.forensics.engine.scoring import compute_fragility_score
 from equity_valuation_risk.providers.tushare_provider import TushareProvider
+from equity_valuation_risk.risk_monitor.engine.evaluator import RuleEvaluator
+from equity_valuation_risk.risk_monitor.engine.registry import (
+    FeatureRegistry,
+    FeatureValue,
+)
+from equity_valuation_risk.risk_monitor.orchestrator.runner import (
+    filter_rules_by_profile,
+    load_active_rules,
+)
 
 _FINANCIAL_INDUSTRIES = frozenset({"银行", "保险", "证券", "多元金融"})
-_SNAPSHOT_CACHE_VERSION = 2
+_SNAPSHOT_CACHE_VERSION = 3
 _MIN_PE_PB_5Y_SAMPLES = 36
 _MIN_52W_DAILY_SESSIONS = 180
+_MIN_FORENSICS_CORE_POINTS = 3
+_GATE_SEVERITY_ORDER: dict[str, int] = {
+    "PASS": 0,
+    "WATCH": 1,
+    "REDUCE": 2,
+    "VETO": 3,
+}
+_RISK_SEVERITY_TO_GATE: dict[str, str] = {
+    "critical": "VETO",
+    "high": "REDUCE",
+    "medium": "WATCH",
+}
 _INTEREST_BEARING_DEBT_FIELDS = (
     "st_borr",
     "lt_borr",
@@ -75,7 +105,7 @@ def _annualization_factor(end_date_ymd: str) -> float:
     return {"03": 4.0, "06": 2.0, "09": 4.0 / 3.0, "12": 1.0}.get(mm, 1.0)
 
 
-def _recent_report_periods(as_of_iso: str, count: int = 6) -> list[str]:
+def _recent_report_periods(as_of_iso: str, count: int = 8) -> list[str]:
     """Return candidate YYYYMMDD report period ends descending up to as_of_iso."""
     d = dt.date.fromisoformat(as_of_iso[:10])
     out: list[str] = []
@@ -142,9 +172,241 @@ def _query_period_table(
     """Query a Tushare ``*_vip`` period endpoint with graceful warning if unavailable."""
     try:
         return tp.query_table(vip_api, {"period": period}, fields=fields, ttl_seconds=43200)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         warnings.append(f"{vip_api}({period}) unavailable: {exc}")
         return []
+
+
+def _candidate_from_dict(row: dict[str, Any]) -> SevenTrackCandidateInput:
+    """Rehydrate a ``SevenTrackCandidateInput`` from cached JSON cleanly."""
+    data = dict(row)
+    for tup_field in ("evr_gate_reasons", "risk_monitor_alerts"):
+        val = data.get(tup_field)
+        if isinstance(val, list):
+            data[tup_field] = tuple(str(x) for x in val)
+        elif val is None:
+            data[tup_field] = ()
+    return SevenTrackCandidateInput(**data)
+
+
+def _worst_gate(a: str | None, b: str | None) -> str:
+    """Combine two gate actions taking the stricter verdict (VETO > REDUCE > WATCH > PASS)."""
+    na = str(a or "").strip().upper()
+    nb = str(b or "").strip().upper()
+    ra = _GATE_SEVERITY_ORDER.get(na, -1)
+    rb = _GATE_SEVERITY_ORDER.get(nb, -1)
+    if ra < 0 and rb < 0:
+        return "NOT_EVALUATED"
+    if ra >= rb:
+        return na if ra >= 0 else nb
+    return nb
+
+
+def _count_consecutive_negative_fy(
+    inc_by_se: dict[tuple[str, str], dict[str, Any]],
+    ts_code: str,
+    cur_end: str,
+) -> int | None:
+    """Count consecutive trailing annual (1231) net-profit losses <= cur_end."""
+    fy_ends = sorted(
+        (end for (tk, end) in inc_by_se if tk == ts_code and end.endswith("1231") and end <= cur_end),
+        reverse=True,
+    )
+    if not fy_ends:
+        return None
+    neg_years = 0
+    for end in fy_ends:
+        ni = _finite_float(inc_by_se[(ts_code, end)].get("n_income_attr_p"))
+        if ni is None:
+            break
+        if ni < 0:
+            neg_years += 1
+        else:
+            break
+    return neg_years
+
+
+def _evaluate_stock_evr_gate(
+    *,
+    ts_code: str,
+    name: str,
+    industry: str,
+    is_st: bool,
+    cur_end: str,
+    eff_as_of: str,
+    stock_ends: list[str],
+    fi_by_se: dict[tuple[str, str], dict[str, Any]],
+    inc_by_se: dict[tuple[str, str], dict[str, Any]],
+    bs_by_se: dict[tuple[str, str], dict[str, Any]],
+    cf_by_se: dict[tuple[str, str], dict[str, Any]],
+    rev_ttm: float | None,
+    dedt_yoy: float | None,
+    ocf_to_ni: float | None,
+    gw_to_eq: float | None,
+    parent_eq: float | None,
+    forensics_preset: str,
+    rm_evaluator: RuleEvaluator,
+    rm_registry: FeatureRegistry,
+    rm_rules: list[dict[str, Any]],
+    external_rm_features: Mapping[str, Any] | None = None,
+) -> tuple[str, float | None, tuple[str, ...], tuple[str, ...]]:
+    """Run real financial forensics + fundamental risk_monitor rules for one stock.
+
+    Returns ``(gate_action, fragility_score, gate_reasons, risk_monitor_alerts)``.
+    """
+    # 1. Build aligned PIT fs_rows history <= cur_end for forensics engine
+    fs_rows: list[dict[str, Any]] = []
+    for end in sorted(e for e in stock_ends if e <= cur_end):
+        k = (ts_code, end)
+        inc_r = inc_by_se.get(k)
+        bs_r = bs_by_se.get(k)
+        cf_r = cf_by_se.get(k)
+        fi_r = fi_by_se.get(k)
+        if not inc_r and not bs_r:
+            continue
+        iso_d = _fmt_iso(end)
+        if not iso_d:
+            continue
+        rev_v = _finite_float((inc_r or {}).get("revenue"))
+        if rev_v is None:
+            rev_v = _finite_float((inc_r or {}).get("total_revenue"))
+        fs_rows.append(
+            {
+                "date": iso_d,
+                "revenue": rev_v,
+                "revenue_yoy": _finite_float((fi_r or {}).get("tr_yoy")),
+                "net_income": _finite_float((inc_r or {}).get("n_income_attr_p")),
+                "operating_cash_flow": _finite_float((cf_r or {}).get("n_cashflow_act")),
+                "interest_expense": _finite_float((inc_r or {}).get("int_exp")),
+                "interest_income": _finite_float((inc_r or {}).get("int_inc")),
+                "cash": _finite_float((bs_r or {}).get("money_cap")),
+                "short_loan": _finite_float((bs_r or {}).get("st_borr")),
+                "noncurrent_liab_1year": _finite_float((bs_r or {}).get("non_cur_liab_due_1y")),
+                "long_loan": _finite_float((bs_r or {}).get("lt_borr")),
+                "bonds_payable": _finite_float((bs_r or {}).get("bond_payable")),
+                "total_assets": _finite_float((bs_r or {}).get("total_assets")),
+                "total_liabilities": _finite_float((bs_r or {}).get("total_liab")),
+                "total_parent_equity": _finite_float((bs_r or {}).get("total_hldr_eqy_exc_min_int")),
+                "receivables": _finite_float((bs_r or {}).get("accounts_receiv")),
+                "other_receivables": _finite_float((bs_r or {}).get("oth_receiv")),
+                "inventory": _finite_float((bs_r or {}).get("inventories")),
+                "goodwill": _finite_float((bs_r or {}).get("goodwill")),
+            }
+        )
+
+    # Extract optional external risk_monitor signals usable by forensics (pledge / insider / ST)
+    ext_map = dict(external_rm_features or {})
+    rm_payload_for_forensics: dict[str, Any] = {}
+    if "equity_pledge_ratio_pct" in ext_map:
+        rm_payload_for_forensics["equity_pledge_ratio_pct"] = ext_map["equity_pledge_ratio_pct"]
+    elif "pledge_ratio_controlling_shareholder" in ext_map:
+        pv = _finite_float(ext_map["pledge_ratio_controlling_shareholder"])
+        if pv is not None:
+            rm_payload_for_forensics["equity_pledge_ratio_pct"] = pv * 100.0 if pv <= 1.0 else pv
+    if "insider_net_sell_intensity" in ext_map:
+        rm_payload_for_forensics["insider_net_sell_intensity"] = ext_map["insider_net_sell_intensity"]
+    if "st_delist_risk_score" in ext_map:
+        rm_payload_for_forensics["st_delist_risk_score"] = ext_map["st_delist_risk_score"]
+
+    forensics_action: str | None = None
+    fragility_score: float | None = None
+    gate_reasons: list[str] = []
+
+    if fs_rows:
+        bundle = {
+            "code": ts_code.split(".")[0],
+            "secucode": ts_code,
+            "name": name,
+            "industry_name": industry,
+            "provider": "tushare_market_snapshot",
+            "fs_rows": fs_rows,
+        }
+        forensics_input = assemble_forensics_input(
+            bundle,
+            as_of_date=eff_as_of,
+            risk_monitor_payload=rm_payload_for_forensics or None,
+            compute_trend=False,
+        )
+        points, score, details = compute_fragility_score(forensics_input)
+        gate_dict = build_forensics_gate(
+            forensics_input, score, details, preset=forensics_preset
+        )
+        fragility_score = float(gate_dict["fragility_score"])
+        raw_action = str(gate_dict["gate_action"]).upper()
+
+        # Guard against sparse data silently passing: require >= _MIN_FORENSICS_CORE_POINTS
+        # signals to certify PASS, while always honoring VETO/REDUCE/WATCH triggers.
+        if raw_action == "PASS" and len(points) < _MIN_FORENSICS_CORE_POINTS:
+            forensics_action = None
+            gate_reasons.append(f"forensics:insufficient_signals({len(points)})")
+        else:
+            forensics_action = raw_action
+            for r in gate_dict.get("veto_reasons") or []:
+                gate_reasons.append(f"forensics:{r}")
+            for c in gate_dict.get("combo_triggers") or []:
+                gate_reasons.append(f"forensics_combo:{c}")
+            if raw_action in {"WATCH", "REDUCE"} and not gate_reasons:
+                drivers = ",".join(gate_dict.get("top_drivers") or [])
+                gate_reasons.append(f"forensics:{raw_action}(score={fragility_score:.1f},{drivers})")
+
+    # 2. Run fundamental risk_monitor rules on aligned PIT features (+ optional external features)
+    code6 = ts_code.split(".")[0]
+    rev_threshold = 1e8 if code6.startswith(("30", "68", "8", "4", "92")) else 3e8
+    neg_fy_years = _count_consecutive_negative_fy(inc_by_se, ts_code, cur_end)
+    raw_rm_feats: dict[str, Any] = {
+        "st_flag": FeatureValue(value=bool(is_st), as_of=eff_as_of, source="tushare_stock_basic"),
+    }
+    if parent_eq is not None:
+        raw_rm_feats["net_assets_negative"] = FeatureValue(
+            value=bool(parent_eq <= 0.0), as_of=eff_as_of, source="tushare_balancesheet_vip"
+        )
+    if neg_fy_years is not None:
+        raw_rm_feats["net_profit_negative_years"] = FeatureValue(
+            value=neg_fy_years, as_of=eff_as_of, source="tushare_income_vip"
+        )
+    if rev_ttm is not None:
+        raw_rm_feats["operating_revenue_below_threshold"] = FeatureValue(
+            value=bool(rev_ttm < rev_threshold), as_of=eff_as_of, source="tushare_income_vip"
+        )
+    if gw_to_eq is not None:
+        raw_rm_feats["goodwill_to_equity"] = FeatureValue(
+            value=gw_to_eq, as_of=eff_as_of, source="tushare_balancesheet_vip"
+        )
+    if dedt_yoy is not None:
+        raw_rm_feats["profit_growth_yoy"] = FeatureValue(
+            value=dedt_yoy / 100.0, as_of=eff_as_of, source="tushare_fina_indicator_vip"
+        )
+    if ocf_to_ni is not None:
+        raw_rm_feats["cashflow_to_netprofit_ttm"] = FeatureValue(
+            value=ocf_to_ni, as_of=eff_as_of, source="tushare_cashflow_vip"
+        )
+    for ext_k, ext_v in ext_map.items():
+        raw_rm_feats[ext_k] = (
+            ext_v
+            if isinstance(ext_v, FeatureValue)
+            else FeatureValue(value=ext_v, as_of=eff_as_of, source="external_risk_monitor")
+        )
+
+    expanded_rm = rm_registry.expand_feature_map(raw_rm_feats)
+    rm_action: str | None = None
+    rm_alerts: list[str] = []
+    for rule in rm_rules:
+        res = rm_evaluator.evaluate_rule(
+            rule,
+            security_id=ts_code,
+            as_of_date=eff_as_of,
+            raw_features=expanded_rm,
+            pre_expanded=True,
+        )
+        if res.triggered:
+            sev = str(res.severity or "").lower()
+            mapped = _RISK_SEVERITY_TO_GATE.get(sev, "WATCH")
+            rm_action = _worst_gate(rm_action, mapped)
+            rm_alerts.append(f"{res.rule_id}:{sev}")
+            gate_reasons.append(f"risk_monitor:{res.rule_id}({sev})")
+
+    combined = _worst_gate(forensics_action, rm_action)
+    return combined, fragility_score, tuple(gate_reasons), tuple(rm_alerts)
 
 
 def _load_or_update_val_history(
@@ -187,7 +449,7 @@ def _load_or_update_val_history(
                 fields="ts_code,pe_ttm,pb",
                 ttl_seconds=86400 * 30,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             warnings.append(f"daily_basic history({td}) skipped: {exc}")
             continue
         if not rows:
@@ -273,7 +535,7 @@ def _load_or_update_daily_adj_52w(
                 fields="ts_code,adj_factor",
                 ttl_seconds=86400 * 30,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             warnings.append(f"daily/adj_factor({td}) skipped: {exc}")
             continue
         if not bars:
@@ -285,7 +547,6 @@ def _load_or_update_daily_adj_52w(
             if sym and fv is not None and fv > 0:
                 fac_map[sym] = fv
         if not fac_map:
-            # Skip unadjusted day so we never mix raw and adjusted prices.
             continue
         packed: dict[str, list[float]] = {}
         for b in bars:
@@ -300,7 +561,6 @@ def _load_or_update_daily_adj_52w(
             day_cache[td] = packed
             fetched_any = True
 
-    # Prune dates older than 365 days
     target_set = set(target_days)
     day_cache = {td: rows for td, rows in day_cache.items() if td in target_set}
     if fetched_any and cache_path:
@@ -406,12 +666,16 @@ def build_ashare_market_snapshot(
     fetch_val_history: bool = True,
     fetch_daily_52w: bool = True,
     max_monthly_fetches: int = 60,
+    evaluate_evr_gates: bool = True,
+    forensics_preset: str = "standard",
+    risk_monitor_features: Mapping[str, Mapping[str, Any]] | None = None,
     evr_gates: Mapping[str, str] | None = None,
 ) -> tuple[list[SevenTrackCandidateInput], dict[str, Any]]:
     """Build a PIT-filtered full A-share cross-sectional snapshot for the 8-track screener.
 
-    Returns ``(candidates, meta)`` where ``meta`` documents trade date, alignment stats,
-    EVR gate coverage, historical window coverage, and warnings.
+    By default (``evaluate_evr_gates=True``), computes each stock's real ``evr_gate``
+    using both the financial forensics engine and fundamental ``risk_monitor`` rules.
+    Explicit entries in ``evr_gates`` override computed gates for those symbols.
     """
     eff_as_of = (as_of or dt.date.today().isoformat())[:10]
     cutoff_ymd = eff_as_of.replace("-", "")
@@ -422,20 +686,27 @@ def build_ashare_market_snapshot(
         for k, v in (evr_gates or {}).items()
         if str(k).strip() and v is not None and str(v).strip()
     }
+    norm_rm_features: dict[str, Mapping[str, Any]] = {
+        str(k).strip().upper(): v
+        for k, v in (risk_monitor_features or {}).items()
+        if str(k).strip() and isinstance(v, Mapping)
+    }
 
+    can_use_cache = not norm_evr_gates and not norm_rm_features
     cdir = Path(cache_dir) if cache_dir else None
-    if cdir and not norm_evr_gates:
+    if cdir and can_use_cache:
         cdir.mkdir(parents=True, exist_ok=True)
         snap_cache = cdir / f"ashare_candidates_{eff_as_of}.json"
         if snap_cache.exists():
             try:
                 cached = json.loads(snap_cache.read_text(encoding="utf-8"))
                 meta_cached = dict(cached.get("meta") or {})
-                if meta_cached.get("cache_version") == _SNAPSHOT_CACHE_VERSION:
-                    cands = [
-                        SevenTrackCandidateInput(**row)
-                        for row in (cached.get("candidates") or [])
-                    ]
+                if (
+                    meta_cached.get("cache_version") == _SNAPSHOT_CACHE_VERSION
+                    and bool(meta_cached.get("evaluate_evr_gates", True)) == bool(evaluate_evr_gates)
+                    and str(meta_cached.get("forensics_preset", "standard")) == str(forensics_preset)
+                ):
+                    cands = [_candidate_from_dict(row) for row in (cached.get("candidates") or [])]
                     return cands, meta_cached
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 pass
@@ -446,6 +717,8 @@ def build_ashare_market_snapshot(
         warnings.append("TUSHARE_TOKEN 未配置，无法拉取全市场快照。请设置环境变量 TUSHARE_TOKEN。")
         return [], {
             "cache_version": _SNAPSHOT_CACHE_VERSION,
+            "evaluate_evr_gates": evaluate_evr_gates,
+            "forensics_preset": forensics_preset,
             "as_of": eff_as_of,
             "trade_date": None,
             "count": 0,
@@ -464,7 +737,7 @@ def build_ashare_market_snapshot(
             ttl_seconds=43200,
         )
         open_days = sorted(_norm_ymd(r.get("cal_date")) for r in cal_rows if _norm_ymd(r.get("cal_date")))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         warnings.append(f"trade_cal unavailable: {exc}")
     latest_td = open_days[-1] if open_days else cutoff_ymd
 
@@ -495,8 +768,6 @@ def build_ashare_market_snapshot(
         fields="ts_code,close,pe_ttm,pb,ps_ttm,dv_ttm,total_mv",
         ttl_seconds=14400,
     )
-    # An automatic intraday run may precede publication of today's daily_basic.
-    # Rebuild the whole snapshot at the prior cutoff, never mix two sessions.
     if not db_rows and as_of is None and latest_td == cutoff_ymd and len(open_days) >= 2:
         previous = dt.date.fromisoformat(open_days[-2]).isoformat()
         cands, meta = build_ashare_market_snapshot(
@@ -507,6 +778,9 @@ def build_ashare_market_snapshot(
             fetch_val_history=fetch_val_history,
             fetch_daily_52w=fetch_daily_52w,
             max_monthly_fetches=max_monthly_fetches,
+            evaluate_evr_gates=evaluate_evr_gates,
+            forensics_preset=forensics_preset,
+            risk_monitor_features=risk_monitor_features,
             evr_gates=evr_gates,
         )
         meta["warnings"] = [*meta.get("warnings", []), f"{eff_as_of} 日行情尚不可用，采用 {previous} 快照。"]
@@ -515,6 +789,8 @@ def build_ashare_market_snapshot(
         warnings.append(f"daily_basic({latest_td}) 无数据")
         return [], {
             "cache_version": _SNAPSHOT_CACHE_VERSION,
+            "evaluate_evr_gates": evaluate_evr_gates,
+            "forensics_preset": forensics_preset,
             "as_of": eff_as_of,
             "trade_date": latest_td,
             "count": 0,
@@ -555,7 +831,6 @@ def build_ashare_market_snapshot(
         )
 
     # 5. Latest PIT financial statements across recent 8 candidate periods
-    # (8 quarters ensures both prior-year same quarter and prior FY end are available for TTM)
     periods = _recent_report_periods(eff_as_of, count=8)
     fi_rows: list[dict[str, Any]] = []
     inc_rows: list[dict[str, Any]] = []
@@ -572,6 +847,8 @@ def build_ashare_market_snapshot(
             "money_cap",
             *_INTEREST_BEARING_DEBT_FIELDS,
             "accounts_receiv",
+            "oth_receiv",
+            "inventories",
             "contract_liab",
             "adv_receipts",
             "goodwill",
@@ -596,7 +873,7 @@ def build_ashare_market_snapshot(
                 tp,
                 "income_vip",
                 p,
-                "ts_code,ann_date,f_ann_date,end_date,update_flag,total_revenue,revenue,n_income_attr_p,rd_exp",
+                "ts_code,ann_date,f_ann_date,end_date,update_flag,total_revenue,revenue,n_income_attr_p,rd_exp,int_exp,int_inc",
                 warnings,
             )
         )
@@ -624,14 +901,22 @@ def build_ashare_market_snapshot(
     bs_by_se = _index_pit_by_stock_end(bs_rows, cutoff_ymd)
     cf_by_se = _index_pit_by_stock_end(cf_rows, cutoff_ymd)
 
-    # Collect PIT-visible end_dates per stock across all 4 tables
     periods_by_stock: dict[str, set[str]] = {}
     for table_idx in (fi_by_se, inc_by_se, bs_by_se, cf_by_se):
         for ts, end in table_idx:
             periods_by_stock.setdefault(ts, set()).add(end)
 
-    evr_gate_evaluated_count = 0
-    evr_gate_not_evaluated_count = 0
+    # Initialize risk_monitor evaluator & fundamental rules once for the whole snapshot
+    rm_registry: FeatureRegistry | None = None
+    rm_evaluator: RuleEvaluator | None = None
+    rm_rules: list[dict[str, Any]] = []
+    if evaluate_evr_gates:
+        rm_registry = FeatureRegistry()
+        rm_evaluator = RuleEvaluator(registry=rm_registry)
+        rm_rules = filter_rules_by_profile(load_active_rules(), "fundamental")
+
+    evr_gate_breakdown: dict[str, int] = {}
+    risk_monitor_triggered_count = 0
     incomplete_alignment_count = 0
     ttm_flow_count = 0
     annualized_fallback_count = 0
@@ -646,8 +931,6 @@ def build_ashare_market_snapshot(
             continue
 
         # Strictly pick ONE canonical end_date per stock:
-        # 1) newest end_date where all 4 tables exist;
-        # 2) else newest end_date where core trio (fi, inc, bs) exist.
         cur_end = ""
         for end in stock_ends:
             k = (ts_code, end)
@@ -661,7 +944,6 @@ def build_ashare_market_snapshot(
                     cur_end = end
                     break
         if not cur_end:
-            # No period has even the aligned core trio — do not stitch disparate periods.
             incomplete_alignment_count += 1
             continue
 
@@ -679,6 +961,7 @@ def build_ashare_market_snapshot(
 
         name = str(basic.get("name") or ts_code)
         industry = str(basic.get("industry") or "")
+        is_st = "ST" in name.upper() or "退" in name
         price = _finite_float(db.get("close"))
         mv_wan = _finite_float(db.get("total_mv"))
         mv_yuan = mv_wan * 1e4 if mv_wan is not None else None
@@ -689,7 +972,6 @@ def build_ashare_market_snapshot(
         ps_ttm = _finite_float(db.get("ps_ttm"))
         dv_ttm_pct = _finite_float(db.get("dv_ttm"))
 
-        # Historical 5Y PE/PB percentiles (strictly gated on minimum sample window)
         vh = val_hist_stocks.get(ts_code) or {}
         pe_pct_5y = (
             _percentile_rank(pe_ttm, vh.get("pe") or [])
@@ -702,7 +984,6 @@ def build_ashare_market_snapshot(
             else None
         )
 
-        # True daily forward-adjusted 52W range
         d52 = adj_52w_stats.get(ts_code)
         if d52 and int(d52["sessions"]) >= _MIN_52W_DAILY_SESSIONS:
             high_52w = round(float(d52["high"]), 4)
@@ -718,7 +999,6 @@ def build_ashare_market_snapshot(
             low_52w = None
             pos_52w = None
 
-        # Income & cash flow (aligned to cur_end; prefer TTM over simple seasonal annualization)
         rev = _finite_float(inc.get("revenue"))
         if rev is None:
             rev = _finite_float(inc.get("total_revenue"))
@@ -737,6 +1017,7 @@ def build_ashare_market_snapshot(
                 annualized_fallback_count += 1
 
         dedt = _finite_float(fi.get("profit_dedt"))
+        dedt_yoy = _finite_float(fi.get("dt_netprofit_yoy"))
         rd_exp = _finite_float(inc.get("rd_exp"))
 
         ocf_yield_pct = (
@@ -747,7 +1028,6 @@ def build_ashare_market_snapshot(
         ocf_to_ni = (ocf / ni) if (ocf is not None and ni is not None and ni > 0) else None
         rd_ratio_pct = (rd_exp / rev * 100.0) if (rd_exp is not None and rev is not None and rev > 0) else None
 
-        # Balance sheet (simplified interest-bearing debt scope)
         cash = _finite_float(bs.get("money_cap"))
         total_debt = sum(_finite_float(bs.get(k)) or 0.0 for k in _INTEREST_BEARING_DEBT_FIELDS)
         net_cash = (cash - total_debt) if cash is not None else None
@@ -772,7 +1052,6 @@ def build_ashare_market_snapshot(
             cl = _finite_float(bs.get("adv_receipts"))
         cl_to_rev = (cl / rev_ttm) if (cl is not None and rev_ttm is not None and rev_ttm > 0) else None
 
-        # Prior-year same-quarter comparisons
         prev_fi = fi_by_se.get((ts_code, prev_end), {}) if prev_end else {}
         prev_bs = bs_by_se.get((ts_code, prev_end), {}) if prev_end else {}
 
@@ -800,12 +1079,43 @@ def build_ashare_market_snapshot(
             else None
         )
 
-        gate_val = norm_evr_gates.get(ts_code)
-        if gate_val:
-            evr_gate_evaluated_count += 1
+        # Real EVR gate evaluation (financial forensics + fundamental risk_monitor)
+        fragility_score: float | None = None
+        gate_reasons: tuple[str, ...] = ()
+        rm_alerts: tuple[str, ...] = ()
+        if ts_code in norm_evr_gates:
+            gate_val = norm_evr_gates[ts_code]
+            gate_reasons = (f"override:{gate_val}",)
+        elif evaluate_evr_gates and rm_evaluator is not None and rm_registry is not None:
+            gate_val, fragility_score, gate_reasons, rm_alerts = _evaluate_stock_evr_gate(
+                ts_code=ts_code,
+                name=name,
+                industry=industry,
+                is_st=is_st,
+                cur_end=cur_end,
+                eff_as_of=eff_as_of,
+                stock_ends=stock_ends,
+                fi_by_se=fi_by_se,
+                inc_by_se=inc_by_se,
+                bs_by_se=bs_by_se,
+                cf_by_se=cf_by_se,
+                rev_ttm=rev_ttm,
+                dedt_yoy=dedt_yoy,
+                ocf_to_ni=ocf_to_ni,
+                gw_to_eq=gw_to_eq,
+                parent_eq=parent_eq,
+                forensics_preset=forensics_preset,
+                rm_evaluator=rm_evaluator,
+                rm_registry=rm_registry,
+                rm_rules=rm_rules,
+                external_rm_features=norm_rm_features.get(ts_code),
+            )
         else:
             gate_val = "NOT_EVALUATED"
-            evr_gate_not_evaluated_count += 1
+
+        evr_gate_breakdown[gate_val] = evr_gate_breakdown.get(gate_val, 0) + 1
+        if rm_alerts:
+            risk_monitor_triggered_count += 1
 
         candidates.append(
             SevenTrackCandidateInput(
@@ -814,7 +1124,10 @@ def build_ashare_market_snapshot(
                 industry=industry,
                 mv_yi=round(mv_yi, 2) if mv_yi is not None else None,
                 evr_gate=gate_val,
-                is_st=("ST" in name.upper() or "退" in name),
+                evr_fragility_score=fragility_score,
+                evr_gate_reasons=gate_reasons,
+                risk_monitor_alerts=rm_alerts,
+                is_st=is_st,
                 pe_ttm=pe_ttm,
                 pb=pb,
                 ps_ttm=ps_ttm,
@@ -829,7 +1142,7 @@ def build_ashare_market_snapshot(
                 report_period=_fmt_iso(cur_end),
                 rev_yoy_pct=_finite_float(fi.get("tr_yoy")),
                 dedt_profit=dedt,
-                dedt_yoy_pct=_finite_float(fi.get("dt_netprofit_yoy")),
+                dedt_yoy_pct=dedt_yoy,
                 q_dedt_yoy_pct=_finite_float(fi.get("q_dtprofit_yoy")),
                 contract_liab_yoy_pct=cl_yoy_pct,
                 contract_liab_to_rev=cl_to_rev,
@@ -852,9 +1165,11 @@ def build_ashare_market_snapshot(
             )
         )
 
+    evr_gate_not_evaluated_count = evr_gate_breakdown.get("NOT_EVALUATED", 0)
+    evr_gate_evaluated_count = len(candidates) - evr_gate_not_evaluated_count
     if evr_gate_not_evaluated_count > 0:
         warnings.append(
-            f"{evr_gate_not_evaluated_count}/{len(candidates)} 支标的尚未运行真实 EVR 财务取证与风险门禁，"
+            f"{evr_gate_not_evaluated_count}/{len(candidates)} 支标的尚未完成 EVR 财务取证/风险门禁评估，"
             "evr_gate 已标记为 NOT_EVALUATED（不再默认 PASS）。"
         )
     if incomplete_alignment_count > 0:
@@ -868,12 +1183,16 @@ def build_ashare_market_snapshot(
 
     meta = {
         "cache_version": _SNAPSHOT_CACHE_VERSION,
+        "evaluate_evr_gates": evaluate_evr_gates,
+        "forensics_preset": forensics_preset,
         "as_of": eff_as_of,
         "trade_date": latest_td,
         "periods_queried": periods[:8],
         "count": len(candidates),
         "evr_gate_evaluated_count": evr_gate_evaluated_count,
         "evr_gate_not_evaluated_count": evr_gate_not_evaluated_count,
+        "evr_gate_breakdown": dict(sorted(evr_gate_breakdown.items())),
+        "risk_monitor_triggered_count": risk_monitor_triggered_count,
         "incomplete_table_alignment_count": incomplete_alignment_count,
         "val_history_months": val_history_months,
         "px_52w_daily_sessions": px_52w_daily_sessions,
@@ -882,7 +1201,7 @@ def build_ashare_market_snapshot(
         "net_cash_debt_fields": list(_INTEREST_BEARING_DEBT_FIELDS),
         "warnings": warnings,
     }
-    if cdir and candidates and not norm_evr_gates:
+    if cdir and candidates and can_use_cache:
         from dataclasses import asdict
 
         snap_cache = cdir / f"ashare_candidates_{eff_as_of}.json"

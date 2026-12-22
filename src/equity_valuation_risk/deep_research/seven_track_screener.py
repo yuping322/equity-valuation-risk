@@ -91,6 +91,9 @@ class SevenTrackCandidateInput:
     industry: str = ""
     mv_yi: float | None = None
     evr_gate: str | None = "NOT_EVALUATED"
+    evr_fragility_score: float | None = None
+    evr_gate_reasons: tuple[str, ...] = ()
+    risk_monitor_alerts: tuple[str, ...] = ()
     is_st: bool = False
 
     # Valuation
@@ -716,6 +719,9 @@ def screen_seven_tracks(
             "price_position": price_pos_label,
             "price_position_detail": price_pos_detail,
             "evr_gate": gate_key,
+            "evr_fragility_score": _round_opt(_finite(cand.evr_fragility_score), 2),
+            "evr_gate_reasons": list(cand.evr_gate_reasons),
+            "risk_monitor_alerts": list(cand.risk_monitor_alerts),
             "ann_date": cand.ann_date,
             "report_period": cand.report_period,
             "n_tracks": n_tracks,
@@ -833,6 +839,7 @@ def format_seven_track_csv(result: dict[str, Any]) -> str:
         "rd_ratio_pct",
         "peg",
         "evr_gate",
+        "evr_fragility_score",
         "n_families",
         "report_period",
     ]
@@ -867,6 +874,7 @@ def format_seven_track_csv(result: dict[str, Any]) -> str:
             "" if row.get("rd_ratio_pct") is None else row["rd_ratio_pct"],
             "" if row.get("peg") is None else row["peg"],
             row.get("evr_gate", ""),
+            "" if row.get("evr_fragility_score") is None else row["evr_fragility_score"],
             "" if row.get("n_families") is None else row["n_families"],
             row.get("report_period") or "",
         ])

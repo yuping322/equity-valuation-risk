@@ -186,7 +186,10 @@ def test_build_ashare_market_snapshot_with_mocked_tushare_http(tmp_path: Path) -
     c = cands[0]
     assert c.ticker == "600519.SH"
     assert c.price == 1450.0
-    assert c.evr_gate == "NOT_EVALUATED"
+    # Real forensics + fundamental risk_monitor run automatically and pass healthy Moutai
+    assert c.evr_gate == "PASS"
+    assert c.evr_fragility_score is not None and c.evr_fragility_score < 40.0
+    assert c.risk_monitor_alerts == ()
     assert c.report_period == "2026-06-30"
     # Sparse 5-month sample must NOT be mislabeled as 52W daily range or 5Y percentile
     assert c.pos_52w is None
@@ -195,8 +198,9 @@ def test_build_ashare_market_snapshot_with_mocked_tushare_http(tmp_path: Path) -
     assert c.pe_pct_5y is None
     assert c.pb_pct_5y is None
     assert c.gross_margin_chg_pp == 0.5
-    assert meta["evr_gate_not_evaluated_count"] == 1
-    assert meta["evr_gate_evaluated_count"] == 0
+    assert meta["evr_gate_not_evaluated_count"] == 0
+    assert meta["evr_gate_evaluated_count"] == 1
+    assert meta["evr_gate_breakdown"] == {"PASS": 1}
 
 
 def test_weekly_screen_diff_cards_and_cli_smoke(tmp_path: Path) -> None:
@@ -318,7 +322,7 @@ def test_intraday_fallback_only_for_default_date(tmp_path):
         return {"code": 0, "data": {"fields": ["cal_date"], "items": rows}}
 
     tp = TushareProvider(token="dummy", post_json_fn=post)
-    cached = {"meta": {"cache_version": 2, "as_of": prior.isoformat()}, "candidates": [{"ticker": "600519.SH", "name": "test"}]}
+    cached = {"meta": {"cache_version": 3, "evaluate_evr_gates": True, "forensics_preset": "standard", "as_of": prior.isoformat()}, "candidates": [{"ticker": "600519.SH", "name": "test"}]}
     (tmp_path / f"ashare_candidates_{prior.isoformat()}.json").write_text(json.dumps(cached))
     cands, meta = build_ashare_market_snapshot(tushare_provider=tp, cache_dir=tmp_path)
     assert len(cands) == 1 and meta["as_of"] == prior.isoformat()
@@ -554,3 +558,125 @@ def test_weekly_screen_industry_cap_and_family_diversity(tmp_path: Path) -> None
     featured_inds = [r["industry"] for r in res2["featured_new"]]
     assert featured_inds.count("有色金属") == 2
     assert "化学原料" in featured_inds
+
+
+def test_market_snapshot_real_forensics_and_risk_monitor_gates(tmp_path: Path) -> None:
+    """Verify real forensics + risk_monitor automatically veto/reduce risky stocks and pass clean ones."""
+    def _mock_post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        api = payload["api_name"]
+        p = (payload.get("params") or {}).get("period")
+        if api == "trade_cal":
+            return {"code": 0, "data": {"fields": ["cal_date"], "items": [["20260828"]]}}
+        if api == "stock_basic":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "name", "industry", "list_date"],
+                    "items": [
+                        ["600519.SH", "贵州茅台", "白酒", "20010827"],
+                        ["000666.SZ", "造假高危股", "化工", "20100101"],
+                        ["000777.SZ", "*ST退市风险", "化工", "20100101"],
+                        ["000888.SZ", "高商誉业绩降", "传媒", "20120101"],
+                    ],
+                },
+            }
+        if api == "daily_basic":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "close", "pe_ttm", "pb", "ps_ttm", "dv_ttm", "total_mv"],
+                    "items": [
+                        ["600519.SH", 1500.0, 20.0, 6.0, 10.0, 3.5, 1.8e8],
+                        ["000666.SZ", 10.0, 12.0, 1.2, 1.0, 3.0, 1e6],
+                        ["000777.SZ", 3.0, 15.0, 1.1, 1.0, 0.0, 3e5],
+                        ["000888.SZ", 12.0, 18.0, 1.5, 1.2, 2.0, 8e5],
+                    ],
+                },
+            }
+        if api == "fina_indicator_vip" and p == "20260630":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "end_date", "update_flag", "profit_dedt", "dt_netprofit_yoy", "tr_yoy", "grossprofit_margin", "roic", "debt_to_assets", "ocfps", "q_dtprofit", "q_dtprofit_yoy"],
+                    "items": [
+                        ["600519.SH", "20260820", "20260630", "0", 4.5e10, 12.0, 14.0, 91.5, 16.0, 19.0, 30.0, 2e10, 11.0],
+                        ["000666.SZ", "20260820", "20260630", "0", 2e8, 5.0, 2.0, 25.0, 4.0, 82.0, -2.0, 1e8, 3.0],
+                        ["000777.SZ", "20260820", "20260630", "0", 1e7, 2.0, 2.0, 20.0, 5.0, 40.0, 0.5, 5e6, 2.0],
+                        ["000888.SZ", "20260820", "20260630", "0", 1e8, -25.0, -5.0, 35.0, 6.0, 35.0, 1.0, 4e7, -30.0],
+                    ],
+                },
+            }
+        if api == "income_vip" and p == "20260630":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "update_flag", "total_revenue", "revenue", "n_income_attr_p", "rd_exp", "int_exp", "int_inc"],
+                    "items": [
+                        ["600519.SH", "20260820", "20260820", "20260630", "0", 9e10, 9e10, 4.6e10, 2e8, 0.0, 2e9],
+                        ["000666.SZ", "20260820", "20260820", "20260630", "0", 2e9, 2e9, 3e8, 0.0, 3e8, 1e7],
+                        ["000777.SZ", "20260820", "20260820", "20260630", "0", 5e8, 5e8, 2e7, 0.0, 1e6, 1e6],
+                        ["000888.SZ", "20260820", "20260820", "20260630", "0", 1e9, 1e9, 1.2e8, 0.0, 5e6, 5e6],
+                    ],
+                },
+            }
+        if api == "balancesheet_vip" and p == "20260630":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "update_flag", "money_cap", "st_borr", "lt_borr", "non_cur_liab_due_1y", "bond_payable", "lease_liab", "st_bonds_payable", "accounts_receiv", "oth_receiv", "inventories", "contract_liab", "adv_receipts", "goodwill", "total_hldr_eqy_exc_min_int", "total_assets", "total_liab"],
+                    "items": [
+                        # 600519: fortress cash, zero debt
+                        ["600519.SH", "20260820", "20260820", "20260630", "0", 1.8e11, 0, 0, 0, 0, 0, 0, 1e8, 1e8, 4e10, 1.2e10, 0, 0, 2.5e11, 3.1e11, 6e10],
+                        # 000666: severe cash-debt paradox + high AR + high other_receiv + negative OCF vs positive NI
+                        ["000666.SZ", "20260820", "20260820", "20260630", "0", 4e9, 3.5e9, 1.5e9, 1e9, 0, 0, 0, 2.2e9, 1.8e9, 1e9, 0, 0, 1.2e9, 1.8e9, 1e10, 8.2e9],
+                        # 000777: clean balance sheet but *ST -> ST_001 VETO
+                        ["000777.SZ", "20260820", "20260820", "20260630", "0", 3e8, 0, 0, 0, 0, 0, 0, 5e7, 0, 5e7, 0, 0, 0, 6e8, 1e9, 4e8],
+                        # 000888: goodwill/equity = 55% + profit_growth_yoy = -25% -> GOODWILL_001 high -> REDUCE
+                        ["000888.SZ", "20260820", "20260820", "20260630", "0", 5e8, 0, 0, 0, 0, 0, 0, 5e7, 0, 5e7, 0, 0, 1.1e9, 2e9, 3e9, 1e9],
+                    ],
+                },
+            }
+        if api == "cashflow_vip" and p == "20260630":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "update_flag", "n_cashflow_act"],
+                    "items": [
+                        ["600519.SH", "20260820", "20260820", "20260630", "0", 5e10],
+                        ["000666.SZ", "20260820", "20260820", "20260630", "0", -6e8],
+                        ["000777.SZ", "20260820", "20260820", "20260630", "0", 3e7],
+                        ["000888.SZ", "20260820", "20260820", "20260630", "0", 1.5e8],
+                    ],
+                },
+            }
+        return {"code": 0, "data": {"fields": [], "items": []}}
+
+    tp = TushareProvider(token="dummy", post_json_fn=_mock_post)
+    cands, meta = build_ashare_market_snapshot(
+        "2026-08-29",
+        tushare_provider=tp,
+        cache_dir=tmp_path / "gate_cache",
+        fetch_val_history=False,
+        fetch_daily_52w=False,
+    )
+    by_tk = {c.ticker: c for c in cands}
+    assert by_tk["600519.SH"].evr_gate == "PASS"
+    assert by_tk["000666.SZ"].evr_gate == "VETO"
+    assert by_tk["000666.SZ"].evr_fragility_score is not None and by_tk["000666.SZ"].evr_fragility_score >= 70.0
+    assert by_tk["000777.SZ"].evr_gate == "VETO"
+    assert any("ST_001" in a for a in by_tk["000777.SZ"].risk_monitor_alerts)
+    assert by_tk["000888.SZ"].evr_gate in {"REDUCE", "VETO"}
+    assert any("GOODWILL_001" in a for a in by_tk["000888.SZ"].risk_monitor_alerts)
+    assert meta["risk_monitor_triggered_count"] >= 2
+
+    # Disabling evaluate_evr_gates must mark all stocks NOT_EVALUATED (never default PASS)
+    cands_off, meta_off = build_ashare_market_snapshot(
+        "2026-08-29",
+        tushare_provider=tp,
+        cache_dir=tmp_path / "gate_cache_off",
+        fetch_val_history=False,
+        fetch_daily_52w=False,
+        evaluate_evr_gates=False,
+    )
+    assert all(c.evr_gate == "NOT_EVALUATED" for c in cands_off)
+    assert meta_off["evr_gate_not_evaluated_count"] == 4

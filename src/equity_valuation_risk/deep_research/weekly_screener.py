@@ -437,9 +437,7 @@ def run_weekly_screen(
     def _can_take_featured(row: dict[str, Any]) -> bool:
         if len(featured_new) >= max_total_new or str(row["ticker"]) in seen_featured:
             return False
-        if ind_cap is not None and featured_ind_counts[_ind_key(row)] >= ind_cap:
-            return False
-        return True
+        return not (ind_cap is not None and featured_ind_counts[_ind_key(row)] >= ind_cap)
 
     def _take_featured(row: dict[str, Any]) -> None:
         featured_new.append(row)

@@ -353,6 +353,17 @@ def _dispatch_screen(args: list[str]) -> int:
     parser.add_argument("--include-financial", action="store_true", help="Include banking/insurance/brokerage stocks.")
     parser.add_argument("--no-val-history", action="store_true", help="Skip 5Y valuation percentile sampling.")
     parser.add_argument(
+        "--forensics-preset",
+        choices=["standard", "strict_smallcap"],
+        default="standard",
+        help="Forensics gate preset used during automatic EVR gate evaluation.",
+    )
+    parser.add_argument(
+        "--no-evr-gate",
+        action="store_true",
+        help="Skip automatic financial forensics & risk_monitor gate evaluation (marks evr_gate=NOT_EVALUATED).",
+    )
+    parser.add_argument(
         "--allow-unevaluated-evr",
         action="store_true",
         help="Allow preliminary screening when EVR gates are NOT_EVALUATED (clearly flagged in report).",
@@ -373,13 +384,23 @@ def _dispatch_screen(args: list[str]) -> int:
     if ns.input:
         raw = _load_json(ns.input)
         items = raw if isinstance(raw, list) else (raw.get("candidates") or [])
-        cands = [SevenTrackCandidateInput(**row) for row in items if isinstance(row, dict)]
+        cands = []
+        for row in items:
+            if not isinstance(row, dict):
+                continue
+            cleaned = dict(row)
+            for tf in ("evr_gate_reasons", "risk_monitor_alerts"):
+                if isinstance(cleaned.get(tf), list):
+                    cleaned[tf] = tuple(str(x) for x in cleaned[tf])
+            cands.append(SevenTrackCandidateInput(**cleaned))
     else:
         cands, meta = build_ashare_market_snapshot(
             as_of=ns.as_of,
             cache_dir=ns.cache_dir or (Path(ns.snapshot_dir or ns.out_dir) / "cache"),
             exclude_financial=not ns.include_financial,
             fetch_val_history=not ns.no_val_history,
+            evaluate_evr_gates=not ns.no_evr_gate,
+            forensics_preset=ns.forensics_preset,
         )
         warnings.extend(str(w) for w in (meta.get("warnings") or []))
 
