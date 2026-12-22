@@ -277,3 +277,37 @@ def test_weekly_screen_diff_cards_and_cli_smoke(tmp_path: Path) -> None:
     )
     parsed = json.loads(proc.stdout)
     assert parsed["schema_version"] == "evr.weekly_research_pack.v1"
+
+
+def test_weekly_skip_empty_legacy_snapshot_and_reject_empty_online_inputs(tmp_path, monkeypatch):
+    from equity_valuation_risk.cli import _dispatch_screen
+    from equity_valuation_risk.deep_research.weekly_screener import _load_previous_weekly_snapshot
+    from equity_valuation_risk.providers import market_snapshot
+
+    good = '{"summary":{"evaluated_candidates":5},"all_matched":[]}'
+    (tmp_path / "snapshot_2026-12-21.json").write_text(good)
+    (tmp_path / "snapshot_2026-12-22.json").write_text('{"summary":{"evaluated_candidates":0}}')
+    latest = tmp_path / "latest_snapshot.json"
+    latest.write_text(good)
+    assert _load_previous_weekly_snapshot(tmp_path, "2026-12-26")[0] == "2026-12-21"
+    monkeypatch.setattr(market_snapshot, "build_ashare_market_snapshot", lambda **kw: ([], {}))
+    assert _dispatch_screen(["weekly", "--out-dir", str(tmp_path)]) != 0
+    assert latest.read_text() == good
+
+
+def test_intraday_fallback_only_for_default_date(tmp_path):
+    import datetime as dt
+    today = dt.date.today()
+    prior = today - dt.timedelta(days=1)
+    def post(url, payload):
+        rows = [[prior.strftime("%Y%m%d")], [today.strftime("%Y%m%d")]] if payload["api_name"] == "trade_cal" else []
+        return {"code": 0, "data": {"fields": ["cal_date"], "items": rows}}
+
+    tp = TushareProvider(token="dummy", post_json_fn=post)
+    cached = {"meta": {"as_of": prior.isoformat()}, "candidates": [{"ticker": "600519.SH", "name": "test"}]}
+    (tmp_path / f"ashare_candidates_{prior.isoformat()}.json").write_text(json.dumps(cached))
+    cands, meta = build_ashare_market_snapshot(tushare_provider=tp, cache_dir=tmp_path)
+    assert len(cands) == 1 and meta["as_of"] == prior.isoformat()
+    assert meta["warnings"]
+    cands, meta = build_ashare_market_snapshot(today.isoformat(), tushare_provider=tp, cache_dir=tmp_path)
+    assert not cands and meta["as_of"] == today.isoformat()

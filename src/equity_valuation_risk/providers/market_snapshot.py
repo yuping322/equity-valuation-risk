@@ -161,6 +161,8 @@ def _load_or_update_val_history(
         except Exception as exc:
             warnings.append(f"daily_basic history({td}) skipped: {exc}")
             continue
+        if not rows:
+            continue
         existing_dates.add(td)
         fetched_any = True
         for r in rows:
@@ -269,6 +271,19 @@ def build_ashare_market_snapshot(
         fields="ts_code,close,pe_ttm,pb,ps_ttm,dv_ttm,total_mv",
         ttl_seconds=14400,
     )
+    # An automatic intraday run may precede publication of today's daily_basic.
+    # Rebuild the whole snapshot at the prior cutoff, never mix two sessions.
+    if not db_rows and as_of is None and latest_td == cutoff_ymd and len(open_days) >= 2:
+        previous = dt.date.fromisoformat(open_days[-2]).isoformat()
+        cands, meta = build_ashare_market_snapshot(
+            previous, tushare_provider=tp, cache_dir=cache_dir,
+            exclude_financial=exclude_financial, fetch_val_history=fetch_val_history,
+        )
+        meta["warnings"] = [*meta.get("warnings", []), f"{eff_as_of} 日行情尚不可用，采用 {previous} 快照。"]
+        return cands, meta
+    if not db_rows:
+        warnings.append(f"daily_basic({latest_td}) 无数据")
+        return [], {"as_of": eff_as_of, "trade_date": latest_td, "count": 0, "warnings": warnings}
     db_map: dict[str, dict[str, Any]] = {}
     for r in db_rows:
         ts_code = str(r.get("ts_code") or "").strip().upper()

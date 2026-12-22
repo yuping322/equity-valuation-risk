@@ -354,11 +354,24 @@ def _fetch_tushare_disclosures(
 
     px_map = _fetch_price_context_map(tp, latest_td)
 
+    start_day = dt.date.fromisoformat(start_c)
+    days = [
+        (start_day + dt.timedelta(days=i)).strftime("%Y%m%d")
+        for i in range((dt.date.fromisoformat(end_c) - start_day).days + 1)
+    ]
+
+    def by_announcement_day(api: str, fields: str) -> list[dict[str, Any]]:
+        result = []
+        for day in days:
+            for row in tp.query_table(api, {"ann_date": day}, fields=fields):
+                if _fmt_ymd_iso(row.get("ann_date")).replace("-", "") == day:
+                    result.append(row)
+        return result
+
     # 1. Preannouncements (forecast)
     try:
-        fc_rows = tp.query_table(
+        fc_rows = by_announcement_day(
             "forecast",
-            {"start_date": start_c, "end_date": end_c},
             fields="ts_code,ann_date,end_date,type,p_change_min,p_change_max,net_profit_min,net_profit_max,last_parent_net,summary",
         )
         for r in fc_rows:
@@ -454,12 +467,12 @@ def _fetch_tushare_disclosures(
     try:
         fi_rows: list[dict[str, Any]] = []
         try:
-            fi_rows = tp.query_table(
+            fi_rows = by_announcement_day(
                 "fina_indicator_vip",
-                {"ann_date": end_c},
                 fields="ts_code,ann_date,end_date,eps,roe,grossprofit_margin,profit_dedt,tr_yoy,dt_netprofit_yoy,ocfps",
             )
-        except Exception:
+        except Exception as exc:
+            warnings.append(f"tushare:fina_indicator_vip unavailable, limited fallback: {exc}")
             for sym in focus_syms[:40]:
                 fi_rows.extend(
                     tp.query_table(

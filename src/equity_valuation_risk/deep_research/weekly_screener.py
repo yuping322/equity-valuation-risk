@@ -116,7 +116,7 @@ def _load_previous_weekly_snapshot(snapshot_dir: Path, as_of: str) -> tuple[str 
     for fp in reversed(prev_files):
         try:
             data = json.loads(fp.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
+            if isinstance(data, dict) and (data.get("summary") or {}).get("evaluated_candidates") != 0:
                 return str(data.get("as_of") or fp.stem.replace("snapshot_", "")), data
         except (OSError, ValueError, json.JSONDecodeError):
             continue

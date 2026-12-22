@@ -372,6 +372,11 @@ def _dispatch_screen(args: list[str]) -> int:
         )
         warnings.extend(str(w) for w in (meta.get("warnings") or []))
 
+        if not cands:
+            print("全市场可评估样本为空，保留上次快照。", *warnings, file=sys.stderr)
+            return 1
+        ns.as_of = meta["as_of"]
+
     res = run_weekly_screen(
         cands,
         out_dir=ns.out_dir,

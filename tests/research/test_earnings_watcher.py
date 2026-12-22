@@ -220,3 +220,29 @@ def test_evr_watch_earnings_cli_smoke(tmp_path: Path) -> None:
     data = json.loads(proc.stdout)
     assert data["schema_version"] == "evr.earnings_watcher.v1"
     assert data["new_events_count"] == 0
+
+
+def test_announcement_window_includes_previous_day_and_filters_response(tmp_path):
+    from equity_valuation_risk.providers.tushare_provider import TushareProvider
+
+    calls = []
+    def post(url, payload):
+        api = payload["api_name"]
+        rows = []
+        if api in ("forecast", "fina_indicator_vip"):
+            calls.append((api, payload["params"]))
+            rows = [["600519.SH", "20261221", "20260930"], ["600519.SH", "20261220", "20260930"]]
+        return {"code": 0, "data": {"fields": ["ts_code", "ann_date", "end_date"], "items": rows}}
+
+    watch = tmp_path / "watch.json"
+    watch.write_text('{"symbols": ["600519.SH"]}')
+    result = run_earnings_watch(
+        stage="fast", as_of="2026-12-22", lookback_days=2, state_dir=tmp_path / "state",
+        out_dir=tmp_path / "out", watchlist_path=watch, use_eastmoney_fallback=False,
+        tushare_provider=TushareProvider(token="dummy", post_json_fn=post),
+    )
+    assert calls == [(api, {"ann_date": day}) for api in ("forecast", "fina_indicator_vip")
+                     for day in ("20261221", "20261222")]
+    assert not result["warnings"]
+    assert result["new_events_count"] == 2
+    assert result["skipped_duplicates"] == 0

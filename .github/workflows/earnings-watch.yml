@@ -97,6 +97,14 @@ jobs:
           fi
           evr "${ARGS[@]}" > /tmp/earnings_flash.md
           cat /tmp/earnings_flash.md >> "$GITHUB_STEP_SUMMARY"
+          python - <<'PYTHON'
+          import json
+          from pathlib import Path
+          report, = Path("reports/earnings").glob("earnings_flash_*.json")
+          warnings = json.loads(report.read_text())["warnings"]
+          if any(w.startswith(("tushare:", "TUSHARE_TOKEN")) for w in warnings):
+              raise SystemExit("Incomplete Tushare coverage. Check the earnings report.")
+          PYTHON
 
       - name: Upload earnings flash & official summaries
         if: always()
