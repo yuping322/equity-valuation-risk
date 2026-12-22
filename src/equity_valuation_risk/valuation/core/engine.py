@@ -22,6 +22,12 @@ from typing import Any, Dict, List, Optional, Tuple
 _CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
 
 
+def _neg_clean(value: Any) -> float:
+    """Negate a balance-sheet deduction without producing IEEE-754 negative zero (-0.0)."""
+    v = -safe_float(value)
+    return 0.0 if abs(v) < 1e-12 else v
+
+
 def _is_st_company(meta: Optional[Dict[str, Any]], market: Optional[Dict[str, Any]] = None) -> bool:
     """Detect A-share ST/*ST risk warning names without false-matching English names like Starbucks."""
     listing_mkt = ""
@@ -1522,9 +1528,9 @@ def main() -> int:
         "Enterprise Value": dcf.get("enterprise_value"),
         "Cash": safe_float(model_balance_sheet.get("cash")),
         "Non-operating Assets": safe_float(model_balance_sheet.get("non_operating_assets")),
-        "Debt": -safe_float(model_balance_sheet.get("debt")),
-        "Preferred": -safe_float(model_balance_sheet.get("preferred")),
-        "Minority Interest": -safe_float(model_balance_sheet.get("minority_interest")),
+        "Debt": _neg_clean(model_balance_sheet.get("debt")),
+        "Preferred": _neg_clean(model_balance_sheet.get("preferred")),
+        "Minority Interest": _neg_clean(model_balance_sheet.get("minority_interest")),
         "Equity Value": dcf.get("equity_value"),
         "Basic Shares": basic_shares,
         "Diluted Shares": diluted_shares,
@@ -1760,12 +1766,17 @@ def _apply_final_qc_guards(
     qc_status = determine_qc_status(issues)
     # Invariant: FAIL QC can NEVER claim valuation_aligned=True
     if qc_status == "FAIL" and isinstance(market_outputs, dict):
+        market_outputs["actionable"] = False
+        market_outputs["prudent_target_price"] = None
+        market_outputs["prudent_upside"] = None
         market_outputs["valuation_aligned"] = False
         _reason = str(market_outputs.get("valuation_aligned_reason") or "")
         if not _reason or "agree" in _reason.lower():
             market_outputs["valuation_aligned_reason"] = (
                 "Valuation failed QC checks; target price is not actionable."
             )
+    elif isinstance(market_outputs, dict):
+        market_outputs.setdefault("actionable", True)
     return qc_status
 
 def run_valuation(
@@ -1988,6 +1999,31 @@ def run_valuation(
                         f"Single-multiple Comps ({comps_items_list[0].get('multiple')}) floored at 0.5x DCF equity "
                         f"({fmt_number(effective_comps_equity)} vs raw {fmt_number(raw_comps_pos)})."
                     )
+            elif len(comps_items_list) >= 2 and any(
+                (_v := _opt_finite_float(_it.get("equity_median"))) is not None and _v > 2.5 * dcf_eq_pos
+                for _it in comps_items_list
+            ):
+                capped_vals: List[float] = []
+                outlier_names: List[str] = []
+                cap_bound = 2.0 * dcf_eq_pos
+                for _it in comps_items_list:
+                    _eq_f = _opt_finite_float(_it.get("equity_median"))
+                    if _eq_f is None:
+                        continue
+                    if _eq_f > 2.5 * dcf_eq_pos:
+                        capped_vals.append(cap_bound)
+                        outlier_names.append(str(_it.get("multiple") or "multiple").upper())
+                    elif _eq_f > 0.0:
+                        capped_vals.append(_eq_f)
+                if outlier_names and capped_vals:
+                    effective_comps_equity = sum(capped_vals) / len(capped_vals)
+                    if isinstance(comps_output.get("summary"), dict):
+                        comps_output["summary"]["effective_equity_median"] = effective_comps_equity
+                        comps_output["summary"]["outlier_multiple_capped"] = True
+                    issues.add_warning(
+                        f"COMPS_OUTLIER_CAPPED: Comps multiple(s) {', '.join(outlier_names)} exceeded 2.5x DCF equity; "
+                        f"capped outlier(s) at 2.0x DCF ({fmt_number(effective_comps_equity)} vs raw {fmt_number(raw_comps_pos)})."
+                    )
         model_weights = normalize_weights(
             data.get("model_weights", {}),
             {"dcf": dcf_equity_raw, "comps": effective_comps_equity, "industry": industry_equity},
@@ -2203,9 +2239,9 @@ def run_valuation(
         "Enterprise Value": dcf.get("enterprise_value"),
         "Cash": safe_float(model_balance_sheet.get("cash")),
         "Non-operating Assets": safe_float(model_balance_sheet.get("non_operating_assets")),
-        "Debt": -safe_float(model_balance_sheet.get("debt")),
-        "Preferred": -safe_float(model_balance_sheet.get("preferred")),
-        "Minority Interest": -safe_float(model_balance_sheet.get("minority_interest")),
+        "Debt": _neg_clean(model_balance_sheet.get("debt")),
+        "Preferred": _neg_clean(model_balance_sheet.get("preferred")),
+        "Minority Interest": _neg_clean(model_balance_sheet.get("minority_interest")),
         "Equity Value": dcf_equity_raw,
         "Basic Shares": basic_shares,
         "Diluted Shares": diluted_shares,
@@ -2266,7 +2302,12 @@ def run_valuation(
                 f"Blended target implies {upside_val * 100:+.1f}% downside while Reverse DCF implied CAGR is below -35% range."
             )
     elif implied_cagr is None and implied_cagr_status not in ("ABOVE_RANGE", "BELOW_RANGE"):
-        implied_wacc_val = _opt_finite_float(reverse_dcf.get("implied_wacc")) if isinstance(reverse_dcf, dict) else None
+        _iw_status = reverse_dcf.get("implied_wacc_status") if isinstance(reverse_dcf, dict) else None
+        implied_wacc_val = (
+            _opt_finite_float(reverse_dcf.get("implied_wacc"))
+            if (isinstance(reverse_dcf, dict) and _iw_status in (None, "OK"))
+            else None
+        )
         base_wacc_val = _opt_finite_float(reverse_dcf.get("base_wacc")) if isinstance(reverse_dcf, dict) else None
         if (
             implied_wacc_val is not None
@@ -2434,8 +2475,12 @@ def run_valuation(
                 if _hr_rev > 0 and _hr_op > 0:
                     _hist_margins.append(_hr_op / _hr_rev)
         _cur_rev_mc = safe_float(financials.get("revenue"))
-        _cur_op_mc = safe_float(financials.get("ebit") or financials.get("operating_profit") or financials.get("net_income"))
-        _cur_m_mc = (_cur_op_mc / _cur_rev_mc) if (_cur_rev_mc > 0 and _cur_op_mc > 0) else None
+        _cur_op_mc = _opt_finite_float(financials.get("ebit"))
+        if _cur_op_mc is None:
+            _cur_op_mc = _opt_finite_float(financials.get("operating_profit"))
+        if _cur_op_mc is None:
+            _cur_op_mc = _opt_finite_float(financials.get("net_income"))
+        _cur_m_mc = (_cur_op_mc / _cur_rev_mc) if (_cur_rev_mc > 0 and _cur_op_mc is not None) else None
         mid_cycle_guardrail = compute_mid_cycle_normalized_target(
             raw_target_price=market_outputs.get("raw_target_price") or market_outputs.get("target_price"),
             current_margin=_cur_m_mc,
@@ -2447,6 +2492,24 @@ def run_valuation(
                 f"{mid_cycle_guardrail['peak_ratio']:.2f}x 5Y median ({mid_cycle_guardrail['median_margin']:.1%}); "
                 f"mid-cycle normalized target price is {mid_cycle_guardrail['mid_cycle_target_price']:.2f}."
             )
+        elif mid_cycle_guardrail.get("trough_or_loss_warning"):
+            issues.add_warning(
+                f"CYCLICAL_TROUGH_OR_LOSS_WARNING: Cyclical current margin ({mid_cycle_guardrail['current_margin']:.1%}) is "
+                f"negative vs 5Y median ({mid_cycle_guardrail['median_margin']:.1%}); DCF may understate/distort mid-cycle earnings."
+            )
+    _ind_lower = str(meta.get("industry") or "").lower()
+    if (
+        (
+            "real estate investment trusts" in _ind_lower
+            or "房产基金" in _ind_lower
+            or re.search(r"\breits?\b", _ind_lower) is not None
+        )
+        and valuation_route.primary_model == "owner_earnings_dcf"
+    ):
+        issues.add_warning(
+            "REIT_FFO_MODEL_RECOMMENDED: Subject is a REIT routed to standard FCFF DCF; "
+            "non-cash real-estate depreciation may understate intrinsic value — cross-check with P/FFO, AFFO yield, and NAV."
+        )
     qc_status = _apply_final_qc_guards(
         issues=issues,
         basis=basis,

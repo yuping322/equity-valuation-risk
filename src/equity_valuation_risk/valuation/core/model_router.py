@@ -166,6 +166,8 @@ CYCLICAL_COMMODITY_KEYWORDS: tuple[str, ...] = (
     "airline",
     "airlines",
     "air transport",
+    "air freight",
+    "aviation",
     "工程机械",
     "construction machinery",
     "heavy machinery",
@@ -646,24 +648,38 @@ def compute_mid_cycle_normalized_target(
     """Compute mid-cycle normalized target price when cyclical current margin exceeds 5Y median."""
     raw_tp_f = _safe_float(raw_target_price)
     cur_m_f = _safe_float(current_margin)
-    if raw_tp_f is None or not math.isfinite(raw_tp_f) or raw_tp_f <= 0:
-        return {
-            "applicable": False,
-            "peak_cycle_warning": False,
-            "median_margin": None,
-            "current_margin": cur_m_f,
-            "peak_ratio": None,
-            "mid_cycle_target_price": None,
-        }
     valid_m = [
         val
         for x in (hist_margins or [])
         if (val := _safe_float(x)) is not None and math.isfinite(val) and val > 0
     ]
-    if len(valid_m) < 3 or cur_m_f is None or not math.isfinite(cur_m_f) or cur_m_f <= 0:
+    has_pos_tp = raw_tp_f is not None and math.isfinite(raw_tp_f) and raw_tp_f > 0
+    if len(valid_m) >= 3 and cur_m_f is not None and math.isfinite(cur_m_f) and cur_m_f <= 0:
+        med_m = float(statistics.median(valid_m))
+        return {
+            "applicable": True,
+            "peak_cycle_warning": False,
+            "trough_or_loss_warning": True,
+            "median_margin": round(med_m, 4),
+            "current_margin": round(cur_m_f, 4),
+            "peak_ratio": round(cur_m_f / med_m, 2) if med_m > 0 else None,
+            "mid_cycle_target_price": round(raw_tp_f, 2) if has_pos_tp and raw_tp_f is not None else None,
+        }
+    if not has_pos_tp or raw_tp_f is None:
         return {
             "applicable": False,
             "peak_cycle_warning": False,
+            "trough_or_loss_warning": False,
+            "median_margin": round(statistics.median(valid_m), 4) if valid_m else None,
+            "current_margin": cur_m_f,
+            "peak_ratio": None,
+            "mid_cycle_target_price": None,
+        }
+    if len(valid_m) < 3 or cur_m_f is None or not math.isfinite(cur_m_f):
+        return {
+            "applicable": False,
+            "peak_cycle_warning": False,
+            "trough_or_loss_warning": False,
             "median_margin": round(statistics.median(valid_m), 4) if valid_m else None,
             "current_margin": round(cur_m_f, 4) if cur_m_f is not None else None,
             "peak_ratio": None,
@@ -676,6 +692,7 @@ def compute_mid_cycle_normalized_target(
     return {
         "applicable": True,
         "peak_cycle_warning": is_peak,
+        "trough_or_loss_warning": False,
         "median_margin": round(med_m, 4),
         "current_margin": round(cur_m_f, 4),
         "peak_ratio": round(ratio, 2),

@@ -21,6 +21,11 @@ RF_ANNUAL = 0.02
 STAMP_CUTOFF = "20230828"
 FIN_EXCL_INDUSTRIES = {"银行", "保险", "证券", "多元金融"}
 
+DEEP_CYCLICAL_INDUSTRIES = {
+    "煤炭开采", "普钢", "特种钢", "化工原料", "农药化肥", "铝", "铜", "小金属",
+    "水运", "水泥", "石油开采", "造纸", "染料涂料", "铅锌", "橡胶",
+}
+
 TIER_SLIP_COMM_1SIDE = {
     "大盘(>=100亿)": 0.0007,
     "中盘(30-100亿)": 0.0013,
@@ -91,16 +96,29 @@ def get_pit_name(name_map: dict[str, list[tuple[str, str, str]]], ts_code: str, 
     return ""
 
 
+def _norm_ymd(series: pd.Series) -> pd.Series:
+    return (
+        series.astype(str)
+        .str.strip()
+        .str.replace("-", "", regex=False)
+        .str.replace(r"\.0$", "", regex=True)
+        .str.slice(0, 8)
+    )
+
+
 def pick_as_first_reported(df: pd.DataFrame, dt_col: str, cutoff_day: str) -> pd.DataFrame:
     """Strictly select filings announced on or before `cutoff_day`, preferring `update_flag == "0"` (original)."""
     if len(df) == 0:
         return df.copy()
-    sub = df[df[dt_col].notna() & (df[dt_col].astype(str) <= str(cutoff_day))].copy()
+    cut = str(cutoff_day).strip().replace("-", "")[:8]
+    dt_norm = _norm_ymd(df[dt_col])
+    sub = df[df[dt_col].notna() & dt_norm.str.len().eq(8) & (dt_norm <= cut)].copy()
     if len(sub) == 0:
         return sub
+    sub["_dt_norm"] = _norm_ymd(sub[dt_col])
     sub["_uf_rank"] = np.where(sub["update_flag"].astype(str) == "0", 0, 1)
-    sub = sub.sort_values(["ts_code", "_uf_rank", dt_col]).drop_duplicates(subset=["ts_code"], keep="first")
-    return sub.drop(columns=["_uf_rank"])
+    sub = sub.sort_values(["ts_code", "_uf_rank", "_dt_norm"]).drop_duplicates(subset=["ts_code"], keep="first")
+    return sub.drop(columns=["_uf_rank", "_dt_norm"])
 
 
 def classify_l3_funnel(df: pd.DataFrame) -> pd.DataFrame:
@@ -120,18 +138,129 @@ def classify_l3_funnel(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def apply_v3_dual_guardrails(
+    df: pd.DataFrame,
+    require_2y_stable: bool = True,
+    require_cyc_guard: bool = True,
+) -> pd.DataFrame:
+    """Apply V3 Dual Guardrails (verified on 8Y OOS + IS strict PIT):
+    1. 2-Year Consecutive Stability: finite `prev_roe_ann >= 8.0` and finite `prev_ocfps > 0`
+       (if `pass_2y_stable` already exists, preserves it coerced with NaN->False; if prior-year
+       cols are absent, defaults to True).
+    2. Deep-Cyclical Valuation Guardrail: 15 deep-cyclical industries require finite
+       `0.0 < pb <= 2.0` and finite `pe_ttm >= 6.0` to avoid peak-cycle traps / insolvent equity.
+    """
+    out = df.copy()
+    if "pass_2y_stable" not in out.columns:
+        if "prev_roe_ann" in out.columns and "prev_ocfps" in out.columns:
+            roe_num = pd.to_numeric(out["prev_roe_ann"], errors="coerce")
+            ocf_num = pd.to_numeric(out["prev_ocfps"], errors="coerce")
+            out["pass_2y_stable"] = (
+                np.isfinite(roe_num) & (roe_num >= 8.0)
+                & np.isfinite(ocf_num) & (ocf_num > 0.0)
+            ).fillna(False).astype(bool)
+        else:
+            out["pass_2y_stable"] = True
+    else:
+        out["pass_2y_stable"] = out["pass_2y_stable"].fillna(False).astype(bool)
+
+    if "industry" in out.columns:
+        is_cyc = out["industry"].astype(str).str.strip().isin(DEEP_CYCLICAL_INDUSTRIES)
+        if "pb" in out.columns and "pe_ttm" in out.columns:
+            pb_num = pd.to_numeric(out["pb"], errors="coerce")
+            pe_num = pd.to_numeric(out["pe_ttm"], errors="coerce")
+            cyc_ok = (
+                np.isfinite(pb_num) & (pb_num > 0.0) & (pb_num <= 2.0)
+                & np.isfinite(pe_num) & (pe_num >= 6.0)
+            ).fillna(False)
+            out["pass_cyc_guard"] = np.where(is_cyc, cyc_ok, True).astype(bool)
+        else:
+            out["pass_cyc_guard"] = (~is_cyc).astype(bool)
+    else:
+        out["pass_cyc_guard"] = True
+
+    mask = pd.Series(True, index=out.index, dtype=bool)
+    if require_2y_stable:
+        mask &= out["pass_2y_stable"].fillna(False).astype(bool)
+    if require_cyc_guard:
+        mask &= out["pass_cyc_guard"].fillna(False).astype(bool)
+    out["pass_v3_guard"] = mask.fillna(False).astype(bool)
+    return out
+
+
+def enrich_panel_v3_pit(
+    panel: pd.DataFrame,
+    fi_all: pd.DataFrame,
+    prev_period_map: dict[str, str] | None = None,
+) -> pd.DataFrame:
+    """Enrich multi-period or single-period PIT panel with strict PIT prior-year ROE/OCF & V3 guardrails."""
+    if len(panel) == 0:
+        return apply_v3_dual_guardrails(panel)
+
+    fi_by_p: dict[str, pd.DataFrame] = {}
+    if fi_all is not None and len(fi_all) > 0 and "end_date" in fi_all.columns:
+        fi_work = fi_all.copy()
+        fi_work["_end_norm"] = _norm_ymd(fi_work["end_date"])
+        fi_by_p = {str(p): g for p, g in fi_work.groupby("_end_norm")}
+
+    work = panel.copy()
+    work["_t0_norm"] = _norm_ymd(work["t0_day"])
+    work["_rp_norm"] = _norm_ymd(work["report_period"])
+    drop_cols = ("prev_roe", "prev_ocfps", "prev_roe_ann", "pass_2y_stable", "pass_cyc_guard", "pass_v3_guard")
+
+    parts = []
+    for (t0_d, rep_p), g in work.groupby(["_t0_norm", "_rp_norm"], sort=True):
+        rep_p_s = str(rep_p)
+        if prev_period_map and rep_p_s in prev_period_map:
+            prev_p = str(prev_period_map[rep_p_s]).replace("-", "")[:8]
+        elif len(rep_p_s) >= 8 and rep_p_s[:4].isdigit():
+            prev_p = f"{int(rep_p_s[:4]) - 1}{rep_p_s[4:8]}"
+        else:
+            prev_p = ""
+        q_month = rep_p_s[4:6] if len(rep_p_s) >= 6 else "12"
+        ann_mult = {"03": 4.0, "06": 2.0, "09": 4.0 / 3.0, "12": 1.0}.get(q_month, 1.0)
+
+        g2 = g.drop(columns=[c for c in drop_cols if c in g.columns] + ["_t0_norm", "_rp_norm"]).copy()
+        if prev_p and prev_p in fi_by_p:
+            fi_prev = pick_as_first_reported(fi_by_p[prev_p], "ann_date", str(t0_d))
+            fi_prev = fi_prev[["ts_code", "roe", "ocfps"]].rename(columns={"roe": "prev_roe", "ocfps": "prev_ocfps"})
+            g2 = g2.merge(fi_prev, on="ts_code", how="left")
+            roe_num = pd.to_numeric(g2["prev_roe"], errors="coerce")
+            ocf_num = pd.to_numeric(g2["prev_ocfps"], errors="coerce")
+            g2["prev_roe_ann"] = roe_num * ann_mult
+            g2["prev_ocfps"] = ocf_num
+            g2["pass_2y_stable"] = (
+                np.isfinite(g2["prev_roe_ann"]) & (g2["prev_roe_ann"] >= 8.0)
+                & np.isfinite(ocf_num) & (ocf_num > 0.0)
+            ).fillna(False).astype(bool)
+        else:
+            g2["prev_roe_ann"] = np.nan
+            g2["prev_ocfps"] = np.nan
+            g2["pass_2y_stable"] = True
+
+        g2 = apply_v3_dual_guardrails(g2, require_2y_stable=True, require_cyc_guard=True)
+        parts.append(g2)
+    return pd.concat(parts, ignore_index=True)
+
+
 def select_retention_median(
     df_l3: pd.DataFrame,
     prev_syms: list[str],
     target_n: int = 50,
     max_per_ind: int = 3,
     min_mcap: float = 0.0,
+    use_v3_guard: bool = False,
 ) -> pd.DataFrame:
     """R1/R4 Production Selector:
-    1. Retain prior holdings that remain in `L3_True_BUY` (cuts turnover ~32%).
-    2. Fill vacated slots using non-extreme median sweet spot of (PE, ROE, PB) with industry cap.
+    1. Optionally enforce V3 Dual Guardrails (`pass_v3_guard == True`).
+    2. Retain prior holdings that remain eligible (cuts turnover ~32%-38%).
+    3. Fill vacated slots using non-extreme median sweet spot of (PE, ROE, PB) with industry cap.
     """
     cand = df_l3.copy()
+    if use_v3_guard:
+        if "pass_v3_guard" not in cand.columns:
+            cand = apply_v3_dual_guardrails(cand)
+        cand = cand[cand["pass_v3_guard"].fillna(False).astype(bool)].copy()
     if min_mcap > 0:
         cand = cand[cand["mcap_yi"] >= min_mcap].copy()
     if len(cand) == 0:

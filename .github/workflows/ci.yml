@@ -40,8 +40,14 @@ jobs:
           evr forensics --help
           evr earnings --help
 
-      - name: Gate 2 - Repository isolation static audit
-        run: pytest -v tests/common/test_repo_isolation.py
+      - name: Gate 2 - Repository isolation & systemic invariant audit
+        run: pytest -v tests/common/test_repo_isolation.py tests/common/test_systemic_invariants.py
+
+      - name: Gate 2b - Static lint (ruff extended rules)
+        run: ruff check --select F,B,PLE,E7,E9,PIE,RUF006,RUF012,RUF013,PLW2901 src/
+
+      - name: Gate 2c - Full-tree static type check (mypy)
+        run: mypy --ignore-missing-imports --follow-imports=silent src/equity_valuation_risk/
 
       - name: Gate 3 - Risk Monitor rule schema validation
         run: evr risk validate-rules

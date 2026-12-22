@@ -43,6 +43,7 @@ def compute_snapshot_diff(
     deteriorated_to_reduce_veto: List[Dict[str, Any]] = []
     new_upside_triggers: List[Dict[str, Any]] = []
     grade_changes: List[Dict[str, Any]] = []
+    thesis_falsifications: List[Dict[str, Any]] = []
 
     for key, cur in sorted(curr_map.items()):
         prv = prev_map.get(key)
@@ -59,11 +60,21 @@ def compute_snapshot_diff(
             "curr_upside_pct": round(c_up, 2) if c_up is not None else None,
         }
 
+        c_thesis = str(cur.get("thesis_state") or "").strip().upper()
+        c_thesis_triggers = list(cur.get("thesis_triggers") or [])
+
         if prv is None:
             if c_ks in ("PASS", "WATCH"):
                 newly_entered_pass_watch.append({**base_entry, "prev_ks": "NEW"})
             if c_ks in ("PASS", "WATCH") and c_grade in ("A", "B") and c_up is not None and c_up >= upside_trigger_pct:
                 new_upside_triggers.append({**base_entry, "prev_upside_pct": None})
+            if c_thesis in ("FALSIFIED_DOWNGRADE", "NEEDS_INVESTIGATION"):
+                thesis_falsifications.append({
+                    **base_entry,
+                    "prev_thesis_state": "NEW",
+                    "curr_thesis_state": c_thesis,
+                    "thesis_triggers": c_thesis_triggers,
+                })
             continue
 
         p_ks = _ks(prv)
@@ -87,6 +98,17 @@ def compute_snapshot_diff(
         if p_grade != c_grade and p_grade != "N/A" and c_grade != "N/A":
             grade_changes.append({**base_entry, "prev_grade": p_grade})
 
+        p_thesis = str(prv.get("thesis_state") or "").strip().upper()
+        if c_thesis in ("FALSIFIED_DOWNGRADE", "NEEDS_INVESTIGATION") and (
+            p_thesis != c_thesis or c_thesis == "FALSIFIED_DOWNGRADE"
+        ):
+            thesis_falsifications.append({
+                **base_entry,
+                "prev_thesis_state": p_thesis or "NONE",
+                "curr_thesis_state": c_thesis,
+                "thesis_triggers": c_thesis_triggers,
+            })
+
     return {
         "prev_count": len(prev_map),
         "curr_count": len(curr_map),
@@ -95,4 +117,5 @@ def compute_snapshot_diff(
         "deteriorated_to_reduce_veto": deteriorated_to_reduce_veto,
         "new_upside_triggers": new_upside_triggers,
         "grade_changes": grade_changes,
+        "thesis_falsifications": thesis_falsifications,
     }

@@ -1201,24 +1201,24 @@ class EastMoneyGlobalAdapter:
         )
         try:
             with _PUSH2_SEMAPHORE:
-                r = session.get(
+                resp = session.get(
                     _EASTMONEY_PUSH2_CLIST_URL,
                     params={
-                        "pn": 1,
-                        "pz": limit,
-                        "po": 1,
-                        "np": 1,
+                        "pn": "1",
+                        "pz": str(limit),
+                        "po": "1",
+                        "np": "1",
                         "ut": "bd1d9ddb04089700cf9c27f6f7426281",
-                        "fltt": 2,
-                        "invt": 2,
+                        "fltt": "2",
+                        "invt": "2",
                         "fid": "f20",
                         "fs": fs_filter,
                         "fields": "f12,f13,f14,f2,f20,f9,f23,f100",
                     },
                     timeout=8,
                 )
-            if r.status_code == 200 and r.text.strip().startswith("{"):
-                diff = (r.json().get("data") or {}).get("diff") or []
+            if resp.status_code == 200 and resp.text.strip().startswith("{"):
+                diff = (resp.json().get("data") or {}).get("diff") or []
                 out: List[Dict[str, Any]] = []
                 for x in diff:
                     sym = normalize_hk_symbol(x.get("f12", "")) if mkt == "HK" else normalize_us_symbol(x.get("f12", ""))

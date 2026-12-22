@@ -490,6 +490,13 @@ def calc_historical_valuation_anchor(
         return entry
 
     for key in ("pe_ttm", "pb", "ev_ebitda"):
+        if (
+            key == "pe_ttm"
+            and isinstance(net_income, (int, float))
+            and not isinstance(net_income, bool)
+            and (not math.isfinite(float(net_income)) or float(net_income) <= 0)
+        ):
+            continue
         if isinstance(hist.get(key), dict):
             anchors[key] = _band_price_from_metric(key, hist[key])
 
