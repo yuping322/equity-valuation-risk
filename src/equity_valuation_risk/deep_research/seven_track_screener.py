@@ -34,6 +34,7 @@ TRACK_I_WC_KING = "I_NEGATIVE_WC_MOAT"
 TRACK_J_FORTRESS_COMPOUNDER = "J_NET_CASH_FORTRESS_COMPOUNDER"
 TRACK_C2_GARP_GROWTH = "C2_CLEAN_GARP_GROWTH"
 TRACK_F_HIGH_RD_MOAT = "F_HIGH_RD_TECH_MOAT"
+TRACK_K_CYCLE_TURNAROUND = "K_CYCLE_TURNAROUND"
 
 ALL_SEVEN_TRACKS: tuple[str, ...] = (
     TRACK_A_DEEP_VALUE,
@@ -44,6 +45,8 @@ ALL_SEVEN_TRACKS: tuple[str, ...] = (
     TRACK_C2_GARP_GROWTH,
     TRACK_F_HIGH_RD_MOAT,
 )
+
+ALL_EIGHT_TRACKS: tuple[str, ...] = ALL_SEVEN_TRACKS + (TRACK_K_CYCLE_TURNAROUND,)
 
 
 def _finite(value: Any) -> float | None:
@@ -57,6 +60,8 @@ def _finite(value: Any) -> float | None:
 
 
 def _clamp(value: float, low: float, high: float) -> float:
+    if isinstance(value, bool) or not math.isfinite(value):
+        return low
     return max(low, min(high, value))
 
 
@@ -83,10 +88,20 @@ class SevenTrackCandidateInput:
     ps_ttm: float | None = None
     dv_ttm_pct: float | None = None
 
+    # Price & historical valuation position context (non-short-term)
+    price: float | None = None
+    high_52w: float | None = None
+    low_52w: float | None = None
+    pos_52w: float | None = None
+    pe_pct_5y: float | None = None
+    pb_pct_5y: float | None = None
+    ann_date: str | None = None
+
     # Growth & orders
     rev_yoy_pct: float | None = None
     dedt_profit: float | None = None
     dedt_yoy_pct: float | None = None
+    q_dedt_yoy_pct: float | None = None
     contract_liab_yoy_pct: float | None = None
     contract_liab_to_rev: float | None = None
 
@@ -111,9 +126,53 @@ class SevenTrackCandidateInput:
     rd_ratio_pct: float | None = None
 
 
+def classify_price_position(c: SevenTrackCandidateInput) -> tuple[str, str]:
+    """Classify equity price/valuation zone without short-term technical signals."""
+    pos_52 = _finite(c.pos_52w)
+    if pos_52 is None:
+        hi = _finite(c.high_52w)
+        lo = _finite(c.low_52w)
+        px = _finite(c.price)
+        if hi is not None and lo is not None and px is not None and hi > lo:
+            pos_52 = _clamp((px - lo) / (hi - lo), 0.0, 1.0)
+    pe_pct = _finite(c.pe_pct_5y)
+    pb_pct = _finite(c.pb_pct_5y)
+
+    high_reasons: list[str] = []
+    if pos_52 is not None and pos_52 >= 0.85:
+        high_reasons.append(f"52周价格分位{pos_52 * 100:.0f}%")
+    if pe_pct is not None and pe_pct >= 0.80:
+        high_reasons.append(f"5Y PE分位{pe_pct * 100:.0f}%")
+    if pb_pct is not None and pb_pct >= 0.80:
+        high_reasons.append(f"5Y PB分位{pb_pct * 100:.0f}%")
+    if high_reasons:
+        return "高位警惕", "，".join(high_reasons)
+
+    low_reasons: list[str] = []
+    if pos_52 is not None and pos_52 <= 0.35:
+        low_reasons.append(f"52周价格分位{pos_52 * 100:.0f}%")
+    if pb_pct is not None and pb_pct <= 0.30:
+        low_reasons.append(f"5Y PB分位{pb_pct * 100:.0f}%")
+    if pe_pct is not None and pe_pct <= 0.30:
+        low_reasons.append(f"5Y PE分位{pe_pct * 100:.0f}%")
+    if low_reasons:
+        return "低位区", "，".join(low_reasons)
+
+    if pos_52 is not None or pe_pct is not None or pb_pct is not None:
+        bits: list[str] = []
+        if pos_52 is not None:
+            bits.append(f"52周{pos_52 * 100:.0f}%")
+        if pe_pct is not None:
+            bits.append(f"5Y PE {pe_pct * 100:.0f}%")
+        if pb_pct is not None:
+            bits.append(f"5Y PB {pb_pct * 100:.0f}%")
+        return "合理区", " / ".join(bits)
+    return "位置未知", "暂无历史估值/52周价格位置"
+
+
 @dataclass(frozen=True)
 class SevenTrackConfig:
-    """Configurable thresholds and scope filters for the Seven-Track Screener."""
+    """Configurable thresholds and scope filters for the Seven/Eight-Track Screener."""
 
     enabled_tracks: tuple[str, ...] = ALL_SEVEN_TRACKS
     require_evr_pass: bool = True
@@ -179,6 +238,20 @@ class SevenTrackConfig:
     track_f_max_debt_ratio: float = 0.50
     track_f_max_goodwill_to_equity: float = 0.25
     track_f_max_ps: float = 15.0
+
+    # Track K (Cyclical Bottom / Distressed Turnaround)
+    track_k_max_pb: float = 1.8
+    track_k_max_pb_pct_5y: float = 0.35
+    track_k_max_debt_ratio: float = 0.75
+    track_k_max_goodwill_to_equity: float = 0.30
+    track_k_min_gm_chg_pp: float = 1.0
+    track_k_min_inflection_yoy_pct: float = 15.0
+
+    @classmethod
+    def with_turnaround(cls, **kwargs: Any) -> SevenTrackConfig:
+        """Convenience preset enabling all 8 tracks including Track K turnaround."""
+        kwargs.setdefault("enabled_tracks", ALL_EIGHT_TRACKS)
+        return cls(**kwargs)
 
 
 _CN_ST_NAME_RE = re.compile(r"^\s*(?:\*?ST|S\*?ST|SST)", re.IGNORECASE)
@@ -460,19 +533,90 @@ def _eval_track_f(
     return round(_clamp(score, 0.0, 100.0), 2)
 
 
+def _eval_track_k(
+    c: SevenTrackCandidateInput, cfg: SevenTrackConfig
+) -> float | None:
+    """Track K: Cyclical bottom / distressed turnaround (pure fundamental, cash-flow survival)."""
+    if cfg.exclude_st and (c.is_st or _is_st_or_delisting(c.name)):
+        return None
+    if cfg.require_evr_pass and str(c.evr_gate or "").upper() != "PASS":
+        return None
+
+    eq = _finite(c.parent_equity)
+    dr = _finite(c.debt_ratio)
+    gw = _finite(c.goodwill_to_equity)
+    pb = _finite(c.pb)
+    pb_pct = _finite(c.pb_pct_5y)
+    ocf = _finite(c.ocf)
+    nc = _finite(c.net_cash)
+    gm_chg = _finite(c.gross_margin_chg_pp)
+    q_dedt_yoy = _finite(c.q_dedt_yoy_pct)
+    dedt_yoy = _finite(c.dedt_yoy_pct)
+    rev_yoy = _finite(c.rev_yoy_pct)
+
+    # Hygiene & survival floor
+    if (
+        eq is None or eq <= 0.0
+        or dr is None or dr < 0.0 or dr > cfg.track_k_max_debt_ratio
+        or (gw is not None and (gw < 0.0 or gw > cfg.track_k_max_goodwill_to_equity))
+    ):
+        return None
+
+    # Valuation depression / cyclical bottom zone
+    if pb is None or not (0.0 < pb <= cfg.track_k_max_pb):
+        return None
+    if pb_pct is not None and pb_pct > cfg.track_k_max_pb_pct_5y:
+        return None
+
+    # Cash-flow survival floor (must have either positive OCF or net cash cushion)
+    has_survival = (ocf is not None and ocf > 0.0) or (nc is not None and nc > 0.0)
+    if not has_survival:
+        return None
+
+    # Fundamental inflection signal (at least one concrete improvement)
+    gm_turning = gm_chg is not None and gm_chg >= cfg.track_k_min_gm_chg_pp
+    q_turning = q_dedt_yoy is not None and q_dedt_yoy >= cfg.track_k_min_inflection_yoy_pct
+    yr_turning = (
+        dedt_yoy is not None
+        and dedt_yoy >= cfg.track_k_min_inflection_yoy_pct
+        and (rev_yoy is None or rev_yoy >= 0.0)
+    )
+    if not (gm_turning or q_turning or yr_turning):
+        return None
+
+    # Score: 35% PB cheapness + 40% inflection strength + 25% survival/balance-sheet safety
+    pb_term = _clamp((cfg.track_k_max_pb - pb) / cfg.track_k_max_pb, 0.0, 1.0) * 35.0
+    inflect_candidates: list[float] = []
+    if gm_chg is not None:
+        inflect_candidates.append(_clamp(gm_chg / 8.0, 0.0, 1.0))
+    if q_dedt_yoy is not None:
+        inflect_candidates.append(_clamp(q_dedt_yoy / 80.0, 0.0, 1.0))
+    if dedt_yoy is not None:
+        inflect_candidates.append(_clamp(dedt_yoy / 80.0, 0.0, 1.0))
+    inflect_term = (max(inflect_candidates) if inflect_candidates else 0.0) * 40.0
+    safety_bonus = 0.0
+    if ocf is not None and ocf > 0.0:
+        safety_bonus += 10.0
+    if nc is not None and nc > 0.0:
+        safety_bonus += 8.0
+    safety_bonus += _clamp((cfg.track_k_max_debt_ratio - dr) / cfg.track_k_max_debt_ratio, 0.0, 1.0) * 7.0
+    score = pb_term + inflect_term + safety_bonus
+    return round(_clamp(score, 0.0, 100.0), 2)
+
+
 def screen_seven_tracks(
     candidates: Sequence[SevenTrackCandidateInput],
     *,
     config: SevenTrackConfig | None = None,
 ) -> dict[str, Any]:
-    """Screen a universe of PIT fundamental candidates across the 7 audited tracks."""
+    """Screen a universe of PIT fundamental candidates across the 7 (or 8 with Track K) tracks."""
     cfg = config or SevenTrackConfig()
     enabled = set(cfg.enabled_tracks)
     allowed_inds = set(cfg.allowed_industries) if cfg.allowed_industries is not None else None
 
     matched_rows: list[dict[str, Any]] = []
-    by_track: dict[str, list[dict[str, Any]]] = {t: [] for t in ALL_SEVEN_TRACKS if t in enabled}
-    track_hit_counts: dict[str, int] = {t: 0 for t in ALL_SEVEN_TRACKS if t in enabled}
+    by_track: dict[str, list[dict[str, Any]]] = {t: [] for t in ALL_EIGHT_TRACKS if t in enabled}
+    track_hit_counts: dict[str, int] = {t: 0 for t in ALL_EIGHT_TRACKS if t in enabled}
     resonance_distribution: dict[str, int] = {}
     evaluated_count = 0
     scope_filtered_count = 0
@@ -515,8 +659,10 @@ def screen_seven_tracks(
             evaluators[TRACK_C2_GARP_GROWTH] = _eval_track_c2(cand, cfg, evr_clean)
         if TRACK_F_HIGH_RD_MOAT in enabled:
             evaluators[TRACK_F_HIGH_RD_MOAT] = _eval_track_f(cand, cfg)
+        if TRACK_K_CYCLE_TURNAROUND in enabled:
+            evaluators[TRACK_K_CYCLE_TURNAROUND] = _eval_track_k(cand, cfg)
 
-        for tname in ALL_SEVEN_TRACKS:
+        for tname in ALL_EIGHT_TRACKS:
             sc = evaluators.get(tname)
             if sc is not None:
                 scores[tname] = sc
@@ -525,19 +671,34 @@ def screen_seven_tracks(
         if not scores:
             continue
 
-        tracks_hit = [t for t in ALL_SEVEN_TRACKS if t in scores]
+        tracks_hit = [t for t in ALL_EIGHT_TRACKS if t in scores]
         n_tracks = len(tracks_hit)
         avg_score = round(sum(scores.values()) / n_tracks, 2)
         pe = _finite(cand.pe_ttm)
         dedt_yoy = _finite(cand.dedt_yoy_pct)
         peg = (pe / dedt_yoy) if (pe is not None and pe > 0.0 and dedt_yoy is not None and dedt_yoy > 0.0) else None
         nc_mv = _finite(cand.net_cash_to_mv)
+        pos_52 = _finite(cand.pos_52w)
+        if pos_52 is None:
+            hi = _finite(cand.high_52w)
+            lo = _finite(cand.low_52w)
+            px = _finite(cand.price)
+            if hi is not None and lo is not None and px is not None and hi > lo:
+                pos_52 = _clamp((px - lo) / (hi - lo), 0.0, 1.0)
+        price_pos_label, price_pos_detail = classify_price_position(cand)
 
         row: dict[str, Any] = {
             "ticker": cand.ticker,
             "name": cand.name,
             "industry": cand.industry,
             "mv_yi": _round_opt(mv, 1),
+            "price": _round_opt(_finite(cand.price), 2),
+            "pos_52w": _round_opt(pos_52, 3),
+            "pe_pct_5y": _round_opt(_finite(cand.pe_pct_5y), 3),
+            "pb_pct_5y": _round_opt(_finite(cand.pb_pct_5y), 3),
+            "price_position": price_pos_label,
+            "price_position_detail": price_pos_detail,
+            "ann_date": cand.ann_date,
             "n_tracks": n_tracks,
             "tracks_hit": tracks_hit,
             "track_scores": scores,
@@ -548,8 +709,10 @@ def screen_seven_tracks(
             "dv_ttm_pct": _round_opt(_finite(cand.dv_ttm_pct), 2),
             "roic_pct": _round_opt(_finite(cand.roic_pct), 2),
             "gross_margin_pct": _round_opt(_finite(cand.gross_margin_pct), 2),
+            "gross_margin_chg_pp": _round_opt(_finite(cand.gross_margin_chg_pp), 2),
             "rev_yoy_pct": _round_opt(_finite(cand.rev_yoy_pct), 2),
             "dedt_yoy_pct": _round_opt(dedt_yoy, 2),
+            "q_dedt_yoy_pct": _round_opt(_finite(cand.q_dedt_yoy_pct), 2),
             "contract_liab_yoy_pct": _round_opt(_finite(cand.contract_liab_yoy_pct), 2),
             "ocf_yield_pct": _round_opt(_finite(cand.ocf_yield_pct), 2),
             "ocf_to_ni": _round_opt(_finite(cand.ocf_to_ni), 2),
@@ -619,6 +782,11 @@ def format_seven_track_csv(result: dict[str, Any]) -> str:
         "name",
         "industry",
         "mv_yi",
+        "price",
+        "price_position",
+        "pos_52w",
+        "pe_pct_5y",
+        "pb_pct_5y",
         "pe_ttm",
         "pb",
         "ps_ttm",
@@ -645,6 +813,11 @@ def format_seven_track_csv(result: dict[str, Any]) -> str:
             row.get("name", ""),
             row.get("industry", ""),
             "" if row.get("mv_yi") is None else row["mv_yi"],
+            "" if row.get("price") is None else row["price"],
+            row.get("price_position", ""),
+            "" if row.get("pos_52w") is None else row["pos_52w"],
+            "" if row.get("pe_pct_5y") is None else row["pe_pct_5y"],
+            "" if row.get("pb_pct_5y") is None else row["pb_pct_5y"],
             "" if row.get("pe_ttm") is None else row["pe_ttm"],
             "" if row.get("pb") is None else row["pb"],
             "" if row.get("ps_ttm") is None else row["ps_ttm"],
@@ -664,6 +837,7 @@ def format_seven_track_csv(result: dict[str, Any]) -> str:
 
 
 __all__ = [
+    "ALL_EIGHT_TRACKS",
     "ALL_SEVEN_TRACKS",
     "TRACK_A_DEEP_VALUE",
     "TRACK_C2_GARP_GROWTH",
@@ -672,8 +846,10 @@ __all__ = [
     "TRACK_G_CASH_COW",
     "TRACK_I_WC_KING",
     "TRACK_J_FORTRESS_COMPOUNDER",
+    "TRACK_K_CYCLE_TURNAROUND",
     "SevenTrackCandidateInput",
     "SevenTrackConfig",
+    "classify_price_position",
     "evaluate_evr_clean_base",
     "format_seven_track_csv",
     "format_seven_track_json",

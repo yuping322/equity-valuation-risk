@@ -102,9 +102,10 @@ class EventIngestor:
                 except Exception:
                     anns = []
                 for ann in anns:
-                    title = str(ann.get("title") or ann.get("name") or "")
+                    title = str(ann.get("linkText") or ann.get("title") or ann.get("name") or "")
                     ev_date = str(ann.get("date") or as_of_date)[:10]
-                    ev_type, flags = self._classify_announcement(title)
+                    raw_types = ann.get("types")
+                    ev_type, flags = self._classify_announcement(title, raw_types=raw_types)
                     events.append(
                         NormalizedEvent(
                             security_id=symbol,
@@ -140,7 +141,10 @@ class EventIngestor:
         return events
 
     @staticmethod
-    def _classify_announcement(title: str) -> tuple[str, list[str]]:
+    def _classify_announcement(
+        title: str,
+        raw_types: list[str] | tuple[str, ...] | None = None,
+    ) -> tuple[str, list[str]]:
         flags: list[str] = []
         if "取消减持" in title or "终止减持" in title:
             flags.append("reduction_plan_cancelled")
@@ -150,6 +154,13 @@ class EventIngestor:
         for ev_type, keywords in ANNOUNCEMENT_KEYWORDS:
             if any(kw in title for kw in keywords):
                 return ev_type, flags
+
+        if raw_types:
+            norm_types = {str(t).strip().lower() for t in raw_types if t}
+            if norm_types & {"fs", "fsfc"}:
+                return "financial_report", flags
+            if norm_types & {"i_l", "c_rp"}:
+                return "regulatory_action", flags
         return "major_event", flags
 
     @staticmethod

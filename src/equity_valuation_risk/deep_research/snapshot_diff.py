@@ -42,6 +42,7 @@ def compute_snapshot_diff(
     newly_entered_pass_watch: List[Dict[str, Any]] = []
     deteriorated_to_reduce_veto: List[Dict[str, Any]] = []
     new_upside_triggers: List[Dict[str, Any]] = []
+    stale_target_warnings: List[Dict[str, Any]] = []
     grade_changes: List[Dict[str, Any]] = []
     thesis_falsifications: List[Dict[str, Any]] = []
 
@@ -50,6 +51,7 @@ def compute_snapshot_diff(
         c_ks = _ks(cur)
         c_grade = str(cur.get("fqe_grade") or "N/A")
         c_up = _upside(cur)
+        c_stale = bool(cur.get("target_price_stale", False))
         base_entry = {
             "key": key,
             "symbol": cur.get("symbol") or cur.get("ticker"),
@@ -58,6 +60,8 @@ def compute_snapshot_diff(
             "curr_ks": c_ks,
             "curr_grade": c_grade,
             "curr_upside_pct": round(c_up, 2) if c_up is not None else None,
+            "target_price_stale": c_stale,
+            "target_price_stale_reason": cur.get("target_price_stale_reason") or "",
         }
 
         c_thesis = str(cur.get("thesis_state") or "").strip().upper()
@@ -67,7 +71,10 @@ def compute_snapshot_diff(
             if c_ks in ("PASS", "WATCH"):
                 newly_entered_pass_watch.append({**base_entry, "prev_ks": "NEW"})
             if c_ks in ("PASS", "WATCH") and c_grade in ("A", "B") and c_up is not None and c_up >= upside_trigger_pct:
-                new_upside_triggers.append({**base_entry, "prev_upside_pct": None})
+                if c_stale:
+                    stale_target_warnings.append({**base_entry, "prev_upside_pct": None})
+                else:
+                    new_upside_triggers.append({**base_entry, "prev_upside_pct": None})
             if c_thesis in ("FALSIFIED_DOWNGRADE", "NEEDS_INVESTIGATION"):
                 thesis_falsifications.append({
                     **base_entry,
@@ -93,7 +100,10 @@ def compute_snapshot_diff(
             and c_up >= upside_trigger_pct
             and (p_up is None or p_up < upside_trigger_pct or p_ks in ("REDUCE", "VETO"))
         ):
-            new_upside_triggers.append({**base_entry, "prev_upside_pct": round(p_up, 2) if p_up is not None else None})
+            if c_stale:
+                stale_target_warnings.append({**base_entry, "prev_upside_pct": round(p_up, 2) if p_up is not None else None})
+            else:
+                new_upside_triggers.append({**base_entry, "prev_upside_pct": round(p_up, 2) if p_up is not None else None})
 
         if p_grade != c_grade and p_grade != "N/A" and c_grade != "N/A":
             grade_changes.append({**base_entry, "prev_grade": p_grade})
@@ -116,6 +126,7 @@ def compute_snapshot_diff(
         "newly_entered_pass_watch": newly_entered_pass_watch,
         "deteriorated_to_reduce_veto": deteriorated_to_reduce_veto,
         "new_upside_triggers": new_upside_triggers,
+        "stale_target_warnings": stale_target_warnings,
         "grade_changes": grade_changes,
         "thesis_falsifications": thesis_falsifications,
     }

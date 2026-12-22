@@ -1,0 +1,222 @@
+"""Tests for the two-stage A-share earnings time-window watcher."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+from equity_valuation_risk.research.earnings_watcher import (
+    EVENT_FORECAST,
+    EVENT_PERIODIC,
+    TIER1_CORE,
+    TIER2_POOL,
+    TIER3_MARKET,
+    resolve_tiers,
+    run_earnings_watch,
+)
+
+
+def _sample_ledger(symbol: str, *, report_period: str = "2026-06-30", pub_date: str = "2026-08-25") -> dict:
+    return {
+        "instrument_id": f"CN:{symbol}",
+        "symbol": symbol,
+        "name": "核心测试",
+        "market": "CN",
+        "industry": "白酒",
+        "as_of": pub_date,
+        "market_data": {
+            "as_of": pub_date,
+            "price": 100.0,
+            "shares_outstanding": 1e8,
+            "market_cap": 1e10,
+        },
+        "periods": [
+            {
+                "report_period": "2024-12-31",
+                "period_type": "FY",
+                "published_date": "2025-03-31",
+                "known_at": "2025-03-31",
+                "revenue": 10e8,
+                "operating_profit": 2.5e8,
+                "net_profit_parent": 2e8,
+                "ocf": 2.2e8,
+                "capex": 0.2e8,
+                "monetary_funds": 5e8,
+                "parent_equity": 12e8,
+                "total_assets": 18e8,
+                "total_liabilities": 6e8,
+            },
+            {
+                "report_period": "2025-12-31",
+                "period_type": "FY",
+                "published_date": "2026-03-31",
+                "known_at": "2026-03-31",
+                "revenue": 11e8,
+                "operating_profit": 2.8e8,
+                "net_profit_parent": 2.2e8,
+                "ocf": 2.5e8,
+                "capex": 0.2e8,
+                "monetary_funds": 6e8,
+                "parent_equity": 14e8,
+                "total_assets": 20e8,
+                "total_liabilities": 6e8,
+            },
+            {
+                "report_period": report_period,
+                "period_type": "H1",
+                "published_date": pub_date,
+                "known_at": pub_date,
+                "revenue": 6.5e8,
+                "operating_profit": 1.6e8,
+                "net_profit_parent": 1.3e8,
+                "ocf": 1.4e8,
+                "capex": 0.1e8,
+                "monetary_funds": 6.5e8,
+                "parent_equity": 15e8,
+                "total_assets": 21e8,
+                "total_liabilities": 6e8,
+            },
+        ],
+    }
+
+
+def test_resolve_tiers_and_two_stage_dedup_and_waiting_to_ready(tmp_path: Path) -> None:
+    wl_file = tmp_path / "watchlist.json"
+    wl_file.write_text(json.dumps({"symbols": ["600519.SH"]}), encoding="utf-8")
+    pool_file = tmp_path / "pool.json"
+    pool_file.write_text(json.dumps({"all_matched": [{"ticker": "300760.SZ"}]}), encoding="utf-8")
+
+    t1, t2 = resolve_tiers(watchlist_path=wl_file, pool_file=pool_file)
+    assert t1 == {"600519.SH"}
+    assert t2 == {"300760.SZ"}
+
+    events_file = tmp_path / "events.json"
+    events_file.write_text(
+        json.dumps(
+            [
+                {
+                    "symbol": "600519.SH",
+                    "name": "核心白酒",
+                    "report_period": "2026-06-30",
+                    "event_type": EVENT_PERIODIC,
+                    "ann_date": "2026-08-25",
+                    "headline": "2026年半年度报告",
+                    "metrics": {"revenue_yoy_pct": 14.5, "dedt_yoy_pct": 16.0, "roe_pct": 15.2},
+                    "price_context": {"price": 1450.0, "pe_ttm": 20.5, "pb": 7.2, "pos_52w": 0.25},
+                },
+                {
+                    "symbol": "300760.SZ",
+                    "name": "观察器械",
+                    "report_period": "2026-06-30",
+                    "event_type": EVENT_FORECAST,
+                    "ann_date": "2026-08-25",
+                    "headline": "2026年中报预告预增",
+                    "metrics": {"net_profit_mid_wan": 500000.0, "net_profit_yoy_pct": 30.0, "last_parent_net_wan": 380000.0},
+                    "price_context": {"price": 260.0, "pe_ttm": 26.0, "pos_52w": 0.90},
+                },
+                {
+                    "symbol": "002415.SZ",
+                    "name": "全市场超预期",
+                    "report_period": "2026-06-30",
+                    "event_type": EVENT_FORECAST,
+                    "ann_date": "2026-08-25",
+                    "headline": "业绩大幅预增",
+                    "metrics": {"net_profit_mid_wan": 450000.0, "net_profit_yoy_pct": 55.0, "last_parent_net_wan": 290000.0},
+                    "price_context": {"price": 32.0, "pe_ttm": 18.0, "pos_52w": 0.45},
+                },
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    state_dir = tmp_path / "watch_state"
+    out_dir = tmp_path / "watch_out"
+
+    # Run 1: Stage fast -> captures all 3 grouped by tier + price position labels
+    res1 = run_earnings_watch(
+        stage="fast",
+        as_of="2026-08-25",
+        state_dir=state_dir,
+        out_dir=out_dir,
+        watchlist_path=wl_file,
+        pool_file=pool_file,
+        offline_events_path=events_file,
+    )
+    assert res1["new_events_count"] == 3
+    assert res1["skipped_duplicates"] == 0
+    tiers = {e["symbol"]: e["tier"] for e in res1["new_events"]}
+    assert tiers == {"600519.SH": TIER1_CORE, "300760.SZ": TIER2_POOL, "002415.SZ": TIER3_MARKET}
+    assert "低位区" in res1["markdown"]
+    assert "高位警惕" in res1["markdown"]
+    assert "建议优先核查" in res1["markdown"]
+
+    # Run 2: Stage full WITHOUT ledger ready -> dedups events and puts 600519.SH into waiting_data
+    res2 = run_earnings_watch(
+        stage="full",
+        as_of="2026-08-25",
+        state_dir=state_dir,
+        out_dir=out_dir,
+        watchlist_path=wl_file,
+        pool_file=pool_file,
+        offline_events_path=events_file,
+    )
+    assert res2["new_events_count"] == 0
+    assert res2["skipped_duplicates"] == 3
+    assert any("600519.SH" in w for w in res2["waiting_data"])
+
+    # Run 3: Stage full WITH ledger ready -> promotes official snapshot & writes one-page summary
+    led_dir = tmp_path / "ledgers"
+    led_dir.mkdir()
+    (led_dir / "600519.SH.json").write_text(
+        json.dumps(_sample_ledger("600519.SH"), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    res3 = run_earnings_watch(
+        stage="full",
+        as_of="2026-08-26",
+        state_dir=state_dir,
+        out_dir=out_dir,
+        watchlist_path=wl_file,
+        pool_file=pool_file,
+        offline_events_path=events_file,
+        offline_ledgers_dir=led_dir,
+    )
+    assert res3["official_summaries_count"] == 1
+    assert res3["waiting_data_count"] == 0
+    sum_path = Path(res3["official_summaries"][0]["summary_path"])
+    assert sum_path.exists()
+    assert "研究一页摘要" in sum_path.read_text(encoding="utf-8")
+
+
+def test_evr_watch_earnings_cli_smoke(tmp_path: Path) -> None:
+    ev_file = tmp_path / "ev.json"
+    ev_file.write_text(json.dumps([]), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "equity_valuation_risk.cli",
+            "watch",
+            "earnings",
+            "--stage",
+            "fast",
+            "--as-of",
+            "2026-08-25",
+            "--state-dir",
+            str(tmp_path / "st"),
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--offline-events",
+            str(ev_file),
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    assert data["schema_version"] == "evr.earnings_watcher.v1"
+    assert data["new_events_count"] == 0

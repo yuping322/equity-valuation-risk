@@ -116,12 +116,56 @@ def _is_provider_configured(spec: ProviderSpec) -> bool:
     return bool(os.getenv(spec.env_var, "").strip())
 
 
+def _default_probe_fn(provider_name: str) -> tuple[bool, str]:
+    """Perform a lightweight live connectivity probe for a named provider."""
+    if provider_name == "tushare":
+        from equity_valuation_risk.providers.tushare_provider import TushareProvider
+
+        tp = TushareProvider(timeout=8.0, retries=1)
+        rows = tp.query_table(
+            "trade_cal",
+            {"exchange": "SSE", "start_date": "20260101", "end_date": "20260107", "limit": 1},
+            fields="cal_date,is_open",
+        )
+        return (len(rows) > 0, f"ok ({len(rows)} rows)" if rows else "empty trade_cal response")
+
+    if provider_name == "eastmoney":
+        import requests
+
+        url = (
+            "https://datacenter-web.eastmoney.com/api/data/v1/get"
+            "?reportName=RPT_LICO_FN_CPD&columns=SECURITY_CODE&pageNumber=1&pageSize=1&source=WEB&client=WEB"
+        )
+        resp = requests.get(url, timeout=8.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        ok = bool((payload.get("result") or {}).get("data"))
+        return (ok, "ok" if ok else "empty response")
+
+    if provider_name == "akshare":
+        import akshare as ak  # type: ignore[import-untyped]
+
+        ver = getattr(ak, "__version__", "unknown")
+        return (True, f"installed (akshare {ver})")
+
+    if provider_name == "lixinger":
+        from equity_valuation_risk.common.lixinger_client import query_json
+
+        lx_resp = query_json("cn/company", {"stockCodes": ["600519"]}, timeout=8.0)
+        data = lx_resp.get("data") if isinstance(lx_resp, dict) else None
+        ok = isinstance(data, list) and len(data) > 0
+        return (ok, "ok" if ok else "empty response")
+
+    return (False, f"no built-in probe for {provider_name}")
+
+
 def run_provider_doctor(
     *,
     check_network: bool = False,
     probe_fn: ProbeFn | None = None,
 ) -> DoctorReport:
     """Inspect local configuration, packages, and optional live probes for all providers."""
+    eff_probe_fn = probe_fn if probe_fn is not None else (_default_probe_fn if check_network else None)
     statuses: list[ProviderStatus] = []
     for spec in PROVIDER_CATALOG:
         configured = _is_provider_configured(spec)
@@ -130,10 +174,10 @@ def run_provider_doctor(
         probe_ok: bool | None = None
         detail = "ready" if (configured and pkg_ok) else "missing_config_or_package"
 
-        if check_network and probe_fn is not None and configured and pkg_ok:
+        if check_network and eff_probe_fn is not None and configured and pkg_ok:
             probe_checked = True
             try:
-                ok, msg = probe_fn(spec.name)
+                ok, msg = eff_probe_fn(spec.name)
                 probe_ok = bool(ok)
                 detail = msg
             except Exception as exc:  # noqa: BLE001
@@ -157,7 +201,7 @@ def run_provider_doctor(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Fundamental data provider diagnostics")
-    parser.add_argument("--network", action="store_true", help="Enable live network probes (requires probe hook)")
+    parser.add_argument("--network", action="store_true", help="Enable live network connectivity probes")
     parser.add_argument("--json", dest="as_json", action="store_true", help="Emit JSON output")
     args = parser.parse_args(argv)
 

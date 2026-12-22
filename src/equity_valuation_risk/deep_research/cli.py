@@ -29,12 +29,13 @@ def _print_help() -> None:
   evr research <subcommand> [args...]
 
 Unified Subjective Research Workbench Commands:
-  init       Initialize a standardized research case workspace
-  run        Unified entry point: orchestrate EVR core, FQE, CPE seed/scaffold, and QA
-  fqe        Run Financial Quality Engine independently (--input facts.json or --ledger ledger.json)
-  cpe-init   Scaffold Competitive Positioning Engine four-file templates
-  cpe-seed   Seed quantitative peer-comparison claims from EVR ledgers
-  qa         Run Deep Research QA (FQE + CPE + EVR cross-engine consistency)
+  deep             One-click deep research: fetch ledger + run full audit + one-page summary + IC memo + checklist
+  init             Initialize a standardized research case workspace
+  run              Unified entry point: orchestrate EVR core, FQE, CPE seed/scaffold, and QA
+  fqe              Run Financial Quality Engine independently (--input facts.json or --ledger ledger.json)
+  cpe-init         Scaffold Competitive Positioning Engine four-file templates
+  cpe-seed         Seed quantitative peer-comparison claims from EVR ledgers
+  qa               Run Deep Research QA (FQE + CPE + EVR cross-engine consistency)
   memo             Render unified subjective IC Memo Markdown from case artifacts
   fqe-deep         Run v3.1 quarterly drift + automated QoE bridge + market forensics + kill-switch
   red-team         Scaffold or adjudicate an isolated Red-Team short-seller memo
@@ -43,6 +44,7 @@ Unified Subjective Research Workbench Commands:
   benchmark-global Run the 60-case CN/HK/US global PIT forensics benchmark and CI gates
 
 Examples:
+  evr research deep 600519.SH --case research_cases/600519
   evr research init 600519 --name 贵州茅台 --as-of 2026-04-12
   evr research run --ledger ledger.json --case research_cases/case_20260412_600519
   evr research fqe --input sample_financial_facts.json --case research_cases/case_20260412_600519
@@ -448,6 +450,162 @@ def _cmd_benchmark_global(args: list[str]) -> int:
     return 0
 
 
+def _build_manual_checklist_markdown(
+    symbol: str,
+    name: str,
+    as_of: str,
+    summary: dict[str, Any],
+    snapshot: dict[str, Any] | None,
+) -> str:
+    """Synthesize concrete human-only subjective research questions from automated audit findings."""
+    modules = summary.get("modules") or {}
+    fqe_mod = modules.get("fqe") or {}
+    evr_mod = modules.get("evr_core") or {}
+    red_flags = list(fqe_mod.get("red_flags") or [])
+    gaps = list((snapshot or {}).get("gaps") or [])
+
+    questions: list[str] = [
+        f"竞争壁垒与定价权：{name}（`{symbol}`）的核心护城河是品牌、成本、规模还是转换成本？未来 3 年最可能被哪类对手削弱？",
+        "需求真实性与行业周期：过去 2 季收入变化来自行业总量周期、下游补库/去库，还是公司自身份额提升？",
+        "管理层与资本配置：回看过去 5 年重大资本开支、并购和分红回购，管理层是否兑现承诺并增厚每股自由现金流？",
+    ]
+    if red_flags:
+        top_rf = "、".join(str(r) for r in red_flags[:5])
+        questions.insert(0, f"财务取证红旗核查：系统检测到 `{top_rf}`，请打开最近一份年报/季报附注逐项核实成因。")
+    if gaps:
+        gap_names = "、".join(str(g.get("missing_field") or "") for g in gaps[:5] if g.get("missing_field"))
+        if gap_names:
+            questions.append(f"缺失字段补齐：自动抓取缺少 `{gap_names}`，请在巨潮原文中确认数值后再锁定估值。")
+    verdict_action = str(evr_mod.get("augmented_gate_action") or evr_mod.get("quant_only_gate_action") or "")
+    if verdict_action in {"WATCH", "REDUCE", "VETO"}:
+        questions.insert(0, f"门禁预警复核：当前综合门禁为 `{verdict_action}`，在投入深研或建仓前必须确认是否触及基本面硬伤。")
+
+    lines = [
+        f"# 人工主观核查清单：{symbol} {name}".strip(),
+        "",
+        f"- **信息截止**：`{as_of}`",
+        "- **使用方式**：机器负责排雷、还原与算账；以下问题需要你结合年报原文、行业常识与商业理解亲自判断。",
+        "",
+    ]
+    for idx, q in enumerate(questions[:6], start=1):
+        lines.append(f"- [ ] **{idx}.** {q}")
+    lines.extend(
+        [
+            "",
+            "## 证伪条件记录",
+            f"- 建档命令：`evr thesis init --case <本目录> --symbol {symbol} --claim \"一句话核心逻辑\" --indicator \"gross_margin>=0.30\"`",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def _cmd_deep(args: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="evr research deep",
+        description="One-click subjective deep research (Tushare Pro primary, EastMoney fallback, or offline --ledger).",
+    )
+    ap.add_argument("symbol", help="A-share symbol (e.g. 600519.SH or 300760.SZ).")
+    ap.add_argument("--as-of", default=None, help="As-of / PIT date (YYYY-MM-DD).")
+    ap.add_argument("--case", default=None, help="Explicit case directory path.")
+    ap.add_argument("--base-dir", default=None, help="Base directory for research cases.")
+    ap.add_argument("--ledger", default=None, help="Optional offline CanonicalFinancialLedger JSON path.")
+    ap.add_argument("--lookback-years", type=int, default=5, help="Historical statement years to fetch.")
+    ap.add_argument("--no-risk-monitor", action="store_true", help="Skip Risk Monitor evaluation.")
+    ap.add_argument("--with-cpe", action="store_true", help="Also scaffold CPE four-file templates.")
+    ns = ap.parse_args(args)
+
+    import datetime as dt
+    import os
+
+    from equity_valuation_risk.research.review import render_one_page_summary_zh
+    from equity_valuation_risk.research.snapshot import ResearchRequest, build_research_snapshot
+
+    eff_as_of = (ns.as_of or dt.date.today().isoformat())[:10]
+    provider_used = "offline_ledger"
+    if ns.ledger:
+        ledger_data = _load_json(ns.ledger)
+    elif os.getenv("TUSHARE_TOKEN", "").strip():
+        from equity_valuation_risk.providers.tushare_provider import TushareProvider
+
+        tp = TushareProvider()
+        ledger_data = tp.fetch_ledger(ns.symbol, as_of=eff_as_of, lookback_years=ns.lookback_years)
+        provider_used = "tushare"
+    else:
+        from equity_valuation_risk.providers.eastmoney_provider import EastMoneyProvider
+
+        em = EastMoneyProvider()
+        ledger_data = em.fetch_ledger(ns.symbol, as_of=eff_as_of, lookback_years=ns.lookback_years)
+        provider_used = "eastmoney"
+
+    sym = str(ledger_data.get("symbol") or ns.symbol).strip().upper()
+    name = str(ledger_data.get("name") or sym)
+    summary = run_research_workbench(
+        ticker=sym,
+        company_name=name,
+        as_of_date=eff_as_of,
+        case_dir=ns.case,
+        base_dir=ns.base_dir,
+        ledger=ledger_data,
+        run_evr_core=True,
+        run_risk_monitor=not ns.no_risk_monitor,
+        risk_rule_profile="fundamental",
+        run_forensics=True,
+        run_fqe_engine=True,
+        init_cpe_scaffold=ns.with_cpe,
+        run_qa_audit=True,
+        skip_cpe_in_qa=not ns.with_cpe,
+        render_memo=True,
+    )
+    case_root = Path(summary["case_dir"])
+    integrated_dir = case_root / "integrated"
+    integrated_dir.mkdir(parents=True, exist_ok=True)
+    # Persist fetched ledger in case root for repeatable `evr thesis review`
+    (case_root / "ledger.json").write_text(
+        json.dumps(ledger_data, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+
+    snap_dict: dict[str, Any] | None = None
+    one_page_path = integrated_dir / "one_page_summary.md"
+    try:
+        req = ResearchRequest(
+            instrument_id=str(ledger_data.get("instrument_id") or f"CN:{sym}"),
+            decision_at=eff_as_of,
+            mode="full",
+        )
+        snap = build_research_snapshot(req, ledger_data, status="official")
+        snap_dict = snap.to_research_dict()
+        one_page_md = render_one_page_summary_zh(snap)
+    except Exception as exc:
+        one_page_md = (
+            f"# 研究一页摘要：{sym} {name}\n\n"
+            f"- **信息截止**：{eff_as_of} ｜ **数据源**：`{provider_used}`\n"
+            f"- **说明**：自动快照构建异常（`{exc}`），请参考同目录 `ic_memo.md` 与 `qa_report.json`。\n"
+        )
+    one_page_path.write_text(one_page_md, encoding="utf-8")
+
+    checklist_path = integrated_dir / "manual_checklist.md"
+    checklist_md = _build_manual_checklist_markdown(sym, name, eff_as_of, summary, snap_dict)
+    checklist_path.write_text(checklist_md, encoding="utf-8")
+
+    compact = {
+        "case_dir": str(case_root),
+        "symbol": sym,
+        "name": name,
+        "provider": provider_used,
+        "as_of": eff_as_of,
+        "qa_verdict": (summary["modules"].get("qa") or {}).get("qa_verdict"),
+        "artifacts": {
+            "ledger": str(case_root / "ledger.json"),
+            "one_page_summary": str(one_page_path),
+            "ic_memo": str(integrated_dir / "ic_memo.md"),
+            "manual_checklist": str(checklist_path),
+        },
+    }
+    print(json.dumps(compact, ensure_ascii=False, indent=2, allow_nan=False))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in {"-h", "--help"}:
@@ -455,6 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     sub, rest = args[0], args[1:]
     dispatch = {
+        "deep": _cmd_deep,
         "init": _cmd_init,
         "run": _cmd_run,
         "fqe": _cmd_fqe,
@@ -470,8 +629,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     handler = dispatch.get(sub)
     if handler is None:
+        names = ", ".join(repr(k) for k in dispatch)
         print(
-            f"Unknown research subcommand: {sub!r}. Use 'init', 'run', 'fqe', 'cpe-init', 'cpe-seed', 'qa', or 'memo'.",
+            f"Unknown research subcommand: {sub!r}. Use {names}.",
             file=sys.stderr,
         )
         return 2

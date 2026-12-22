@@ -41,6 +41,31 @@ DEFAULT_CACHE_DB = default_cache_dir() / "risk_api_cache.sqlite"
 ALLOWED_MODES = {"legacy_only", "hybrid", "engine_only"}
 ALLOWED_EVENT_WINDOWS = {"24h", "3d"}
 ALLOWED_COMMAND_SOURCES = {"announcement", "news", "market_anomaly", "filing_update", "manual"}
+ALLOWED_PROFILES = {"full", "fundamental"}
+SHORT_TERM_RULE_PREFIXES: tuple[str, ...] = ("LIMIT_", "LIQ_", "MARGIN_")
+
+
+def filter_rules_by_profile(
+    rules: list[dict[str, Any]],
+    profile: str = "full",
+) -> list[dict[str, Any]]:
+    """Filter active rules by profile.
+
+    - ``full``: keeps all active rules (including short-term microstructure rules).
+    - ``fundamental``: excludes short-term price/volume microstructure rules
+      (``LIMIT_*``, ``LIQ_*``, ``MARGIN_*``) while retaining governance, pledge,
+      goodwill, lockup, shareholder, and ST/regulatory rules.
+    """
+    norm = str(profile or "full").strip().lower()
+    if norm not in ALLOWED_PROFILES:
+        raise ValueError(f"Unsupported rule profile {profile!r}. Use one of {sorted(ALLOWED_PROFILES)}.")
+    if norm == "full":
+        return list(rules)
+    return [
+        r
+        for r in rules
+        if not str(r.get("rule_id") or "").upper().startswith(SHORT_TERM_RULE_PREFIXES)
+    ]
 
 
 @dataclass
@@ -56,6 +81,7 @@ class OrchestratorConfig:
     state_db: str | Path = ":memory:"
     cache_db: str | Path = ":memory:"
     plan_only: bool = False
+    rule_profile: str = "full"
 
 
 def load_active_rules(rules_dir: Path = RULES_DIR) -> list[dict[str, Any]]:
@@ -146,7 +172,7 @@ class RiskMonitorOrchestrator:
 
     def run(self, cfg: OrchestratorConfig) -> dict[str, Any]:
         normalized_sources, rule_sources = normalize_event_sources(cfg.event_sources)
-        rules = load_active_rules()
+        rules = filter_rules_by_profile(load_active_rules(), cfg.rule_profile)
 
         if cfg.plan_only:
             return self._build_execution_plan(cfg, rules, normalized_sources, rule_sources)
@@ -449,6 +475,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="YYYY-MM-DD",
     )
     parser.add_argument("--mode", default="engine_only", choices=sorted(ALLOWED_MODES))
+    parser.add_argument(
+        "--profile",
+        default="full",
+        choices=sorted(ALLOWED_PROFILES),
+        help="规则预设：full=含全部短线微结构规则（默认），fundamental=仅基本面/治理/风险规则",
+    )
     parser.add_argument("--event-window", default="24h", choices=sorted(ALLOWED_EVENT_WINDOWS))
     parser.add_argument("--event-sources", default="announcement,news,market_anomaly")
     parser.add_argument("--state-db", default=str(DEFAULT_STATE_DB), help="SQLite 状态库路径（可传 :memory:）")
@@ -489,6 +521,7 @@ def main(argv: list[str] | None = None) -> int:
                         mode="engine_only",
                         external_features=external_features,
                         state_db=":memory:",
+                        rule_profile=args.profile,
                     )
                 ),
             )
@@ -519,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
             state_db=args.state_db,
             cache_db=args.cache_db,
             plan_only=args.plan_only,
+            rule_profile=args.profile,
         )
         result = orch.run(cfg)
 

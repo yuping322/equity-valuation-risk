@@ -55,7 +55,10 @@ from equity_valuation_risk.forensics.engine.scoring import (
 )
 from equity_valuation_risk.risk_monitor.engine.evaluator import SEVERITY_RANK, RuleEvaluator
 from equity_valuation_risk.risk_monitor.engine.registry import FeatureRegistry, FeatureValue
-from equity_valuation_risk.risk_monitor.orchestrator.runner import load_active_rules
+from equity_valuation_risk.risk_monitor.orchestrator.runner import (
+    filter_rules_by_profile,
+    load_active_rules,
+)
 
 _CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
 
@@ -417,6 +420,7 @@ def run_ledger_risk_monitor(
     decision_at: str | None = None,
     extra_features: dict[str, Any] | None = None,
     event_flags: set[str] | None = None,
+    rule_profile: str = "full",
 ) -> dict[str, Any]:
     """Evaluate active Risk Monitor rules deterministically against ledger + external features."""
     canonical = _ensure_ledger(ledger)
@@ -432,7 +436,7 @@ def run_ledger_risk_monitor(
     expanded = registry.expand_feature_map(raw_features)
     evaluator = RuleEvaluator(registry=registry)
     rules = [
-        r for r in load_active_rules()
+        r for r in filter_rules_by_profile(load_active_rules(), rule_profile)
         if r.get("rule_type") in {"single_dimension", "event_only", "cross_dimension"}
     ]
 
@@ -690,6 +694,7 @@ def run_research_workbench(
     peer_ledgers: list[CanonicalFinancialLedger | dict[str, Any]] | None = None,
     run_evr_core: bool = True,
     run_risk_monitor: bool = True,
+    risk_rule_profile: str = "full",
     risk_monitor_features: dict[str, Any] | None = None,
     risk_monitor_report: dict[str, Any] | None = None,
     run_forensics: bool = True,
@@ -809,6 +814,7 @@ def run_research_workbench(
                 canonical,
                 decision_at=resolved_as_of,
                 extra_features=risk_monitor_features,
+                rule_profile=risk_rule_profile,
             )
         if rm_assessment is not None:
             case.risk_monitor_dir.mkdir(parents=True, exist_ok=True)

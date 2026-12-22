@@ -42,7 +42,29 @@ pip install -e ".[all]"
 - `EVR_STATE_DIR`：自定义风控状态数据库目录（默认 `~/.local/state/equity-valuation-risk`）
 - `EVR_RESEARCH_DIR`：自定义深度研究 Case 目录（默认当前目录下 `research_cases/`）
 
-### 2. 常用命令
+### 2. 常用命令（日常只需记住 5 条主命令）
+
+```bash
+# 1. 数据源健康与连通性自检（以 Tushare Pro 为主，无需 LIXINGER_TOKEN）
+evr doctor --network
+
+# 2. 周度多风格 A 股初筛 + 主观研判卡片（含 Track K 周期底部/困境反转与价格位置标签）
+evr screen weekly --out-dir reports/weekly --watchlist config/core_watchlist.json
+
+# 3. 财报时间窗两段式监控（fast=快评，full=三表就绪后正式重算一页纸摘要）
+evr watch earnings --stage fast --state-dir .cache/evr_watch --out-dir reports/earnings --watchlist config/core_watchlist.json
+
+# 4. 单股一键深度研究（自动拉数并生成 one_page_summary.md / ic_memo.md / manual_checklist.md）
+evr research deep 600519.SH --case research_cases/600519
+
+# 5. 主观投资逻辑与硬证伪台账
+evr thesis init --case research_cases/600519 --symbol 600519.SH --claim "高端白酒定价权稳固" --indicator "gross_margin>=0.85"
+evr thesis review --case research_cases/600519
+```
+
+> **GitHub Actions 定时运行**：仓库已内置 [weekly-screen.yml](.github/workflows/weekly-screen.yml)（每周六 20:00 北京时间）与 [earnings-watch.yml](.github/workflows/earnings-watch.yml)（工作日 18/20/22 点快评 + 08:00 正式重算）。只需在 GitHub 仓库 Secrets 中配置 `TUSHARE_TOKEN`，并在 [`config/core_watchlist.json`](config/core_watchlist.json) 填入你的核心自选/持仓代码即可自动产出 Markdown 报告（直接显示在 Actions Summary 并上传 Artifacts）。
+
+#### 底层子模块独立命令
 
 ```bash
 # 主观深度研究工作台（统一入口，各子模块亦可独立运行）

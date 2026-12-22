@@ -34,6 +34,10 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e ".[charts,dev]"
           evr --help
+          evr doctor --help
+          evr screen --help
+          evr watch --help
+          evr thesis --help
           evr research --help
           evr valuation --help
           evr risk --help
@@ -172,5 +176,90 @@ jobs:
               assert eeg_payload["meta"]["passed_count"] == 4
               assert eeg_payload["candidates"][0]["stock_code"] == "600519.SH"
 
-          print("All 5 offline CLI smoke tests passed.")
+              # 6. Provider doctor offline smoke
+              doc_res = subprocess.run(
+                  ["evr", "doctor", "--json"],
+                  capture_output=True,
+                  text=True,
+              )
+              assert doc_res.returncode in (0, 1)
+              assert "providers" in json.loads(doc_res.stdout)
+
+              # 7. Weekly 8-track screener offline smoke
+              cand_file = root / "weekly_cands.json"
+              cand_file.write_text(
+                  json.dumps(
+                      [
+                          {
+                              "ticker": "600309.SH",
+                              "name": "周期龙头",
+                              "industry": "化学原料",
+                              "mv_yi": 200.0,
+                              "pb": 1.1,
+                              "pb_pct_5y": 0.2,
+                              "pos_52w": 0.25,
+                              "ocf": 1e9,
+                              "parent_equity": 1e10,
+                              "debt_ratio": 0.45,
+                              "gross_margin_chg_pp": 2.0,
+                              "q_dedt_yoy_pct": 25.0,
+                          }
+                      ]
+                  ),
+                  encoding="utf-8",
+              )
+              wk_res = subprocess.run(
+                  [
+                      "evr", "screen", "weekly",
+                      "--input", str(cand_file),
+                      "--out-dir", str(root / "weekly"),
+                      "--as-of", "2026-08-29",
+                      "--json",
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              assert json.loads(wk_res.stdout)["schema_version"] == "evr.weekly_research_pack.v1"
+
+              # 8. Earnings time-window watcher offline smoke
+              ev_file = root / "watch_events.json"
+              ev_file.write_text(json.dumps([]), encoding="utf-8")
+              w_res = subprocess.run(
+                  [
+                      "evr", "watch", "earnings",
+                      "--stage", "fast",
+                      "--as-of", "2026-08-29",
+                      "--state-dir", str(root / "watch_state"),
+                      "--out-dir", str(root / "watch_out"),
+                      "--offline-events", str(ev_file),
+                      "--json",
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              assert json.loads(w_res.stdout)["schema_version"] == "evr.earnings_watcher.v1"
+
+              # 9. Thesis ledger init & review offline smoke
+              th_case = root / "thesis_case"
+              subprocess.run(
+                  [
+                      "evr", "thesis", "init",
+                      "--case", str(th_case),
+                      "--symbol", "600519.SH",
+                      "--claim", "Pricing power remains intact",
+                      "--indicator", "gross_margin>=0.85",
+                  ],
+                  check=True,
+              )
+              th_rev = subprocess.run(
+                  ["evr", "thesis", "review", "--case", str(th_case)],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              assert json.loads(th_rev.stdout)["thesis_id"] == "THESIS_600519"
+
+          print("All 9 offline CLI smoke tests passed.")
           PY

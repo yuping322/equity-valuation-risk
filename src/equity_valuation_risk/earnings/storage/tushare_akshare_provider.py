@@ -230,14 +230,28 @@ class TushareAkshareProvider(MarketDataProvider):
         self._consensus_cache[cache_key] = {"np": np_wan, "cnt": cnt, "days": days}
         return np_wan, cnt, days
 
-    def fetch_forecast_batch(self, period: str, limit: int = 100) -> list[EarningsEventSnapshot]:
+    def fetch_forecast_batch(
+        self,
+        period: str,
+        limit: int = 100,
+        target_date: date | None = None,
+    ) -> list[EarningsEventSnapshot]:
         self._throttle()
         fc = self.pro.forecast(period=period)
         if fc is None or fc.empty:
             return []
 
         fc = fc.dropna(subset=["ts_code", "ann_date", "net_profit_min", "net_profit_max"]).copy()
-        fc = fc.drop_duplicates(subset=["ts_code"], keep="first").sort_values("ann_date").head(limit)
+        fc["ann_date"] = fc["ann_date"].astype(str).str.strip().str.slice(0, 8)
+        fc = fc.sort_values(["ann_date", "ts_code"], ascending=[False, True]).drop_duplicates(
+            subset=["ts_code"], keep="first"
+        )
+        if target_date is not None:
+            # Restrict to announcements whose t0_trade_date can equal target_date (within ~15 calendar days prior)
+            min_ann = (target_date - timedelta(days=15)).strftime("%Y%m%d")
+            max_ann = target_date.strftime("%Y%m%d")
+            fc = fc[(fc["ann_date"] >= min_ann) & (fc["ann_date"] <= max_ann)]
+        fc = fc.head(limit)
 
         snapshots: list[EarningsEventSnapshot] = []
         report_year = period[:4]

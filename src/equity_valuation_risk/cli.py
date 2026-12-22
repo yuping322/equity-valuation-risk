@@ -33,8 +33,12 @@ def _print_help() -> None:
 Usage:
   evr <command> [args...]
 
-Unified Subjective Research Entry Point:
-  research    Unified deep research workbench (init / run / fqe / cpe-init / cpe-seed / qa)
+Daily & Weekly Subjective Fundamental Workflows:
+  doctor      Check data provider configuration and live connectivity (--network)
+  screen      Weekly multi-style A-share screener & research pack (screen weekly)
+  watch       Earnings time-window two-stage watcher (watch earnings)
+  research    Unified deep research workbench (deep / init / run / fqe / cpe-init / cpe-seed / qa / memo)
+  thesis      Subjective investment thesis & hard-falsifier ledger (init / review)
 
 Unified Core Commands (independent):
   evaluate    Run full 3-stage deterministic pipeline (Gate -> Normalizer -> Expectations)
@@ -43,21 +47,20 @@ Unified Core Commands (independent):
   export-fpe  Export Factor-Portfolio-Engine (FPE) trading restrictions contract
   benchmark   Run historical benchmark corpus evaluation
 
-Legacy Domain Commands:
+Domain Commands:
   valuation   Intrinsic valuation, comps, scenarios, industry models, and QC
   risk        Event-driven risk monitor (scan / event-update / replay / validate-rules / lint-rules)
   forensics   Endogenous financial forensics, fragility scorecard, and forensics_gate
+  earnings    Earnings expectation-gap scorer (score / rank / scan)
 
 Examples:
-  evr research run --ledger ledger.json --case research_cases/case_20260412_600519
-  evr research fqe --input sample_financial_facts.json --case research_cases/case_20260412_600519
-  evr evaluate --input ledger.json --facts facts.json --out verdict.json --markdown report.md
-  evr gate --input ledger.json --out gate.json
-  evr dossier --input ledger.json --out dossier.json
-  evr export-fpe --input verdict.json --out fpe.json
-  evr benchmark --corpus manifest.json --out summary.json
+  evr doctor --network
+  evr screen weekly --out-dir reports/weekly --watchlist config/core_watchlist.json
+  evr watch earnings --stage fast --state-dir .cache/evr_watch --out-dir reports/earnings
+  evr research deep 600519.SH --case research_cases/600519
+  evr thesis init --case research_cases/600519 --symbol 600519.SH --claim "高端白酒定价权稳固"
   evr valuation run --input <sample.json> --outdir ./out
-  evr risk scan --watchlist 600519 --as-of-date 2026-04-12 --mode engine_only --offline
+  evr risk scan --watchlist 600519 --as-of-date 2026-04-12 --profile fundamental --offline
   evr forensics --input <sample.json> --output-dir ./ff_out
 """
     )
@@ -324,6 +327,216 @@ def _dispatch_risk(args: list[str]) -> int:
     return int(runner_main(args))
 
 
+def _dispatch_screen(args: list[str]) -> int:
+    if not args or args[0] in {"-h", "--help"}:
+        print(
+            "Usage: evr screen weekly [args...]\n"
+            "  weekly   Run 8-track subjective A-share screener (incl. Track K turnaround & price position)"
+        )
+        return 0
+    if args[0] != "weekly":
+        print(f"Unknown screen subcommand: {args[0]!r}. Use 'weekly'.", file=sys.stderr)
+        return 2
+    parser = argparse.ArgumentParser(
+        prog="evr screen weekly",
+        description="Run weekly 8-track subjective A-share fundamental screener and generate Markdown research pack.",
+    )
+    parser.add_argument("--as-of", default=None, help="As-of date (YYYY-MM-DD).")
+    parser.add_argument("--out-dir", default="reports/weekly", help="Output directory for Markdown/CSV/JSON reports.")
+    parser.add_argument("--snapshot-dir", default=None, help="Optional state directory for prior weekly snapshots.")
+    parser.add_argument("--cache-dir", default=None, help="Optional cache directory for Tushare snapshot & 5Y history.")
+    parser.add_argument("--watchlist", default="config/core_watchlist.json", help="Core watchlist JSON/txt path.")
+    parser.add_argument("--input", default=None, help="Optional offline JSON list of SevenTrackCandidateInput dicts.")
+    parser.add_argument("--max-new", type=int, default=15, help="Max featured new entrants in weekly report.")
+    parser.add_argument("--max-turnaround", type=int, default=5, help="Max Track K turnaround picks.")
+    parser.add_argument("--include-financial", action="store_true", help="Include banking/insurance/brokerage stocks.")
+    parser.add_argument("--no-val-history", action="store_true", help="Skip 5Y valuation percentile sampling.")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Print JSON summary to stdout.")
+    ns = parser.parse_args(args[1:])
+
+    from equity_valuation_risk.deep_research.seven_track_screener import SevenTrackCandidateInput
+    from equity_valuation_risk.deep_research.weekly_screener import run_weekly_screen
+    from equity_valuation_risk.providers.market_snapshot import build_ashare_market_snapshot
+
+    warnings: list[str] = []
+    if ns.input:
+        raw = _load_json(ns.input)
+        items = raw if isinstance(raw, list) else (raw.get("candidates") or [])
+        cands = [SevenTrackCandidateInput(**row) for row in items if isinstance(row, dict)]
+    else:
+        cands, meta = build_ashare_market_snapshot(
+            as_of=ns.as_of,
+            cache_dir=ns.cache_dir or (Path(ns.snapshot_dir or ns.out_dir) / "cache"),
+            exclude_financial=not ns.include_financial,
+            fetch_val_history=not ns.no_val_history,
+        )
+        warnings.extend(str(w) for w in (meta.get("warnings") or []))
+
+    res = run_weekly_screen(
+        cands,
+        out_dir=ns.out_dir,
+        snapshot_dir=ns.snapshot_dir or ns.out_dir,
+        watchlist=ns.watchlist,
+        as_of=ns.as_of,
+        max_total_new=ns.max_new,
+        max_turnaround=ns.max_turnaround,
+        warnings=warnings,
+    )
+    if ns.as_json:
+        compact = {k: v for k, v in res.items() if k not in {"markdown", "all_matched"}}
+        _write_json(compact, None)
+    else:
+        print(res["markdown"], end="")
+    return 0
+
+
+def _dispatch_watch(args: list[str]) -> int:
+    if not args or args[0] in {"-h", "--help"}:
+        print(
+            "Usage: evr watch earnings [args...]\n"
+            "  earnings   Two-stage A-share earnings time-window watcher (fast flash + full 3-statement recompute)"
+        )
+        return 0
+    if args[0] != "earnings":
+        print(f"Unknown watch subcommand: {args[0]!r}. Use 'earnings'.", file=sys.stderr)
+        return 2
+    parser = argparse.ArgumentParser(
+        prog="evr watch earnings",
+        description="Run two-stage A-share earnings time-window watcher (Tushare Pro primary).",
+    )
+    parser.add_argument("--stage", choices=["fast", "full", "both"], default="fast")
+    parser.add_argument("--as-of", default=None, help="As-of date (YYYY-MM-DD).")
+    parser.add_argument("--state-dir", default=".cache/evr_watch", help="SQLite event store directory.")
+    parser.add_argument("--out-dir", default="reports/earnings", help="Output directory for Markdown/JSON reports.")
+    parser.add_argument("--watchlist", default="config/core_watchlist.json", help="Tier 1 core watchlist path.")
+    parser.add_argument("--pool-file", default=None, help="Optional Tier 2 weekly matched snapshot JSON path.")
+    parser.add_argument("--case-dir", action="append", default=[], help="Optional research case directory.")
+    parser.add_argument("--lookback-days", type=int, default=2, help="Lookback window in calendar days.")
+    parser.add_argument("--offline-events", default=None, help="Optional offline JSON file of earnings events.")
+    parser.add_argument("--offline-ledgers", default=None, help="Optional directory of offline ledger JSON files.")
+    parser.add_argument("--no-eastmoney-fallback", action="store_true", help="Disable EastMoney free fallback.")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Print JSON summary to stdout.")
+    ns = parser.parse_args(args[1:])
+
+    from equity_valuation_risk.research.earnings_watcher import run_earnings_watch
+
+    res = run_earnings_watch(
+        stage=ns.stage,
+        as_of=ns.as_of,
+        state_dir=ns.state_dir,
+        out_dir=ns.out_dir,
+        watchlist_path=ns.watchlist,
+        pool_file=ns.pool_file,
+        case_dirs=ns.case_dir,
+        lookback_days=ns.lookback_days,
+        offline_events_path=ns.offline_events,
+        offline_ledgers_dir=ns.offline_ledgers,
+        use_eastmoney_fallback=not ns.no_eastmoney_fallback,
+    )
+    if ns.as_json:
+        compact = {k: v for k, v in res.items() if k != "markdown"}
+        _write_json(compact, None)
+    else:
+        print(res["markdown"], end="")
+    return 0
+
+
+def _parse_indicator_spec(spec: str, idx: int) -> Any:
+    import re
+
+    from equity_valuation_risk.research.monitoring import ThesisIndicator
+
+    m = re.match(r"^\s*([a-zA-Z0-9_]+)\s*(<=|>=|==|!=|<|>)\s*(-?\d+(?:\.\d+)?)\s*$", spec)
+    if not m:
+        raise ValueError(
+            f"Invalid --indicator spec {spec!r}. Expected format like 'gross_margin>=0.30' or 'ocf_to_ni>=0.8'."
+        )
+    metric, op, num_s = m.group(1), m.group(2), m.group(3)
+    return ThesisIndicator(
+        indicator_id=f"IND_{idx}_{metric}",
+        metric=metric,
+        period_basis="FY",
+        operator=op,
+        threshold=float(num_s),
+        consecutive_periods_required=2,
+        is_hard_falsifier=True,
+    )
+
+
+def _dispatch_thesis(args: list[str]) -> int:
+    if not args or args[0] in {"-h", "--help"}:
+        print(
+            "Usage: evr thesis {init|review} [args...]\n"
+            "  init     Create or update <case>/integrated/thesis_ledger.json with falsifiable indicators\n"
+            "  review   Evaluate thesis_ledger.json against PIT financial ledger periods"
+        )
+        return 0
+    sub, rest = args[0], args[1:]
+    if sub == "init":
+        parser = argparse.ArgumentParser(prog="evr thesis init")
+        parser.add_argument("--case", required=True, help="Research case directory path.")
+        parser.add_argument("--symbol", required=True, help="Stock symbol (e.g. 600519.SH).")
+        parser.add_argument("--claim", required=True, help="Core subjective investment thesis claim.")
+        parser.add_argument("--owner", default="researcher", help="Thesis owner.")
+        parser.add_argument("--expires", default="2027-12-31", help="Review expiry date (YYYY-MM-DD).")
+        parser.add_argument(
+            "--indicator",
+            action="append",
+            default=[],
+            help="Falsifiable threshold, e.g. 'gross_margin>=0.30' (repeatable).",
+        )
+        parser.add_argument("--thesis-id", default=None, help="Optional explicit thesis ID.")
+        ns = parser.parse_args(rest)
+
+        from equity_valuation_risk.research.monitoring import ThesisRecord, save_thesis_ledger
+
+        sym = str(ns.symbol).strip().upper()
+        indicators = tuple(
+            _parse_indicator_spec(spec, i + 1) for i, spec in enumerate(ns.indicator)
+        )
+        tid = ns.thesis_id or f"THESIS_{sym.split('.')[0]}"
+        record = ThesisRecord(
+            thesis_id=tid,
+            instrument_id=f"CN:{sym}",
+            claim=ns.claim,
+            owner=ns.owner,
+            expires_at=ns.expires,
+            indicators=indicators,
+        )
+        dest = save_thesis_ledger(ns.case, record)
+        _write_json({"thesis_ledger": str(dest), "thesis": record.to_dict()}, None)
+        return 0
+
+    if sub == "review":
+        parser = argparse.ArgumentParser(prog="evr thesis review")
+        parser.add_argument("--case", required=True, help="Case directory with integrated/thesis_ledger.json.")
+        parser.add_argument("--ledger", default=None, help="Optional CanonicalFinancialLedger JSON path.")
+        parser.add_argument("--as-of", default="", help="PIT review date (YYYY-MM-DD).")
+        ns = parser.parse_args(rest)
+
+        from equity_valuation_risk.deep_research.recurring_runner import _evaluate_thesis_monitoring
+        from equity_valuation_risk.research.monitoring import load_thesis_ledger
+
+        case_dir = Path(ns.case)
+        ledger_path = Path(ns.ledger) if ns.ledger else (case_dir / "ledger.json")
+        if ledger_path.exists():
+            ledger_data = _load_json(ledger_path)
+            res = _evaluate_thesis_monitoring(
+                ledger_data,
+                case_dir,
+                kill_switch_action="PASS",
+                as_of=ns.as_of or str(ledger_data.get("as_of") or "2099-12-31"),
+            )
+            _write_json(res or {"status": "no_thesis_found"}, None)
+            return 0
+        rec = load_thesis_ledger(case_dir)
+        _write_json({"thesis_id": rec.thesis_id, "state": rec.lifecycle_state.value, "note": "未找到 ledger.json，仅展示当前台账状态"}, None)
+        return 0
+
+    print(f"Unknown thesis subcommand: {sub!r}. Use 'init' or 'review'.", file=sys.stderr)
+    return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in {"-h", "--help"}:
@@ -334,6 +547,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     domain, rest = args[0], args[1:]
+    if domain == "screen":
+        return _dispatch_screen(rest)
+    if domain == "watch":
+        return _dispatch_watch(rest)
+    if domain == "thesis":
+        return _dispatch_thesis(rest)
     if domain == "research":
         from equity_valuation_risk.deep_research.cli import main as research_main
 
@@ -361,6 +580,11 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         rc = forensics_main(rest)
         return 0 if rc is None else int(rc)
+    if domain == "doctor":
+        from equity_valuation_risk.providers.doctor import main as doctor_main
+
+        rc = doctor_main(rest)
+        return 0 if rc is None else int(rc)
     if domain == "earnings":
         from equity_valuation_risk.earnings.cli import main as earnings_main
 
@@ -368,8 +592,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if rc is None else int(rc)
 
     print(
-        f"Unknown command: {domain!r}. Use 'research', 'evaluate', 'gate', 'dossier', "
-        "'export-fpe', 'benchmark', 'valuation', 'risk', 'forensics', or 'earnings'.",
+        f"Unknown command: {domain!r}. Use 'doctor', 'screen', 'watch', 'research', 'thesis', "
+        "'evaluate', 'gate', 'dossier', 'export-fpe', 'benchmark', 'valuation', 'risk', 'forensics', or 'earnings'.",
         file=sys.stderr,
     )
     return 2

@@ -1,0 +1,108 @@
+name: Earnings Time-Window Watch
+
+on:
+  schedule:
+    # Weekday evening fast scans: 10:00, 12:00, 14:00 UTC = 18:00, 20:00, 22:00 Beijing Time
+    - cron: "0 10,12,14 * * 1-5"
+    # Weekday pre-market full 3-statement recompute: 00:00 UTC = 08:00 Beijing Time
+    - cron: "0 0 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Execution stage (fast / full / both)"
+        required: false
+        default: "both"
+        type: choice
+        options:
+          - fast
+          - full
+          - both
+      as_of:
+        description: "Optional as-of date (YYYY-MM-DD)"
+        required: false
+        type: string
+      lookback_days:
+        description: "Lookback window in calendar days"
+        required: false
+        default: "2"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  earnings-watch:
+    name: Watch A-Share Earnings Disclosures
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+      LIXINGER_TOKEN: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Restore Tier 2 weekly pool cache (read-only)
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/evr_weekly_state
+          key: evr-weekly-state-readonly
+          restore-keys: |
+            evr-weekly-state-
+
+      - name: Restore SQLite event store state (outside git tree)
+        uses: actions/cache@v4
+        with:
+          path: /tmp/evr_watch_state
+          key: evr-watch-state-${{ github.run_id }}
+          restore-keys: |
+            evr-watch-state-
+
+      - name: Determine stage and run earnings watcher
+        run: |
+          mkdir -p reports/earnings /tmp/evr_watch_state
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            STAGE="${{ github.event.inputs.stage || 'both' }}"
+          elif [ "${{ github.event.schedule }}" = "0 0 * * 1-5" ]; then
+            STAGE="full"
+          else
+            STAGE="fast"
+          fi
+
+          ARGS=(
+            watch earnings
+            --stage "$STAGE"
+            --state-dir /tmp/evr_watch_state
+            --out-dir reports/earnings
+            --watchlist config/core_watchlist.json
+            --lookback-days "${{ github.event.inputs.lookback_days || '2' }}"
+          )
+          if [ -f /tmp/evr_weekly_state/latest_snapshot.json ]; then
+            ARGS+=(--pool-file /tmp/evr_weekly_state/latest_snapshot.json)
+          fi
+          if [ -n "${{ github.event.inputs.as_of }}" ]; then
+            ARGS+=(--as-of "${{ github.event.inputs.as_of }}")
+          fi
+          evr "${ARGS[@]}" > /tmp/earnings_flash.md
+          cat /tmp/earnings_flash.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload earnings flash & official summaries
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: earnings-watch-${{ github.run_id }}
+          path: reports/earnings/
+          retention-days: 60
+          if-no-files-found: warn

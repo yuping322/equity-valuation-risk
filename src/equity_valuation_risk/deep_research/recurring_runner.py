@@ -230,9 +230,9 @@ def _evaluate_thesis_monitoring(
     }
 
 
-def _load_valuation_targets(valuation_files: Sequence[str | Path]) -> dict[str, dict[str, float]]:
-    """Load intrinsic target_price anchors keyed by normalized symbol (and bare code fallback)."""
-    targets: dict[str, dict[str, float]] = {}
+def _load_valuation_targets(valuation_files: Sequence[str | Path]) -> dict[str, dict[str, Any]]:
+    """Load intrinsic target_price anchors and freshness dates keyed by normalized symbol."""
+    targets: dict[str, dict[str, Any]] = {}
     for vf in valuation_files:
         p = Path(vf)
         if not p.exists():
@@ -257,9 +257,12 @@ def _load_valuation_targets(valuation_files: Sequence[str | Path]) -> dict[str, 
             if tp is None and cp is not None and up is not None:
                 tp = _finite_float(cp * (1.0 + up / 100.0))
             if tp is not None and tp > 0:
-                entry: dict[str, float] = {"target_price": round(tp, 4)}
+                entry: dict[str, Any] = {"target_price": round(tp, 4)}
                 if cp is not None and cp > 0:
                     entry["anchor_price"] = round(cp, 4)
+                val_as_of = str(r.get("valuation_as_of") or r.get("as_of") or "").strip()[:10]
+                if val_as_of:
+                    entry["valuation_as_of"] = val_as_of
                 targets[sym] = entry
                 bare = sym.split(".")[0]
                 if bare not in targets:
@@ -427,6 +430,90 @@ def fetch_yahoo_live_price(symbol: str, market: str) -> float | None:
     return None
 
 
+def fetch_cn_live_prices_batch(
+    cn_symbols: Sequence[str],
+    *,
+    as_of: str | None = None,
+    tushare_token: str | None = None,
+) -> dict[str, float]:
+    """Batch-fetch latest A-share close prices via Tushare Pro daily (primary) with EastMoney fallback."""
+    if not cn_symbols:
+        return {}
+    import os
+
+    out: dict[str, float] = {}
+    tok = (tushare_token if tushare_token is not None else os.getenv("TUSHARE_TOKEN", "")).strip()
+    if tok:
+        try:
+            from equity_valuation_risk.providers.tushare_provider import TushareProvider
+
+            tp = TushareProvider(token=tok, timeout=10.0, retries=1)
+            end_d = dt.date.fromisoformat(str(as_of)[:10]) if as_of else dt.date.today()
+            start_s = (end_d - dt.timedelta(days=12)).strftime("%Y%m%d")
+            end_s = end_d.strftime("%Y%m%d")
+            cal_rows = tp.query_table(
+                "trade_cal",
+                {"exchange": "SSE", "start_date": start_s, "end_date": end_s, "is_open": "1"},
+                fields="cal_date",
+            )
+            open_days = sorted(str(r.get("cal_date") or "") for r in cal_rows if r.get("cal_date"))
+            if open_days:
+                latest_td = open_days[-1]
+                daily_rows = tp.query_table("daily", {"trade_date": latest_td}, fields="ts_code,close")
+                px_by_ts: dict[str, float] = {}
+                for r in daily_rows:
+                    code_key = _normalize_key(str(r.get("ts_code") or ""))
+                    px = _finite_float(r.get("close"))
+                    if code_key and px is not None and px > 0:
+                        px_by_ts[code_key] = round(px, 4)
+                for sym in cn_symbols:
+                    norm = _normalize_key(sym)
+                    if norm in px_by_ts:
+                        out[norm] = px_by_ts[norm]
+                    else:
+                        bare = norm.split(".")[0]
+                        for k, v in px_by_ts.items():
+                            if k.split(".")[0] == bare:
+                                out[norm] = v
+                                break
+        except Exception:
+            pass
+
+    missing = [_normalize_key(s) for s in cn_symbols if _normalize_key(s) not in out]
+    if missing:
+        secids: list[str] = []
+        secid_to_sym: dict[str, str] = {}
+        for sym in missing:
+            bare = sym.split(".")[0]
+            if not (bare.isdigit() and len(bare) == 6):
+                continue
+            mkt_prefix = "1" if (sym.endswith(".SH") or bare.startswith("6")) else "0"
+            sid = f"{mkt_prefix}.{bare}"
+            secids.append(sid)
+            secid_to_sym[sid] = sym
+        for i in range(0, len(secids), 50):
+            chunk = secids[i : i + 50]
+            url = (
+                "https://push2.eastmoney.com/api/qt/ulist.np/get?"
+                + urllib.parse.urlencode({"fltt": "2", "fields": "f2,f12,f13", "secids": ",".join(chunk)})
+            )
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                diff_rows = (payload.get("data") or {}).get("diff") or []
+                for row in diff_rows:
+                    f12 = str(row.get("f12") or "").strip()
+                    f13 = str(row.get("f13") or "").strip()
+                    px = _finite_float(row.get("f2"))
+                    sid = f"{f13}.{f12}"
+                    if sid in secid_to_sym and px is not None and px > 0:
+                        out[secid_to_sym[sid]] = round(px, 4)
+            except Exception:
+                continue
+    return out
+
+
 def _attach_interim_if_newer(ledger: dict[str, Any], interim: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(interim, dict) or not interim.get("report_date"):
         return ledger
@@ -436,35 +523,38 @@ def _attach_interim_if_newer(ledger: dict[str, Any], interim: dict[str, Any] | N
     rd = str(interim["report_date"])
     pub_dt = str(interim.get("published_date") or interim.get("ann_date") or rd)
     if rd > max_rp:
-        base_p = periods[-1] if periods else {}
+        # Never backfill missing interim cash-flow or balance-sheet fields from prior annual periods.
+        ocf_val = _finite_float(interim.get("operating_cash_flow"))
+        cash_val = _finite_float(interim.get("cash"))
+        bv_val = _finite_float(interim.get("book_value"))
+        missing_fields: list[str] = []
+        if ocf_val is None:
+            missing_fields.append("ocf")
+        if cash_val is None:
+            missing_fields.append("monetary_funds")
+        if bv_val is None:
+            missing_fields.append("parent_equity")
+        for bs_key in ("total_assets", "total_liabilities", "accounts_receivable", "inventory", "accounts_payable"):
+            if _finite_float(interim.get(bs_key)) is None:
+                missing_fields.append(bs_key)
         periods.append(
             {
                 "report_period": rd,
                 "period_type": "interim",
                 "published_date": pub_dt,
                 "known_at": pub_dt,
-                "revenue": interim.get("revenue") or 0.0,
-                "net_profit_parent": interim.get("net_income") or 0.0,
-                "ocf": (
-                    interim.get("operating_cash_flow")
-                    if interim.get("operating_cash_flow") is not None
-                    else (base_p.get("ocf") or 0.0)
-                ),
-                "monetary_funds": (
-                    interim.get("cash")
-                    if interim.get("cash") is not None
-                    else (base_p.get("monetary_funds") or 0.0)
-                ),
-                "parent_equity": (
-                    interim.get("book_value")
-                    if interim.get("book_value") is not None
-                    else (base_p.get("parent_equity") or 0.0)
-                ),
-                "total_assets": base_p.get("total_assets") or 0.0,
-                "total_liabilities": base_p.get("total_liabilities") or 0.0,
-                "accounts_receivable": base_p.get("accounts_receivable") or 0.0,
-                "inventory": base_p.get("inventory") or 0.0,
-                "accounts_payable": base_p.get("accounts_payable") or 0.0,
+                "is_partial_interim": bool(missing_fields),
+                "interim_missing_fields": missing_fields,
+                "revenue": _finite_float(interim.get("revenue")),
+                "net_profit_parent": _finite_float(interim.get("net_income")),
+                "ocf": ocf_val,
+                "monetary_funds": cash_val,
+                "parent_equity": bv_val,
+                "total_assets": _finite_float(interim.get("total_assets")),
+                "total_liabilities": _finite_float(interim.get("total_liabilities")),
+                "accounts_receivable": _finite_float(interim.get("accounts_receivable")),
+                "inventory": _finite_float(interim.get("inventory")),
+                "accounts_payable": _finite_float(interim.get("accounts_payable")),
             }
         )
         new_ledger["periods"] = periods
@@ -622,6 +712,7 @@ def render_diff_markdown(
     watchlist_rows: list[dict[str, Any]] | None = None,
     live_prices_refreshed: int = 0,
     interims_refreshed: int = 0,
+    failed_symbols: list[dict[str, str]] | None = None,
 ) -> str:
     """Render a concise, decision-ready Chinese Markdown diff report."""
     lines: list[str] = [
@@ -630,6 +721,8 @@ def render_diff_markdown(
         f"- 对比基准：`{prev_as_of or '首次快照（无历史基准）'}` → `{as_of}`",
         f"- 覆盖标的：{diff_result.get('curr_count', 0)} 支（实时现价刷新：{live_prices_refreshed} 支；最新季报拉取：{interims_refreshed} 支）",
     ]
+    if failed_symbols:
+        lines.append(f"- 处理失败：{len(failed_symbols)} 支（详见文末错误明细）")
     if summary_counts:
         ks = summary_counts.get("kill_switch") or {}
         gr = summary_counts.get("fqe_grade") or {}
@@ -649,6 +742,8 @@ def render_diff_markdown(
         for w in watchlist_rows:
             px_s = f"{w['current_price']:.2f}" if w.get("current_price") is not None else "-"
             tp_s = f"{w['target_price']:.2f}" if w.get("target_price") is not None else "-"
+            if w.get("target_price_stale"):
+                tp_s = f"{tp_s} (过期)"
             up_s = f"{w['upside_pct']:+.1f}%" if w.get("upside_pct") is not None else "-"
             note = "、".join(w.get("red_flags") or []) or "无红旗"
             lines.append(
@@ -696,6 +791,16 @@ def render_diff_markdown(
         lines.append("- 本期无新触发高赔率线的优质标的。")
     lines.append("")
 
+    stale_warns = diff_result.get("stale_target_warnings") or []
+    if stale_warns:
+        lines.append(f"## 3b. 目标价过期待重算提示（已拦截误报买点，共 {len(stale_warns)}）")
+        for item in stale_warns:
+            lines.append(
+                f"- **{item.get('name') or item.get('symbol')}**（`{item.get('symbol')}`）："
+                f"表面 Upside `{item.get('curr_upside_pct')}%`，原因：`{item.get('target_price_stale_reason') or '目标价已过期'}`"
+            )
+        lines.append("")
+
     grades = diff_result.get("grade_changes") or []
     lines.append(f"## 4. FQE 评级变动明细（{len(grades)}）")
     if grades:
@@ -731,6 +836,12 @@ def render_diff_markdown(
             )
     else:
         lines.append("- 本期无核心投资逻辑证伪或待复核预警。")
+
+    if failed_symbols:
+        lines.append("")
+        lines.append(f"## 7. 失败标的明细（{len(failed_symbols)}）")
+        for fitem in failed_symbols[:30]:
+            lines.append(f"- `{fitem.get('symbol')}`：{fitem.get('error')}")
 
     return "\n".join(lines) + "\n"
 
@@ -803,20 +914,28 @@ def run_recurring_snapshot(
 
     live_prices: dict[str, float | None] = {}
     if refresh_live_prices and ledgers and is_live_run:
-        price_items = [(sym, _infer_market(sym, led)) for sym, led in ledgers.items()]
+        cn_syms = [sym for sym, led in ledgers.items() if _infer_market(sym, led) == "CN"]
+        if cn_syms:
+            live_prices.update(fetch_cn_live_prices_batch(cn_syms, as_of=eff_as_of))
+        fallback_items = [
+            (sym, _infer_market(sym, led))
+            for sym, led in ledgers.items()
+            if sym not in live_prices
+        ]
+        if fallback_items:
+            def _fetch_px(item: tuple[str, str]) -> tuple[str, float | None]:
+                s, m = item
+                return s, fetch_yahoo_live_price(s, m)
 
-        def _fetch_px(item: tuple[str, str]) -> tuple[str, float | None]:
-            s, m = item
-            return s, fetch_yahoo_live_price(s, m)
-
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-            for s, px in ex.map(_fetch_px, price_items):
-                if px is not None:
-                    live_prices[s] = px
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                for s, px in ex.map(_fetch_px, fallback_items):
+                    if px is not None:
+                        live_prices[s] = px
 
     records: list[dict[str, Any]] = []
     peak_warnings: list[dict[str, Any]] = []
     watchlist_rows: list[dict[str, Any]] = []
+    failed_symbols: list[dict[str, str]] = []
     ks_counts = {"PASS": 0, "WATCH": 0, "REDUCE": 0, "VETO": 0}
     grade_counts = {"A": 0, "B": 0, "C": 0, "D": 0}
 
@@ -837,7 +956,8 @@ def run_recurring_snapshot(
                 for rf in (vp.get("red_flags") or [])
                 if isinstance(rf, dict) and rf.get("rule_id")
             ]
-        except Exception:
+        except Exception as exc:
+            failed_symbols.append({"symbol": sym, "error": f"{type(exc).__name__}: {exc}"})
             continue
 
         if action in ks_counts:
@@ -850,6 +970,29 @@ def run_recurring_snapshot(
         target_px = _finite_float(vt.get("target_price"))
         if target_px is None:
             target_px = _finite_float(md.get("target_price"))
+        val_as_of = str(vt.get("valuation_as_of") or md.get("valuation_as_of") or "").strip()[:10]
+        latest_pub_date = max(
+            (
+                str(p.get("published_date") or p.get("known_at") or "")[:10]
+                for p in (working.get("periods") or [])
+                if isinstance(p, dict)
+            ),
+            default="",
+        )
+        target_price_stale = False
+        target_price_stale_reason = ""
+        if val_as_of:
+            if latest_pub_date and val_as_of < latest_pub_date:
+                target_price_stale = True
+                target_price_stale_reason = f"存在新财报 ({latest_pub_date} > 目标价基准 {val_as_of})"
+            else:
+                try:
+                    age_days = (dt.date.fromisoformat(eff_as_of[:10]) - dt.date.fromisoformat(val_as_of)).days
+                    if age_days > 120:
+                        target_price_stale = True
+                        target_price_stale_reason = f"目标价超过 120 天未复核 ({age_days} 天)"
+                except ValueError:
+                    pass
         live_px = _finite_float(live_prices.get(sym))
         if live_px is None:
             live_px = _finite_float(md.get("price"))
@@ -880,6 +1023,9 @@ def run_recurring_snapshot(
             "industry": working.get("industry") or "",
             "current_price": round(live_px, 2) if live_px is not None else None,
             "target_price": round(effective_target_px, 2) if effective_target_px is not None else None,
+            "valuation_as_of": val_as_of or None,
+            "target_price_stale": target_price_stale,
+            "target_price_stale_reason": target_price_stale_reason,
             "upside_pct": upside_pct,
             "live_price_refreshed": sym in live_prices,
             "fqe_grade": grade,
@@ -908,6 +1054,7 @@ def run_recurring_snapshot(
         watchlist_rows=watchlist_rows,
         live_prices_refreshed=len(live_prices),
         interims_refreshed=interims_refreshed,
+        failed_symbols=failed_symbols,
     )
     _append_observation_log(
         snap_path,
@@ -922,6 +1069,8 @@ def run_recurring_snapshot(
         "as_of": eff_as_of,
         "prev_as_of": prev_as_of,
         "total_stocks": len(records),
+        "failed_count": len(failed_symbols),
+        "failed_symbols": failed_symbols,
         "live_prices_refreshed": len(live_prices),
         "interims_refreshed": interims_refreshed,
         "counts": counts,
@@ -932,6 +1081,7 @@ def run_recurring_snapshot(
             "newly_entered_pass_watch": len(diff_result["newly_entered_pass_watch"]),
             "deteriorated_to_reduce_veto": len(diff_result["deteriorated_to_reduce_veto"]),
             "new_upside_triggers": len(diff_result["new_upside_triggers"]),
+            "stale_target_warnings": len(diff_result.get("stale_target_warnings") or []),
             "grade_changes": len(diff_result["grade_changes"]),
             "thesis_falsifications": len(diff_result.get("thesis_falsifications") or []),
         },
@@ -962,6 +1112,7 @@ def run_recurring_snapshot(
         "as_of": eff_as_of,
         "prev_as_of": prev_as_of,
         "total_stocks": len(records),
+        "failed_symbols": failed_symbols,
         "live_prices_refreshed": len(live_prices),
         "interims_refreshed": interims_refreshed,
         "counts": counts,

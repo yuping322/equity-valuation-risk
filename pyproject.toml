@@ -59,3 +59,6 @@ where = ["src"]
 pythonpath = ["src", "."]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "live: Opt-in live network smoke tests requiring TUSHARE_TOKEN",
+]

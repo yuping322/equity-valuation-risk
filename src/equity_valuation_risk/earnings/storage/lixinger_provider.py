@@ -267,8 +267,9 @@ class LixingerEarningsProvider(MarketDataProvider):
         limit: int = 100,
         stock_codes: list[str] | None = None,
         exclude_b_shares: bool = True,
+        target_date: date | None = None,
     ) -> list[EarningsEventSnapshot]:
-        """拉取指定报告期（如 '20251231'）的业绩预告快照，支持按自选股列表过滤。"""
+        """拉取指定报告期（如 '20251231'）的业绩预告快照，支持按自选股列表或公告日过滤。"""
         df = self._yjyg_fetcher(period)
         if df is None or df.empty:
             return []
@@ -326,8 +327,14 @@ class LixingerEarningsProvider(MarketDataProvider):
                     entry["last_np_wan"] = last_val / 1e4
                 entry["ann_date"] = ann_d
 
+        # Filter by target_date BEFORE slicing limit, and sort newest-first deterministically
+        entries = list(grouped.values())
+        if target_date is not None:
+            entries = [e for e in entries if e["ann_date"] == target_date]
+        entries.sort(key=lambda e: (-e["ann_date"].toordinal(), e["pure_code"]))
+
         snapshots: list[EarningsEventSnapshot] = []
-        for entry in list(grouped.values())[:limit]:
+        for entry in entries[:limit]:
             if entry["np_mid_wan"] is None:
                 continue
             ann_d = entry["ann_date"]
@@ -368,10 +375,17 @@ class LixingerEarningsProvider(MarketDataProvider):
         return snapshots
 
     def fetch_daily_events(self, trade_date: date) -> list[EarningsEventSnapshot]:
+        import inspect
+
         events: list[EarningsEventSnapshot] = []
         seen: set[tuple[str, str]] = set()
+        supports_target = "target_date" in inspect.signature(self.fetch_forecast_batch).parameters
         for period in resolve_candidate_periods(trade_date):
-            for ev in self.fetch_forecast_batch(period=period, limit=500):
+            if supports_target:
+                batch = self.fetch_forecast_batch(period=period, limit=500, target_date=trade_date)
+            else:
+                batch = self.fetch_forecast_batch(period=period, limit=500)
+            for ev in batch:
                 key = (ev.stock_code, ev.report_period)
                 if ev.t0_trade_date == trade_date and key not in seen:
                     seen.add(key)
