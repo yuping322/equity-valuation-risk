@@ -210,7 +210,13 @@ def render_research_memo(
         if is_financial_arch:
             lines.append("| 工业盈利口径 (ROIC/NOPAT/FCF) | N/A（金融分型不适用，应采用 ROE / NIM / 不良率 / 拨备覆盖率 / CET1 核验） |")
         else:
-            lines.append(f"| Clean ROIC | {_fmt_pct(norm.get('clean_roic'))} |")
+            roic_str = (
+                "N/A（净投入资本为负或趋近于零，不适用 ROIC）"
+                if norm.get("clean_roic") is None
+                and norm.get("clean_roic_status") == "negative_or_near_zero_invested_capital"
+                else _fmt_pct(norm.get("clean_roic"))
+            )
+            lines.append(f"| Clean ROIC | {roic_str} |")
             lines.append(f"| Clean NOPAT / Clean FCF | {_fmt_num(norm.get('clean_nopat'))} / {_fmt_num(norm.get('clean_fcf'))} |")
             lines.append(f"| Clean 净债务 | {_fmt_num(norm.get('clean_net_debt'))} |")
         if isinstance(exp, dict) and exp:

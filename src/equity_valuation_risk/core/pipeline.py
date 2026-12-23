@@ -65,6 +65,7 @@ def evaluate_ledger(
         base_rate_table=base_rate_table,
         decision_at=eff_decision_at,
         fixed_wacc=fixed_wacc,
+        allow_owner_earnings_fallback=True,
     )
 
     pit_periods = (

@@ -350,6 +350,7 @@ def _dispatch_screen(args: list[str]) -> int:
     parser.add_argument("--max-new", type=int, default=15, help="Max featured new entrants in weekly report.")
     parser.add_argument("--max-turnaround", type=int, default=5, help="Max Track K turnaround picks.")
     parser.add_argument("--max-per-industry", type=int, default=2, help="Max featured picks per industry (0 disables cap).")
+    parser.add_argument("--max-per-macro", type=int, default=0, help="Max featured picks per macro bucket (0 disables cap).")
     parser.add_argument("--include-financial", action="store_true", help="Include banking/insurance/brokerage stocks.")
     parser.add_argument("--no-val-history", action="store_true", help="Skip 5Y valuation percentile sampling.")
     parser.add_argument(
@@ -423,6 +424,7 @@ def _dispatch_screen(args: list[str]) -> int:
         max_total_new=ns.max_new,
         max_turnaround=ns.max_turnaround,
         max_per_industry=ns.max_per_industry,
+        max_per_macro=ns.max_per_macro,
         warnings=warnings,
     )
     if ns.as_json:

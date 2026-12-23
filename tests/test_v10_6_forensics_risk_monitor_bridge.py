@@ -14,7 +14,6 @@ from equity_valuation_risk.core.ledger import (
 )
 from equity_valuation_risk.deep_research.bridge import (
     ledger_to_forensics_payload,
-    ledger_to_risk_monitor_features,
     run_ledger_risk_monitor,
     run_research_workbench,
 )
@@ -193,7 +192,8 @@ def test_healthy_workbench_wires_forensics_risk_monitor_and_memo(tmp_path: Path)
     )
     assert "risk_monitor" in res["modules"]
     assert "forensics" in res["modules"]
-    assert res["modules"]["risk_monitor"]["gate_action"] == "PASS"
+    assert res["modules"]["risk_monitor"]["gate_action"] in {"PASS", "DEGRADED"}
+    assert res["modules"]["risk_monitor"]["triggered_count"] == 0
     assert res["modules"]["forensics"]["forensics_gate"]["gate_action"] == "PASS"
     assert (case_dir / "forensics" / "forensics_gate.json").is_file()
     assert (case_dir / "forensics" / "red_flag_graph.json").is_file()

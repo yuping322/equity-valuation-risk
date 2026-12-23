@@ -631,7 +631,51 @@ class TushareProvider:
                 "sw_l3_industry": industry,
             }
 
-        # 4. Governance snapshot (pledge_stat + auditor change detection + ST flag)
+        # 4. Trading microstructure & Governance snapshot (strictly PIT-filtered)
+        cutoff_dt = date.fromisoformat(cutoff)
+        cutoff_ymd = cutoff.replace("-", "")
+
+        # 4a. Daily price/turnover (adv_20d, price_return_5d, price_drawdown_60d_pct)
+        adv_20d = 0.0
+        price_return_5d: float | None = None
+        price_drawdown_60d_pct = 0.0
+        daily_start_ymd = (cutoff_dt - timedelta(days=110)).strftime("%Y%m%d")
+        daily_rows = self._safe_query(
+            "daily",
+            {"ts_code": ts_code, "start_date": daily_start_ymd, "end_date": cutoff_ymd},
+            warnings,
+            missing_endpoints,
+        )
+        daily_rows = [
+            r for r in daily_rows
+            if (td := _fmt_ymd_iso(r.get("trade_date"))) and td <= cutoff
+        ]
+        daily_rows.sort(key=lambda r: _fmt_ymd_iso(r.get("trade_date")))
+        if daily_rows:
+            # Tushare daily.amount is in thousands of CNY (千元)
+            amts = []
+            closes = []
+            for r in daily_rows:
+                a_val, _ = parse_optional_float(r.get("amount"))
+                c_val, _ = parse_optional_float(r.get("close"))
+                if a_val is not None and a_val > 0:
+                    amts.append(a_val * 1000.0)
+                if c_val is not None and c_val > 0:
+                    closes.append(c_val)
+            if amts:
+                recent_amts = amts[-20:]
+                adv_20d = round(sum(recent_amts) / len(recent_amts), 2)
+            if len(closes) >= 6 and closes[-6] > 0:
+                price_return_5d = round(closes[-1] / closes[-6] - 1.0, 4)
+            if closes:
+                hi_60 = max(closes[-60:])
+                if hi_60 > 0:
+                    price_drawdown_60d_pct = round(max(0.0, (1.0 - closes[-1] / hi_60) * 100.0), 2)
+        if market_data is not None:
+            market_data["adv_20d"] = adv_20d
+            market_data["price_return_5d"] = price_return_5d
+
+        # 4b. Equity pledge (pledge_stat)
         pledge_rows = self._safe_query(
             "pledge_stat", {"ts_code": ts_code}, warnings, missing_endpoints
         )
@@ -647,6 +691,155 @@ class TushareProvider:
             if pr is not None:
                 pledge_ratio = pr
 
+        # 4c. Restricted share lockup unlocks (share_float, next 90d, PIT ann_date <= cutoff)
+        lockup_unlock_30d_pct = 0.0
+        lockup_unlock_90d_pct = 0.0
+        lockup_unlock_adv_multiple = 0.0
+        days_to_next_unlock: int | None = None
+        lockup_data_verified = False
+        pre_missing_len = len(missing_endpoints)
+        sf_end_ymd = (cutoff_dt + timedelta(days=95)).strftime("%Y%m%d")
+        sf_rows = self._safe_query(
+            "share_float",
+            {"ts_code": ts_code, "start_date": cutoff_ymd, "end_date": sf_end_ymd},
+            warnings,
+            missing_endpoints,
+        )
+        if "share_float" not in missing_endpoints[pre_missing_len:]:
+            lockup_data_verified = True
+            days_to_next_unlock = 999
+            mcap_now = float((market_data or {}).get("market_cap") or 0.0)
+            for r in sf_rows:
+                ann_d = _fmt_ymd_iso(r.get("ann_date"))
+                if ann_d and ann_d > cutoff:
+                    continue
+                flt_d = _fmt_ymd_iso(r.get("float_date"))
+                if not flt_d or flt_d < cutoff:
+                    continue
+                delta_days = (date.fromisoformat(flt_d) - cutoff_dt).days
+                if delta_days > 90:
+                    continue
+                ratio_val, _ = parse_optional_float(r.get("float_ratio"))
+                if ratio_val is not None and ratio_val > 0:
+                    # Tushare share_float.float_ratio is in % (e.g. 5.2 means 5.2%) or decimal (<1);
+                    # if float_share & shares_outstanding exist, derive exact pct directly
+                    flt_sh, _ = parse_optional_float(r.get("float_share"))
+                    tot_sh = float((market_data or {}).get("shares_outstanding") or 0.0)
+                    if flt_sh is not None and flt_sh > 0 and tot_sh > 0:
+                        pct = (flt_sh / tot_sh) * 100.0
+                    else:
+                        pct = ratio_val * 100.0 if ratio_val <= 1.0 else ratio_val
+                    lockup_unlock_90d_pct += pct
+                    if delta_days <= 30:
+                        lockup_unlock_30d_pct += pct
+                    if delta_days < days_to_next_unlock:
+                        days_to_next_unlock = delta_days
+            lockup_unlock_30d_pct = round(lockup_unlock_30d_pct, 4)
+            lockup_unlock_90d_pct = round(lockup_unlock_90d_pct, 4)
+            if lockup_unlock_90d_pct > 0 and mcap_now > 0 and adv_20d > 0:
+                lockup_unlock_adv_multiple = round((mcap_now * (lockup_unlock_90d_pct / 100.0)) / adv_20d, 4)
+
+        # 4d. Major holder reductions (stk_holdertrade, trailing 180d, PIT ann_date <= cutoff)
+        major_holder_reduction_pct = 0.0
+        reduction_pressure_days: float | None = None
+        holdertrade_data_verified = False
+        pre_missing_len = len(missing_endpoints)
+        ht_start_ymd = (cutoff_dt - timedelta(days=180)).strftime("%Y%m%d")
+        ht_rows = self._safe_query(
+            "stk_holdertrade",
+            {"ts_code": ts_code, "start_date": ht_start_ymd, "end_date": cutoff_ymd},
+            warnings,
+            missing_endpoints,
+        )
+        if "stk_holdertrade" not in missing_endpoints[pre_missing_len:]:
+            holdertrade_data_verified = True
+            for r in ht_rows:
+                ann_d = _fmt_ymd_iso(r.get("ann_date"))
+                if ann_d and ann_d > cutoff:
+                    continue
+                if str(r.get("in_de") or "").strip().upper() != "DE":
+                    continue
+                chg_r, _ = parse_optional_float(r.get("change_ratio"))
+                if chg_r is not None and chg_r > 0:
+                    major_holder_reduction_pct += chg_r
+            major_holder_reduction_pct = round(major_holder_reduction_pct, 4)
+            mcap_now = float((market_data or {}).get("market_cap") or 0.0)
+            if major_holder_reduction_pct > 0 and mcap_now > 0 and adv_20d > 0:
+                reduction_pressure_days = round((mcap_now * (major_holder_reduction_pct / 100.0)) / adv_20d, 2)
+            else:
+                reduction_pressure_days = 0.0
+
+        # 4e. Top-10 shareholder structure & 4Q turnover (top10_holders, PIT ann_date <= cutoff)
+        controller_stability_gap: float | None = None
+        top10_holder_turnover_4q: float | None = None
+        institutional_holder_ratio_change_4q: float | None = None
+        t10_start_ymd = (cutoff_dt - timedelta(days=560)).strftime("%Y%m%d")
+        t10_rows = self._safe_query(
+            "top10_holders",
+            {"ts_code": ts_code, "start_date": t10_start_ymd, "end_date": cutoff_ymd},
+            warnings,
+            missing_endpoints,
+        )
+        by_end: dict[str, list[dict[str, Any]]] = {}
+        for r in t10_rows:
+            ann_d = _fmt_ymd_iso(r.get("ann_date"))
+            end_d = _fmt_ymd_iso(r.get("end_date"))
+            if not end_d or end_d > cutoff:
+                continue
+            if ann_d and ann_d > cutoff:
+                continue
+            by_end.setdefault(end_d, []).append(r)
+        if by_end:
+            sorted_ends = sorted(by_end.keys())
+            latest_end = sorted_ends[-1]
+            # Deduplicate by holder_name within period, keep top 10 by hold_ratio
+            def _clean_top10(rows_in: list[dict[str, Any]]) -> list[tuple[str, float, str]]:
+                seen: dict[str, tuple[float, str]] = {}
+                for row in rows_in:
+                    hname = str(row.get("holder_name") or "").strip()
+                    if not hname:
+                        continue
+                    hr, _ = parse_optional_float(row.get("hold_ratio"))
+                    if hr is None:
+                        continue
+                    htype = str(row.get("holder_type") or "").strip()
+                    if hname not in seen or hr > seen[hname][0]:
+                        seen[hname] = (hr, htype)
+                items = [(k, v[0], v[1]) for k, v in seen.items()]
+                items.sort(key=lambda x: -x[1])
+                return items[:10]
+
+            lat_top = _clean_top10(by_end[latest_end])
+            if len(lat_top) >= 2:
+                controller_stability_gap = round(max(0.0, (lat_top[0][1] - lat_top[1][1]) / 100.0), 4)
+            elif len(lat_top) == 1:
+                controller_stability_gap = round(max(0.0, lat_top[0][1] / 100.0), 4)
+
+            # Find reference quarter ~4 quarters (~300-450 days) prior
+            lat_dt = date.fromisoformat(latest_end)
+            ref_end = None
+            for cand_end in reversed(sorted_ends[:-1]):
+                gap_d = (lat_dt - date.fromisoformat(cand_end)).days
+                if 270 <= gap_d <= 460:
+                    ref_end = cand_end
+                    break
+            if ref_end is not None and lat_top:
+                ref_top = _clean_top10(by_end[ref_end])
+                if ref_top:
+                    lat_names = {x[0] for x in lat_top}
+                    ref_names = {x[0] for x in ref_top}
+                    denom = max(len(lat_names), 1)
+                    top10_holder_turnover_4q = round(len(lat_names - ref_names) / denom, 4)
+
+                    def _is_inst(hname: str, htype: str) -> bool:
+                        if htype and any(k in htype for k in ("自然人", "个人")):
+                            return False
+                        return len(hname) > 4
+
+                    lat_inst = sum(x[1] for x in lat_top if _is_inst(x[0], x[2])) / 100.0
+                    ref_inst = sum(x[1] for x in ref_top if _is_inst(x[0], x[2])) / 100.0
+                    institutional_holder_ratio_change_4q = round(lat_inst - ref_inst, 4)
+
         auditor_changed = False
         fy_auditors = [
             (end_iso, str(audit_by_end[end_iso].get("audit_agency") or "").strip())
@@ -658,6 +851,18 @@ class TushareProvider:
 
         governance = {
             "pledge_ratio_pct": pledge_ratio,
+            "lockup_unlock_30d_pct": lockup_unlock_30d_pct,
+            "lockup_unlock_90d_pct": lockup_unlock_90d_pct,
+            "lockup_unlock_adv_multiple": lockup_unlock_adv_multiple,
+            "days_to_next_unlock": days_to_next_unlock,
+            "lockup_data_verified": lockup_data_verified,
+            "major_holder_reduction_pct": major_holder_reduction_pct,
+            "reduction_pressure_days": reduction_pressure_days,
+            "holdertrade_data_verified": holdertrade_data_verified,
+            "controller_stability_gap": controller_stability_gap,
+            "top10_holder_turnover_4q": top10_holder_turnover_4q,
+            "institutional_holder_ratio_change_4q": institutional_holder_ratio_change_4q,
+            "price_drawdown_60d_pct": price_drawdown_60d_pct,
             "auditor_changed_recently": auditor_changed,
             "is_st": _is_st_name(name),
             "inquiry_letters": [],

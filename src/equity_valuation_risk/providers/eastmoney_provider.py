@@ -30,6 +30,7 @@ DEFAULT_USER_AGENT = (
 DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 EMWEB_SURVEY_URL = "https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax"
 EMWEB_FINANCE_BASE = "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis"
+PUSH2_QUOTE_URL = "https://push2.eastmoney.com/api/qt/stock/get"
 
 # EastMoney emweb companyType codes -> canonical fs_type
 COMPANY_TYPE_TO_FS_TYPE: dict[str, str] = {
@@ -43,7 +44,7 @@ _CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORE
 
 
 def _to_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool) or val == "" or val == "--":
+    if val is None or isinstance(val, bool) or val in ("", "-", "--"):
         return None
     try:
         f = float(val)
@@ -134,6 +135,68 @@ class EastMoneyProvider:
         except Exception as exc:
             warnings.append(f"eastmoney:CompanySurvey failed: {exc}")
             return {}
+
+    def _fetch_quote_snapshot(
+        self,
+        code: str,
+        exchange: str,
+        warnings: list[str],
+    ) -> dict[str, Any]:
+        """Fetch live price, share count, market cap, and valuation multiples from EastMoney push2."""
+        mkt = "1" if exchange.upper() == "SH" else "0"
+        secid = f"{mkt}.{code}"
+        try:
+            res = self._get_cached_json(
+                PUSH2_QUOTE_URL,
+                {
+                    "secid": secid,
+                    "fields": "f43,f57,f58,f84,f85,f116,f117,f162,f167,f170",
+                },
+                ttl_seconds=1800,
+            )
+            data = res.get("data") if isinstance(res, dict) else None
+            if not isinstance(data, dict):
+                return {}
+        except Exception as exc:
+            warnings.append(f"eastmoney:push2 quote failed: {exc}")
+            return {}
+
+        raw_price = _to_float(data.get("f43"))
+        price = round(raw_price / 100.0, 4) if raw_price is not None and raw_price > 0.0 else 0.0
+
+        raw_shares = _to_float(data.get("f84"))
+        shares_outstanding = raw_shares if raw_shares is not None and raw_shares > 0.0 else 0.0
+
+        raw_mcap = _to_float(data.get("f116"))
+        if raw_mcap is not None and raw_mcap > 0.0:
+            market_cap = raw_mcap
+        elif price > 0.0 and shares_outstanding > 0.0:
+            market_cap = round(price * shares_outstanding, 2)
+        else:
+            market_cap = 0.0
+
+        if shares_outstanding <= 0.0 and price > 0.0 and market_cap > 0.0:
+            shares_outstanding = round(market_cap / price, 2)
+
+        raw_fmcap = _to_float(data.get("f117"))
+        float_market_cap = raw_fmcap if raw_fmcap is not None and raw_fmcap > 0.0 else 0.0
+
+        raw_pe = _to_float(data.get("f162"))
+        pe_ttm = round(raw_pe / 100.0, 4) if raw_pe is not None else None
+
+        raw_pb = _to_float(data.get("f167"))
+        pb = round(raw_pb / 100.0, 4) if raw_pb is not None else None
+
+        quote_name = str(data.get("f58") or "").strip()
+        return {
+            "price": price,
+            "shares_outstanding": shares_outstanding,
+            "market_cap": market_cap,
+            "float_market_cap": float_market_cap,
+            "pe_ttm": pe_ttm,
+            "pb": pb,
+            "name": quote_name,
+        }
 
     def _fetch_datacenter_report(
         self,
@@ -330,7 +393,7 @@ class EastMoneyProvider:
             "da": _f0(_g("FA_IR_DEPR")),
             "monetary_funds": _f0(monetary_funds),
             "cash_and_equivalents_end": _f0(cash_and_equivalents_end),
-            "interest_income": _f0(_g("FE_INTEREST_INCOME")),
+            "interest_income": abs(_f0(_g("FE_INTEREST_INCOME"))),
             "interest_expense": _f0(_g("FE_INTEREST_EXPENSE")),
             "short_term_debt": _f0(_g("SHORT_LOAN")),
             "noncurrent_liab_1y": _f0(_g("NONCURRENT_LIAB_1YEAR")),
@@ -456,11 +519,23 @@ class EastMoneyProvider:
             "delist_risk_flags": ["ST_DESIGNATED"] if is_st else [],
         }
 
+        exchange = secucode.split(".")[-1] if "." in secucode else ""
+        quote = self._fetch_quote_snapshot(code, exchange, warnings)
+        if not name and quote.get("name"):
+            name = str(quote["name"])
+        if quote.get("price", 0.0) > 0.0 and as_of_dt < date.today() - timedelta(days=7):
+            warnings.append(
+                "eastmoney:push2 quote reflects latest market snapshot rather than historical as_of price"
+            )
+
         market_data = {
             "as_of": as_of_date,
-            "price": 0.0,
-            "shares_outstanding": 0.0,
-            "market_cap": 0.0,
+            "price": quote.get("price", 0.0),
+            "shares_outstanding": quote.get("shares_outstanding", 0.0),
+            "market_cap": quote.get("market_cap", 0.0),
+            "float_market_cap": quote.get("float_market_cap", 0.0),
+            "pe_ttm": quote.get("pe_ttm"),
+            "pb": quote.get("pb"),
             "sw_l3_industry": industry_name,
         }
 

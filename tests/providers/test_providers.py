@@ -634,7 +634,9 @@ def test_lixinger_official_ps_fields_pledge_and_st_false_positive_guard() -> Non
     assert raw["periods"][0]["income_tax"] == pytest.approx(15e6)
 
     # Verify pcar regulatory measure triggers VETO even without Chinese keywords in title
-    from equity_valuation_risk.core.gate.rules import evaluate_audit_restatement_regulatory
+    from equity_valuation_risk.core.gate.rules import (
+        evaluate_audit_restatement_regulatory,
+    )
     from equity_valuation_risk.core.ledger import GovernanceSnapshot
     from equity_valuation_risk.core.verdict import GateAction
 
@@ -728,3 +730,52 @@ def test_lixinger_live_schema_sw2021_l3_without_level_and_profile_fallback() -> 
     assert ledger["market_data"]["sw_l3_industry"] == "白酒"
 
 
+def test_eastmoney_provider_push2_quote_backfill_and_fallback() -> None:
+    """EastMoneyProvider backfills price, shares_outstanding, market_cap, pe_ttm, and pb from push2."""
+    def _mock_em_with_quote(url: str, params: dict[str, Any] | None) -> Any:
+        params = params or {}
+        if "push2.eastmoney.com" in url:
+            assert params.get("secid") == "1.688578"
+            return {
+                "data": {
+                    "f43": 7948,
+                    "f57": "688578",
+                    "f58": "艾力斯",
+                    "f84": 450000000.0,
+                    "f85": 450000000.0,
+                    "f116": 35766000000.0,
+                    "f117": 35766000000.0,
+                    "f162": 1150,
+                    "f167": 400,
+                    "f170": -139,
+                }
+            }
+        if "CompanySurvey" in url:
+            return {"jbzl": [{"SECURITY_NAME_ABBR": "艾力斯", "EM2016": "生物医药"}]}
+        if "RPT_F10_FINANCE_MAINFINADATA" in str(params.get("reportName")):
+            return {"result": {"data": []}}
+        return {"result": {"data": []}}
+
+    em = EastMoneyProvider(get_json_fn=_mock_em_with_quote, rate_limiter=RateLimiter(1000.0))
+    ledger = em.fetch_ledger("688578.SH", "2026-12-22")
+    md = ledger["market_data"]
+    assert md["price"] == pytest.approx(79.48)
+    assert md["shares_outstanding"] == pytest.approx(450000000.0)
+    assert md["market_cap"] == pytest.approx(35766000000.0)
+    assert md["float_market_cap"] == pytest.approx(35766000000.0)
+    assert md["pe_ttm"] == pytest.approx(11.5)
+    assert md["pb"] == pytest.approx(4.0)
+
+    # Graceful fallback when push2 returns "-" placeholders or raises
+    def _mock_em_dash_quote(url: str, params: dict[str, Any] | None) -> Any:
+        if "push2.eastmoney.com" in url:
+            return {"data": {"f43": "-", "f84": "-", "f116": "-", "f162": "-", "f167": "-"}}
+        if "CompanySurvey" in url:
+            return {"jbzl": [{"SECURITY_NAME_ABBR": "艾力斯"}]}
+        return {"result": {"data": []}}
+
+    em_dash = EastMoneyProvider(get_json_fn=_mock_em_dash_quote, rate_limiter=RateLimiter(1000.0))
+    ledger_dash = em_dash.fetch_ledger("688578.SH", "2026-12-22")
+    assert ledger_dash["market_data"]["price"] == 0.0
+    assert ledger_dash["market_data"]["shares_outstanding"] == 0.0
+    assert ledger_dash["market_data"]["pe_ttm"] is None

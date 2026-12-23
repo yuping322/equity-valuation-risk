@@ -616,9 +616,29 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
         ar_chg = interim.get("ar_vs_fy_pct")
         inv_chg = interim.get("inv_vs_fy_pct")
         pay_chg = interim.get("payables_vs_fy_pct")
+        ar_to_ann_rev: float | None = None
+        raw_ar_ratio = interim.get("ar_to_ann_rev_pct")
+        if isinstance(raw_ar_ratio, (int, float)):
+            ar_to_ann_rev = float(raw_ar_ratio)
+        else:
+            i_ar = interim.get("accounts_receivable")
+            i_rev = interim.get("revenue")
+            if isinstance(i_ar, (int, float)) and isinstance(i_rev, (int, float)) and i_rev > 0:
+                p_str = str(i_per or "")
+                ann_mult = (
+                    4.0 if p_str.endswith("-03-31")
+                    else (2.0 if p_str.endswith("-06-30")
+                          else (4.0 / 3.0 if p_str.endswith("-09-30") else 1.0))
+                )
+                ar_to_ann_rev = float(i_ar) / (float(i_rev) * ann_mult) * 100.0
+        # Materiality gate: suppress small-base AR noise when AR / annualized revenue < 10%
+        ar_material = ar_to_ann_rev is None or ar_to_ann_rev >= 10.0
         wc_notes = []
-        if isinstance(ar_chg, (int, float)) and ar_chg >= 35.0:
-            wc_notes.append(f"应收账款较上年末增长 +{ar_chg:.1f}%")
+        if isinstance(ar_chg, (int, float)) and ar_chg >= 35.0 and ar_material:
+            ar_note = f"应收账款较上年末增长 +{ar_chg:.1f}%"
+            if ar_to_ann_rev is not None:
+                ar_note += f"（AR/年化营收 {ar_to_ann_rev:.1f}%）"
+            wc_notes.append(ar_note)
         if isinstance(inv_chg, (int, float)) and inv_chg >= 35.0:
             wc_notes.append(f"存货较上年末增长 +{inv_chg:.1f}%")
         if wc_notes:

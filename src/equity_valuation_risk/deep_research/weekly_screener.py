@@ -368,6 +368,8 @@ def run_weekly_screen(
     max_total_new: int = 15,
     max_turnaround: int = 5,
     max_per_industry: int = 2,
+    max_per_macro: int = 0,
+    enforce_cyclical_guardrail: bool = True,
     warnings: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run weekly 8-track subjective screen, diff against prior week, and write Markdown/JSON/CSV."""
@@ -433,16 +435,27 @@ def run_weekly_screen(
     featured_new: list[dict[str, Any]] = []
     seen_featured: set[str] = set()
     featured_ind_counts: Counter[str] = Counter()
+    featured_macro_counts: Counter[str] = Counter()
 
     def _can_take_featured(row: dict[str, Any]) -> bool:
         if len(featured_new) >= max_total_new or str(row["ticker"]) in seen_featured:
             return False
-        return not (ind_cap is not None and featured_ind_counts[_ind_key(row)] >= ind_cap)
+        if enforce_cyclical_guardrail and row.get("cyclical_guardrail_pass") is False:
+            return False
+        if ind_cap is not None and featured_ind_counts[_ind_key(row)] >= ind_cap:
+            return False
+        if max_per_macro and max_per_macro > 0:
+            for b in row.get("macro_buckets") or []:
+                if featured_macro_counts[b] >= max_per_macro:
+                    return False
+        return True
 
     def _take_featured(row: dict[str, Any]) -> None:
         featured_new.append(row)
         seen_featured.add(str(row["ticker"]))
         featured_ind_counts[_ind_key(row)] += 1
+        for b in row.get("macro_buckets") or []:
+            featured_macro_counts[b] += 1
 
     # First prioritize multi-family / multi-track resonance (n_tracks >= 2)
     for r in actionable_new:
@@ -565,6 +578,7 @@ def run_weekly_screen(
             "as_of": eff_as_of,
             "prev_as_of": prev_as_of,
             "is_baseline": is_baseline,
+            "is_baseline_run": is_baseline,
             "max_per_industry": ind_cap,
             "summary": screener_res.get("summary") or {},
             "macro_counts": dict(macro_counter),

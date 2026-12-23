@@ -10,6 +10,8 @@ Pure stdlib + core.ledger/core.verdict module implementing:
 
 from __future__ import annotations
 
+import statistics
+
 from equity_valuation_risk.core.expectations.base_rates import BaseRateTable
 from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
 from equity_valuation_risk.core.verdict import (
@@ -171,6 +173,7 @@ def evaluate_expectations(
     terminal_growth: float = 0.02,
     decision_at: str | None = None,
     fixed_wacc: float | None = None,
+    allow_owner_earnings_fallback: bool = False,
 ) -> ExpectationsValuation:
     """Evaluate floor values (Asset & EPV), reverse-DCF implied growth, base rate, and regime."""
     notes: list[str] = []
@@ -293,6 +296,26 @@ def evaluate_expectations(
         )
         if dcf_note:
             notes.append(dcf_note)
+        if (
+            implied_5y_fcf_cagr is None
+            and allow_owner_earnings_fallback
+            and normalized.clean_fcf <= 0.0
+            and normalized.clean_nopat > 0.0
+        ):
+            implied_5y_fcf_cagr, fallback_note = solve_implied_fcf_cagr(
+                target_ev=enterprise_value,
+                base_fcf=normalized.clean_nopat,
+                wacc=wacc,
+                fade_years=fade_years,
+                terminal_growth=terminal_growth,
+            )
+            notes.append(
+                f"Owner-earnings fallback: clean_fcf ({normalized.clean_fcf:.2f}) <= 0 with positive "
+                f"clean_nopat ({normalized.clean_nopat:.2f}); used clean_nopat as steady-state FCF proxy "
+                f"(expansion Capex / WC growth excluded)."
+            )
+            if fallback_note:
+                notes.append(fallback_note)
         if implied_5y_fcf_cagr is None and "implied_5y_fcf_cagr" not in blocked_metrics:
             blocked_metrics.append("implied_5y_fcf_cagr")
 
@@ -311,7 +334,20 @@ def evaluate_expectations(
 
     margin_of_safety_pct: float | None = None
     if not price_missing and clean_epv_per_share > 0.0:
-        margin_of_safety_pct = (clean_epv_per_share - price) / clean_epv_per_share
+        raw_mos = (clean_epv_per_share - price) / clean_epv_per_share
+        if raw_mos < -2.0:
+            margin_of_safety_pct = -2.0
+            notes.append(
+                f"EPV margin of safety floored at -200.0% (raw={raw_mos:.1%}) due to thin post-debt equity EPV."
+            )
+        else:
+            margin_of_safety_pct = raw_mos
+    if not price_missing and clean_asset_floor_per_share > clean_epv_per_share and clean_asset_floor_per_share > 0.0:
+        af_mos = (clean_asset_floor_per_share - price) / clean_asset_floor_per_share
+        notes.append(
+            f"Asset floor ({clean_asset_floor_per_share:.2f}/sh) exceeds EPV ({clean_epv_per_share:.2f}/sh); "
+            f"asset-floor MOS={af_mos:.1%}."
+        )
 
     # 5. Regime Labeling
     pe_ttm = market.pe_ttm
@@ -321,14 +357,39 @@ def evaluate_expectations(
     )
     epv_weak = clean_epv_per_share < price * 0.6
 
+    expanding_earnings = False
+    if len(pit_periods) >= 2:
+        latest_ni = pit_periods[-1].net_profit_parent
+        prev_ni = pit_periods[-2].net_profit_parent
+        hist_pos_ni = [p.net_profit_parent for p in pit_periods[:-1] if p.net_profit_parent > 0.0]
+        if (
+            latest_ni > 0.0
+            and prev_ni > 0.0
+            and hist_pos_ni
+            and latest_ni >= 1.25 * statistics.median(hist_pos_ni)
+            and (latest_ni - prev_ni) / prev_ni >= 0.15
+        ):
+            expanding_earnings = True
+
     if price_missing:
         regime_label = "PRICE_MISSING"
-    elif looks_cheap and (gate_result.action in (GateAction.REDUCE, GateAction.VETO) or epv_weak) or gate_result.action == GateAction.VETO:
+    elif gate_result.action == GateAction.VETO or (looks_cheap and gate_result.action == GateAction.REDUCE):
         regime_label = "VALUE_TRAP"
+    elif looks_cheap and epv_weak:
+        if gate_result.action == GateAction.PASS and expanding_earnings:
+            regime_label = "GROWTH_PRICED_IN"
+            notes.append(
+                "Regime GROWTH_PRICED_IN: EPV trails current price due to multi-year historical averaging, "
+                "while latest earnings show strong expansion (>=1.25x historical median & >=15% YoY) with PASS gate."
+            )
+        else:
+            regime_label = "VALUE_TRAP"
     elif (
         base_rate_probability is not None
         and base_rate_probability >= 0.70
         and gate_result.action == GateAction.PASS
+        and margin_of_safety_pct is not None
+        and margin_of_safety_pct > 0.0
     ):
         regime_label = "HIGH_CONVICTION_MOS"
     elif base_rate_probability is not None and base_rate_probability <= 0.15:

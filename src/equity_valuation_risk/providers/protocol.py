@@ -108,6 +108,22 @@ def infer_archetype(fs_type: str, industry_name: str, name: str = "") -> str:
         return "CONTRACT_HEAVY"
     if any(k in text for k in ("军工", "国防", "航空装备", "航天")):
         return "DEFENSE_SEASONAL"
+    if any(
+        k in text
+        for k in (
+            "煤炭", "钢铁", "有色", "工业金属", "贵金属", "能源金属", "铝", "铜", "锌", "铅", "黄金", "小金属", "稀有金属",
+            "石油", "原油", "油气", "采掘", "化工", "化学原料", "化学制品", "化纤",
+            "化肥", "农药", "水泥", "玻璃", "航运", "港口", "远洋", "造纸",
+        )
+    ):
+        return "CYCLICAL_COMMODITY"
+    if any(
+        k in text
+        for k in (
+            "软件", "云计算", "SaaS", "互联网", "游戏", "IT服务", "计算机应用", "数字媒体",
+        )
+    ):
+        return "SAAS_CLOUD"
     return "INDUSTRIAL"
 
 

@@ -104,13 +104,14 @@ class NormalizedFinancials:
     clean_nopat: float
     clean_fcf: float
     clean_invested_capital: float
-    clean_roic: float
+    clean_roic: float | None
     clean_tangible_equity: float
     maintenance_capex: float
     adjustments: list[AdjustmentAuditEntry]
     archetype_supported: bool = True
     notes: list[str] = field(default_factory=list)
     normalization_window: dict[str, Any] = field(default_factory=dict)
+    clean_roic_status: str = "ok"
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -121,6 +122,7 @@ class NormalizedFinancials:
             "clean_fcf": self.clean_fcf,
             "clean_invested_capital": self.clean_invested_capital,
             "clean_roic": self.clean_roic,
+            "clean_roic_status": self.clean_roic_status,
             "clean_tangible_equity": self.clean_tangible_equity,
             "maintenance_capex": self.maintenance_capex,
             "adjustments": [adj.to_dict() for adj in self.adjustments],
@@ -147,13 +149,14 @@ class NormalizedFinancials:
             clean_nopat=data["clean_nopat"],
             clean_fcf=data["clean_fcf"],
             clean_invested_capital=data["clean_invested_capital"],
-            clean_roic=data["clean_roic"],
+            clean_roic=data.get("clean_roic"),
             clean_tangible_equity=data["clean_tangible_equity"],
             maintenance_capex=data["maintenance_capex"],
             adjustments=adjustments,
             archetype_supported=data.get("archetype_supported", True),
             notes=list(data.get("notes", [])),
             normalization_window=dict(data.get("normalization_window", {})),
+            clean_roic_status=data.get("clean_roic_status", "ok"),
         )
 
 

@@ -199,8 +199,14 @@ def render_one_page_summary_zh(
     latest_q = annual_series[-1] if annual_series else {}
     ocf_np = latest_q.get("ocf_to_net_profit")
     veto_reasons = gate.get("veto_reasons", [])
+    clean_roic_disp = (
+        "不可用（净投入资本为负或趋近于零）"
+        if norm.get("clean_roic") is None
+        and norm.get("clean_roic_status") == "negative_or_near_zero_invested_capital"
+        else _fmt_val(norm.get("clean_roic"), pct=True)
+    )
     lines.append(
-        f"- **正常化盈利**：Clean NOPAT = {_fmt_val(norm.get('clean_nopat'))}，Clean FCF = {_fmt_val(norm.get('clean_fcf'))}，Clean ROIC = {_fmt_val(norm.get('clean_roic'), pct=True)}"
+        f"- **正常化盈利**：Clean NOPAT = {_fmt_val(norm.get('clean_nopat'))}，Clean FCF = {_fmt_val(norm.get('clean_fcf'))}，Clean ROIC = {clean_roic_disp}"
     )
     lines.append(
         f"- **现金转换**：OCF / 归母净利 = {_fmt_val(ocf_np)}（状态：{latest_q.get('cash_conversion_status', '未计算')}）"

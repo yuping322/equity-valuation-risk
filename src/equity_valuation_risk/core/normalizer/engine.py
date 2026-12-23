@@ -21,6 +21,7 @@ from equity_valuation_risk.core.verdict import (
 )
 
 # Threshold constants for deterministic forensic heuristics
+_ANOMALOUS_LOW_YIELD_THRESHOLD = 0.008
 _LOW_YIELD_THRESHOLD = 0.012
 _HEALTHY_YIELD_THRESHOLD = 0.015
 _ELEVATED_ST_DEBT_TO_CASH = 0.30
@@ -54,6 +55,7 @@ _NON_RECURRING_FACT_TYPES = frozenset({
     "asset_disposal_gain",
     "non_recurring_item",
 })
+_NEAR_ZERO_IC_RATIO = 0.02  # raw IC < 2% of |tangible equity| -> suppress ROIC overflow
 _P1_NORMALIZER_RULE_VERSION = "p1.normalizer.v1"
 
 
@@ -465,7 +467,8 @@ def normalize_ledger(
             clean_nopat=0.0,
             clean_fcf=0.0,
             clean_invested_capital=0.0,
-            clean_roic=0.0,
+            clean_roic=None,
+            clean_roic_status="not_applicable",
             clean_tangible_equity=clean_tangible_equity,
             maintenance_capex=0.0,
             adjustments=adjustments,
@@ -482,8 +485,9 @@ def normalize_ledger(
             clean_net_debt=0.0,
             clean_nopat=0.0,
             clean_fcf=0.0,
-            clean_invested_capital=1.0,
-            clean_roic=0.0,
+            clean_invested_capital=0.0,
+            clean_roic=None,
+            clean_roic_status="not_applicable",
             clean_tangible_equity=0.0,
             maintenance_capex=0.0,
             adjustments=[],
@@ -508,9 +512,50 @@ def normalize_ledger(
         avg_monetary_funds = (max(0.0, periods[-2].monetary_funds) + raw_cash) / 2.0
     else:
         avg_monetary_funds = raw_cash
-    implied_yield = (
-        latest.interest_income / avg_monetary_funds if avg_monetary_funds > 0.0 else 0.0
+    latest_rp = str(latest.report_period or "")
+    is_interim_latest = latest_rp.endswith(("-03-31", "-06-30", "-09-30"))
+    yield_ann_factor = (
+        4.0 if latest_rp.endswith("-03-31")
+        else (2.0 if latest_rp.endswith("-06-30")
+              else (4.0 / 3.0 if latest_rp.endswith("-09-30") else 1.0))
     )
+    annualized_interest_income = abs(latest.interest_income) * yield_ann_factor
+    yield_avg_cash = avg_monetary_funds
+    if is_interim_latest and annualized_interest_income == 0.0:
+        annual_candidates = [
+            p for p in periods[:-1]
+            if str(p.report_period or "").endswith("-12-31")
+            and abs(p.interest_income) > 0.0
+            and max(0.0, p.monetary_funds) > 0.0
+        ]
+        if annual_candidates:
+            fy_p = annual_candidates[-1]
+            fy_idx = periods.index(fy_p)
+            prev_fy_candidates = [
+                p for p in periods[:fy_idx]
+                if str(p.report_period or "").endswith("-12-31")
+                and max(0.0, p.monetary_funds) > 0.0
+            ]
+            fy_cash = max(0.0, fy_p.monetary_funds)
+            yield_avg_cash = (
+                (max(0.0, prev_fy_candidates[-1].monetary_funds) + fy_cash) / 2.0
+                if prev_fy_candidates
+                else fy_cash
+            )
+            annualized_interest_income = abs(fy_p.interest_income)
+            implied_yield = (
+                annualized_interest_income / yield_avg_cash if yield_avg_cash > 0.0 else 0.0
+            )
+            notes.append(
+                f"interim_interest_income_omitted ({latest_rp}): fell back to latest annual "
+                f"period {fy_p.report_period} implied cash yield ({implied_yield:.2%})."
+            )
+        else:
+            implied_yield = 0.0
+    else:
+        implied_yield = (
+            annualized_interest_income / yield_avg_cash if yield_avg_cash > 0.0 else 0.0
+        )
     st_debt = max(0.0, latest.short_term_debt) + max(0.0, latest.noncurrent_liab_1y)
     st_debt_to_cash = (st_debt / raw_cash) if raw_cash > 0.0 else 0.0
     st_debt_to_assets = (
@@ -550,9 +595,23 @@ def normalize_ledger(
         gap = max(0.0, raw_cash - cash_equiv) if cash_equiv > 0.0 else 0.0
         heuristic_cash_penalty = gap * 0.5
         heuristic_clean_cash = raw_cash - heuristic_cash_penalty
-        heuristic_cash_rationale = (
-            f"Moderate implied cash yield ({implied_yield:.2%}) without severe ST debt stress; "
-            f"applied conservative 50% haircut to monetary_funds vs cash_and_equivalents gap."
+        if raw_cash > 0.0 and avg_monetary_funds > 0.0 and implied_yield < _ANOMALOUS_LOW_YIELD_THRESHOLD:
+            heuristic_cash_rationale = (
+                f"Anomalously low implied cash yield ({implied_yield:.2%} < 0.80%) without severe ST debt stress; "
+                f"verify group finance-company deposits or restricted cash; "
+                f"applied conservative 50% haircut to monetary_funds vs cash_and_equivalents gap."
+            )
+        else:
+            heuristic_cash_rationale = (
+                f"Moderate implied cash yield ({implied_yield:.2%}) without severe ST debt stress; "
+                f"applied conservative 50% haircut to monetary_funds vs cash_and_equivalents gap."
+            )
+
+    if raw_cash > 0.0 and avg_monetary_funds > 0.0 and implied_yield < _ANOMALOUS_LOW_YIELD_THRESHOLD:
+        notes.append(
+            f"Anomalous low cash yield ({implied_yield:.2%} < 0.80%; "
+            f"annualized_interest_income={annualized_interest_income:.2f}, avg_monetary_funds={avg_monetary_funds:.2f}): "
+            f"verify group finance-company deposits, restricted/pledged cash, or idle cash governance risk."
         )
 
     # OVERRIDE-NOT-STACK RULE for official_filing cash restriction facts
@@ -715,12 +774,39 @@ def normalize_ledger(
     excess_rd_avg = sum(excess_rds) / n_win
     ar_shortfall_avg = sum(ar_shortfalls) / n_win
 
-    op_after_fv = raw_op_avg - fv_strip_avg
+    op_base = raw_op_avg
+    if ledger.archetype == AccountingArchetype.CYCLICAL_COMMODITY and n_win >= 3:
+        op_vals = [p.operating_profit for p in window]
+        op_median = statistics.median(op_vals)
+        mid_cycle_op = min(raw_op_avg, op_median)
+        latest_op = window[-1].operating_profit
+        if latest_op > 0.0 and latest_op < mid_cycle_op * 0.75:
+            mid_cycle_op = 0.5 * (mid_cycle_op + latest_op)
+        if mid_cycle_op < raw_op_avg:
+            op_base = mid_cycle_op
+            adjustments.append(
+                AdjustmentAuditEntry(
+                    slot="op_cyclical_mid_cycle_haircut",
+                    line_item="Clean Operating Profit",
+                    raw_value=raw_op_avg,
+                    adjustment_amount=op_base - raw_op_avg,
+                    clean_value=op_base,
+                    source="heuristic",
+                    rationale=(
+                        f"Applied conservative mid-cycle baseline for CYCLICAL_COMMODITY "
+                        f"across {n_win} PIT periods (mean={raw_op_avg:.2f}, median={op_median:.2f}, "
+                        f"latest={latest_op:.2f} -> baseline={op_base:.2f}) to avoid capitalizing peak-cycle earnings."
+                    ),
+                    overridden_heuristic=False,
+                )
+            )
+
+    op_after_fv = op_base - fv_strip_avg
     adjustments.append(
         AdjustmentAuditEntry(
             slot="op_fair_value_strip",
             line_item="Clean Operating Profit",
-            raw_value=raw_op_avg,
+            raw_value=op_base,
             adjustment_amount=-fv_strip_avg,
             clean_value=op_after_fv,
             source="ledger",
@@ -988,15 +1074,18 @@ def normalize_ledger(
     )
 
     raw_invested_capital = clean_tangible_equity + clean_net_debt
-    if raw_invested_capital < 1.0:
-        clean_invested_capital = 1.0
+    clean_invested_capital = raw_invested_capital
+    min_ic_denom = max(1.0, abs(clean_tangible_equity) * _NEAR_ZERO_IC_RATIO)
+    if raw_invested_capital <= 0.0 or raw_invested_capital < min_ic_denom:
+        clean_roic: float | None = None
+        clean_roic_status = "negative_or_near_zero_invested_capital"
         notes.append(
-            f"Clean invested capital floored at 1.0 (raw value {raw_invested_capital:.2f})."
+            f"Clean invested capital ({raw_invested_capital:.2f}) is non-positive or near-zero "
+            f"(threshold {min_ic_denom:.2f}); Clean ROIC suppressed to prevent denominator overflow."
         )
     else:
-        clean_invested_capital = raw_invested_capital
-
-    clean_roic = clean_nopat / clean_invested_capital
+        clean_roic = clean_nopat / clean_invested_capital
+        clean_roic_status = "ok"
 
     return NormalizedFinancials(
         clean_unrestricted_cash=clean_unrestricted_cash,
@@ -1006,6 +1095,7 @@ def normalize_ledger(
         clean_fcf=clean_fcf,
         clean_invested_capital=clean_invested_capital,
         clean_roic=clean_roic,
+        clean_roic_status=clean_roic_status,
         clean_tangible_equity=clean_tangible_equity,
         maintenance_capex=maintenance_capex,
         adjustments=adjustments,

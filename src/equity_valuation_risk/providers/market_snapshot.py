@@ -29,6 +29,7 @@ import json
 import math
 import os
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,263 @@ from equity_valuation_risk.risk_monitor.orchestrator.runner import (
 )
 
 _FINANCIAL_INDUSTRIES = frozenset({"银行", "保险", "证券", "多元金融"})
+_SEASONAL_INDUSTRY_KEYWORDS: tuple[str, ...] = (
+    "造船", "船舶", "军工", "国防", "航空装备", "航天",
+    "游戏", "互联网", "影视", "传媒",
+    "煤炭", "钢铁", "有色", "工业金属", "小金属", "贵金属", "铝", "铜",
+    "石油", "化工", "化学", "化肥", "农药",
+    "农林", "农业", "种植", "种子", "养殖", "建筑装饰", "工程机械", "水利",
+)
+
+
+def _is_seasonal_industry(industry: str | None) -> bool:
+    text = str(industry or "").strip()
+    return bool(text) and any(k in text for k in _SEASONAL_INDUSTRY_KEYWORDS)
+
+
+def _annualization_basis(end_date_ymd: str) -> str:
+    mm = _norm_ymd(end_date_ymd)[4:6]
+    return {
+        "12": "FY_ACTUAL",
+        "09": "SIMPLE_ANNUALIZED_Q3",
+        "06": "SIMPLE_ANNUALIZED_H1",
+        "03": "SIMPLE_ANNUALIZED_Q1",
+    }.get(mm, "UNKNOWN")
+
+
+def _pick_aligned_pit_period(
+    ts_code: str,
+    fi_idx: dict[tuple[str, str], dict[str, Any]],
+    inc_idx: dict[tuple[str, str], dict[str, Any]],
+    bs_idx: dict[tuple[str, str], dict[str, Any]],
+    cf_idx: dict[tuple[str, str], dict[str, Any]],
+) -> tuple[str, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any], bool]:
+    """Choose a single unified ``end_date`` per stock across all 4 financial statements."""
+    tables = (fi_idx, inc_idx, bs_idx, cf_idx)
+    cand_ends: set[str] = set()
+    for tbl in tables:
+        for tk, end in tbl:
+            if tk == ts_code:
+                cand_ends.add(end)
+    if not cand_ends:
+        return "", {}, {}, {}, {}, False
+
+    ranked: list[tuple[int, str]] = []
+    for end in cand_ends:
+        cov = sum(1 for tbl in tables if (ts_code, end) in tbl)
+        ranked.append((cov, end))
+    full_ends = [end for cov, end in ranked if cov == 4]
+    if full_ends:
+        best_end = max(full_ends)
+        return (
+            best_end,
+            fi_idx[(ts_code, best_end)],
+            inc_idx[(ts_code, best_end)],
+            bs_idx[(ts_code, best_end)],
+            cf_idx[(ts_code, best_end)],
+            True,
+        )
+    ranked.sort(key=lambda x: (-x[0], -int(x[1]) if x[1].isdigit() else 0))
+    best_end = ranked[0][1]
+    return (
+        best_end,
+        fi_idx.get((ts_code, best_end), {}),
+        inc_idx.get((ts_code, best_end), {}),
+        bs_idx.get((ts_code, best_end), {}),
+        cf_idx.get((ts_code, best_end), {}),
+        False,
+    )
+
+
+def evaluate_cross_sectional_evr_gate(
+    *,
+    is_st: bool,
+    is_aligned: bool,
+    parent_equity: float | None,
+    goodwill_to_equity: float | None,
+    debt_ratio: float | None,
+    cash: float | None,
+    short_debt: float | None,
+    ocf: float | None,
+    net_income: float | None,
+    ar_yoy_pct: float | None,
+    rev_yoy_pct: float | None,
+    ar_to_rev: float | None,
+    pledge_ratio_pct: float | None = None,
+) -> tuple[str, list[str]]:
+    """Run deterministic cross-sectional forensic pre-gate on PIT-aligned financials."""
+    veto_flags: list[str] = []
+    if is_st:
+        veto_flags.append("ST_OR_DELISTING_RISK")
+    if parent_equity is not None and parent_equity <= 0:
+        veto_flags.append("NEGATIVE_PARENT_EQUITY")
+    if debt_ratio is not None and debt_ratio >= 0.85:
+        veto_flags.append(f"EXTREME_LEVERAGE={debt_ratio:.1%}")
+    if pledge_ratio_pct is not None and pledge_ratio_pct >= 50.0:
+        veto_flags.append(f"EXTREME_PLEDGE={pledge_ratio_pct:.1f}%")
+    if goodwill_to_equity is not None and goodwill_to_equity >= 0.60:
+        veto_flags.append(f"EXTREME_GOODWILL={goodwill_to_equity:.1%}")
+    if (
+        cash is not None
+        and short_debt is not None
+        and short_debt > 0
+        and (cash / short_debt) < 0.25
+        and ocf is not None
+        and ocf < 0
+    ):
+        veto_flags.append(f"SEVERE_LIQUIDITY_CRUNCH(cash/sd={cash / short_debt:.2f})")
+    if veto_flags:
+        return "VETO", veto_flags
+
+    if not is_aligned or parent_equity is None or ocf is None or net_income is None:
+        return "NOT_EVALUATED", ["INCOMPLETE_OR_UNALIGNED_STATEMENTS"]
+
+    watch_flags: list[str] = []
+    if pledge_ratio_pct is not None and pledge_ratio_pct >= 30.0:
+        watch_flags.append(f"HIGH_PLEDGE={pledge_ratio_pct:.1f}%")
+    if goodwill_to_equity is not None and goodwill_to_equity >= 0.35:
+        watch_flags.append(f"HIGH_GOODWILL={goodwill_to_equity:.1%}")
+    if debt_ratio is not None and debt_ratio >= 0.72:
+        watch_flags.append(f"HIGH_LEVERAGE={debt_ratio:.1%}")
+    if cash is not None and short_debt is not None and short_debt > 0 and (cash / short_debt) < 0.50:
+        watch_flags.append(f"TIGHT_CASH_TO_SHORT_DEBT={cash / short_debt:.2f}")
+    if net_income > 0 and ocf < 0:
+        watch_flags.append("POSITIVE_NI_NEGATIVE_OCF")
+    elif net_income > 0 and (ocf / net_income) < 0.50:
+        watch_flags.append(f"LOW_OCF_TO_NI={ocf / net_income:.2f}")
+    if (
+        ar_yoy_pct is not None
+        and rev_yoy_pct is not None
+        and (ar_yoy_pct - rev_yoy_pct) >= 30.0
+        and ar_to_rev is not None
+        and ar_to_rev >= 0.25
+    ):
+        watch_flags.append(f"AR_OUTPACING_REV=+{ar_yoy_pct - rev_yoy_pct:.1f}pp")
+
+    if len(watch_flags) >= 3:
+        return "VETO", [*watch_flags, "MULTI_FLAG_FORENSIC_ESCALATION"]
+    if watch_flags:
+        return "WATCH", watch_flags
+    return "PASS", []
+
+
+def _load_or_update_daily_52w_qfq(
+    tp: TushareProvider,
+    *,
+    as_of_iso: str,
+    open_days: list[str],
+    cache_path: Path | None,
+    warnings: list[str],
+    max_workers: int = 6,
+) -> tuple[dict[str, dict[str, float]], int]:
+    """Compute true daily forward-adjusted (qfq) 52-week high/low per stock."""
+    if cache_path and cache_path.exists():
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("stocks"), dict):
+                return raw["stocks"], int(raw.get("days_loaded") or 0)
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+
+    if not open_days:
+        return {}, 0
+
+    cutoff_ymd = as_of_iso[:10].replace("-", "")
+    one_year_ago = (dt.date.fromisoformat(as_of_iso[:10]) - dt.timedelta(days=365)).strftime("%Y%m%d")
+    days_1y = [td for td in open_days if one_year_ago <= td <= cutoff_ymd]
+    if not days_1y:
+        return {}, 0
+
+    def _fetch_day(td: str) -> tuple[str, list[dict[str, Any]], dict[str, float], str | None]:
+        try:
+            d_rows = tp.query_table(
+                "daily",
+                {"trade_date": td},
+                fields="ts_code,high,low,close",
+                ttl_seconds=86400 * 30,
+            )
+            a_rows = tp.query_table(
+                "adj_factor",
+                {"trade_date": td},
+                fields="ts_code,adj_factor",
+                ttl_seconds=86400 * 30,
+            )
+            adj_map: dict[str, float] = {}
+            for r in a_rows:
+                sym = str(r.get("ts_code") or "").strip().upper()
+                af = _finite_float(r.get("adj_factor"))
+                if sym and af is not None and af > 0:
+                    adj_map[sym] = af
+            return td, d_rows, adj_map, None
+        except Exception as exc:  # noqa: BLE001
+            return td, [], {}, f"daily_52w_qfq({td}) skipped: {exc}"
+
+    day_results: list[tuple[str, list[dict[str, Any]], dict[str, float]]] = []
+    if max_workers > 1 and len(days_1y) > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(days_1y))) as pool:
+            futs = [pool.submit(_fetch_day, td) for td in days_1y]
+            for fut in as_completed(futs):
+                td, d_rows, adj_map, err = fut.result()
+                if err:
+                    warnings.append(err)
+                elif d_rows and adj_map:
+                    day_results.append((td, d_rows, adj_map))
+    else:
+        for td in days_1y:
+            td, d_rows, adj_map, err = _fetch_day(td)
+            if err:
+                warnings.append(err)
+            elif d_rows and adj_map:
+                day_results.append((td, d_rows, adj_map))
+
+    day_results.sort(key=lambda x: x[0])
+    agg: dict[str, list[float]] = {}
+    for _td, d_rows, adj_map in day_results:
+        for r in d_rows:
+            sym = str(r.get("ts_code") or "").strip().upper()
+            if not sym:
+                continue
+            af = adj_map.get(sym)
+            if af is None or af <= 0:
+                continue
+            hi = _finite_float(r.get("high"))
+            lo = _finite_float(r.get("low"))
+            if hi is None or lo is None or hi <= 0 or lo <= 0:
+                continue
+            hfq_hi = hi * af
+            hfq_lo = lo * af
+            st = agg.get(sym)
+            if st is None:
+                agg[sym] = [hfq_hi, hfq_lo, af, 1.0]
+            else:
+                if hfq_hi > st[0]:
+                    st[0] = hfq_hi
+                if hfq_lo < st[1]:
+                    st[1] = hfq_lo
+                st[2] = af
+                st[3] += 1.0
+
+    stocks_out: dict[str, dict[str, float]] = {}
+    for sym, (max_hi, min_lo, latest_af, cnt) in agg.items():
+        if latest_af > 0 and cnt >= 2:
+            stocks_out[sym] = {
+                "high_52w": round(max_hi / latest_af, 4),
+                "low_52w": round(min_lo / latest_af, 4),
+                "days": int(cnt),
+            }
+
+    days_loaded = len(day_results)
+    if cache_path and stocks_out:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(
+            json.dumps(
+                {"as_of": as_of_iso[:10], "days_loaded": days_loaded, "stocks": stocks_out},
+                ensure_ascii=False,
+                allow_nan=False,
+            ),
+            encoding="utf-8",
+        )
+    return stocks_out, days_loaded
 _SNAPSHOT_CACHE_VERSION = 3
 _MIN_PE_PB_5Y_SAMPLES = 36
 _MIN_52W_DAILY_SESSIONS = 180
@@ -667,6 +925,7 @@ def build_ashare_market_snapshot(
     fetch_daily_52w: bool = True,
     max_monthly_fetches: int = 60,
     evaluate_evr_gates: bool = True,
+    run_forensic_pre_gate: bool | None = None,
     forensics_preset: str = "standard",
     risk_monitor_features: Mapping[str, Mapping[str, Any]] | None = None,
     evr_gates: Mapping[str, str] | None = None,
@@ -677,6 +936,8 @@ def build_ashare_market_snapshot(
     using both the financial forensics engine and fundamental ``risk_monitor`` rules.
     Explicit entries in ``evr_gates`` override computed gates for those symbols.
     """
+    if run_forensic_pre_gate is not None:
+        evaluate_evr_gates = bool(run_forensic_pre_gate)
     eff_as_of = (as_of or dt.date.today().isoformat())[:10]
     cutoff_ymd = eff_as_of.replace("-", "")
     warnings: list[str] = []

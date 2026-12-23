@@ -262,6 +262,13 @@ class GovernanceSnapshot:
     sfc_high_concentration_flag: bool = False
     sec_late_filing_or_icfr_weakness: bool = False
     active_short_seller_report_unrebutted: bool = False
+    days_to_next_unlock: int | None = None
+    lockup_data_verified: bool = False
+    holdertrade_data_verified: bool = False
+    reduction_pressure_days: float | None = None
+    controller_stability_gap: float | None = None
+    top10_holder_turnover_4q: float | None = None
+    institutional_holder_ratio_change_4q: float | None = None
 
     def __post_init__(self) -> None:
         self.pledge_ratio_pct = _safe_float(self.pledge_ratio_pct, 0.0)
@@ -284,6 +291,13 @@ class GovernanceSnapshot:
         self.sfc_high_concentration_flag = bool(self.sfc_high_concentration_flag)
         self.sec_late_filing_or_icfr_weakness = bool(self.sec_late_filing_or_icfr_weakness)
         self.active_short_seller_report_unrebutted = bool(self.active_short_seller_report_unrebutted)
+        self.days_to_next_unlock = None if self.days_to_next_unlock is None else _safe_int(self.days_to_next_unlock, 999)
+        self.lockup_data_verified = bool(self.lockup_data_verified)
+        self.holdertrade_data_verified = bool(self.holdertrade_data_verified)
+        self.reduction_pressure_days = _safe_optional_float(self.reduction_pressure_days)
+        self.controller_stability_gap = _safe_optional_float(self.controller_stability_gap)
+        self.top10_holder_turnover_4q = _safe_optional_float(self.top10_holder_turnover_4q)
+        self.institutional_holder_ratio_change_4q = _safe_optional_float(self.institutional_holder_ratio_change_4q)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -307,6 +321,13 @@ class GovernanceSnapshot:
             "sfc_high_concentration_flag": self.sfc_high_concentration_flag,
             "sec_late_filing_or_icfr_weakness": self.sec_late_filing_or_icfr_weakness,
             "active_short_seller_report_unrebutted": self.active_short_seller_report_unrebutted,
+            "days_to_next_unlock": self.days_to_next_unlock,
+            "lockup_data_verified": self.lockup_data_verified,
+            "holdertrade_data_verified": self.holdertrade_data_verified,
+            "reduction_pressure_days": self.reduction_pressure_days,
+            "controller_stability_gap": self.controller_stability_gap,
+            "top10_holder_turnover_4q": self.top10_holder_turnover_4q,
+            "institutional_holder_ratio_change_4q": self.institutional_holder_ratio_change_4q,
         }
 
     @classmethod
@@ -333,6 +354,7 @@ class MarketSnapshot:
     pb: float | None = None
     ps_ttm: float | None = None
     adv_20d: float = 0.0
+    price_return_5d: float | None = None
     risk_free_rate_10y: float = 0.022
     sw_l3_industry: str = ""
     sw_l3_code: str = ""
@@ -356,6 +378,7 @@ class MarketSnapshot:
         self.pb = _safe_optional_float(self.pb)
         self.ps_ttm = _safe_optional_float(self.ps_ttm)
         self.adv_20d = _safe_float(self.adv_20d, 0.0)
+        self.price_return_5d = _safe_optional_float(self.price_return_5d)
         self.risk_free_rate_10y = _safe_float(self.risk_free_rate_10y, 0.022)
         self.sw_l3_industry = "" if self.sw_l3_industry is None else str(self.sw_l3_industry)
         self.sw_l3_code = "" if self.sw_l3_code is None else str(self.sw_l3_code)

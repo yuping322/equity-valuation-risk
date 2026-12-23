@@ -411,8 +411,8 @@ def test_nopat_fcf_roic_and_all_operating_adjustments():
     assert result.clean_roic == pytest.approx(180.0 / 550.0)
 
 
-def test_missing_capex_defaults_to_da_and_invested_capital_floor():
-    """Missing capex falls back to D&A, and negative invested capital is floored at 1.0."""
+def test_missing_capex_defaults_to_da_and_negative_invested_capital_suppresses_roic():
+    """Missing capex falls back to D&A, and negative invested capital suppresses Clean ROIC."""
     p = _make_period(
         capex=0.0,
         da=45.0,
@@ -426,15 +426,51 @@ def test_missing_capex_defaults_to_da_and_invested_capital_floor():
         lease_liabilities=0.0,
         perpetual_bonds=0.0,
         parent_equity=500.0,
-        goodwill=100.0,  # tangible equity = 400, net debt = -1000 -> raw IC = -600 -> floored at 1.0
+        goodwill=100.0,  # tangible equity = 400, net debt = -1000 -> raw IC = -600 -> ROIC suppressed
     )
     ledger = _make_ledger([p])
 
     result = normalize_ledger(ledger, decision_at="2025-05-01")
 
     assert result.maintenance_capex == pytest.approx(45.0)
+    assert result.clean_invested_capital == pytest.approx(-600.0)
+    assert result.clean_roic is None
+    assert result.clean_roic_status == "negative_or_near_zero_invested_capital"
+    assert any("Clean ROIC suppressed" in note for note in result.notes)
+    _assert_audit_trail_invariants(result.adjustments)
+
+
+def test_near_zero_positive_invested_capital_suppresses_clean_roic_overflow():
+    """Near-zero positive invested capital (< 2% of |tangible equity|) suppresses Clean ROIC overflow."""
+    from equity_valuation_risk.core.verdict import NormalizedFinancials
+
+    p = _make_period(
+        operating_profit=160_000_000.0,
+        net_profit_parent=125_707_584.88,
+        deducted_net_profit=125_707_584.88,
+        monetary_funds=1_899_999_999.0,
+        cash_and_equivalents_end=1_899_999_999.0,
+        interest_income=38_000_000.0,
+        short_term_debt=0.0,
+        noncurrent_liab_1y=0.0,
+        long_term_debt=0.0,
+        bonds_payable=0.0,
+        lease_liabilities=0.0,
+        perpetual_bonds=0.0,
+        parent_equity=1_900_000_000.0,
+        goodwill=0.0,  # raw IC = 1.0 (< 2% of 1.9B) -> must NOT yield ~12,570,758,488% ROIC
+    )
+    ledger = _make_ledger([p])
+
+    result = normalize_ledger(ledger, decision_at="2025-05-01")
+
     assert result.clean_invested_capital == pytest.approx(1.0)
-    assert any("floored at 1.0" in note for note in result.notes)
+    assert result.clean_roic is None
+    assert result.clean_roic_status == "negative_or_near_zero_invested_capital"
+    assert any("Clean ROIC suppressed" in note for note in result.notes)
+    roundtrip = NormalizedFinancials.from_dict(result.to_dict())
+    assert roundtrip.clean_roic is None
+    assert roundtrip.clean_roic_status == "negative_or_near_zero_invested_capital"
     _assert_audit_trail_invariants(result.adjustments)
 
 
@@ -450,3 +486,67 @@ def test_empty_pit_periods_handled_gracefully():
     assert result.clean_fcf == 0.0
     assert result.adjustments == []
     assert result.notes
+
+
+def test_anomalous_low_cash_yield_warning_below_0_8_pct():
+    """Annualized cash yield < 0.8% emits an explicit governance/finance-company cash hoarding warning."""
+    low_yield_period = _make_period(
+        monetary_funds=8473.0,
+        cash_and_equivalents_end=8473.0,
+        interest_income=2.71,  # ~0.03% implied yield (e.g. group finance-company deposit)
+        short_term_debt=100.0,
+        noncurrent_liab_1y=0.0,
+    )
+    res_low = normalize_ledger(_make_ledger([low_yield_period]), decision_at="2025-05-01")
+    assert any("Anomalous low cash yield" in n and "< 0.80%" in n for n in res_low.notes)
+    cash_entry = next(a for a in res_low.adjustments if a.slot == "cash_restriction")
+    assert "Anomalously low implied cash yield" in cash_entry.rationale
+
+    healthy_period = _make_period(
+        monetary_funds=500.0,
+        cash_and_equivalents_end=500.0,
+        interest_income=10.0,  # 2.0% implied yield
+        short_term_debt=50.0,
+        noncurrent_liab_1y=20.0,
+    )
+    res_ok = normalize_ledger(_make_ledger([healthy_period]), decision_at="2025-05-01")
+    assert not any("Anomalous low cash yield" in n for n in res_ok.notes)
+
+
+def test_interim_interest_income_omitted_falls_back_to_latest_annual_yield():
+    """Interim period with omitted interest_income (0.0) falls back to latest annual yield."""
+    fy24 = _make_period(
+        report_period="2024-12-31",
+        published_date="2025-03-31",
+        known_at="2025-03-31",
+        monetary_funds=39.42,
+        cash_and_equivalents_end=38.55,
+        interest_income=1.585,
+        short_term_debt=15.21,
+        noncurrent_liab_1y=0.0,
+    )
+    fy25 = _make_period(
+        report_period="2025-12-31",
+        published_date="2026-03-31",
+        known_at="2026-03-31",
+        monetary_funds=41.62,
+        cash_and_equivalents_end=36.47,
+        interest_income=1.665,
+        short_term_debt=27.78,
+        noncurrent_liab_1y=0.0,
+    )
+    q3_26 = _make_period(
+        report_period="2026-09-30",
+        published_date="2026-10-28",
+        known_at="2026-10-28",
+        monetary_funds=37.91,
+        cash_and_equivalents_end=33.75,
+        interest_income=0.0,  # Omitted on Q3 income statement face (e.g. Yangjie Tech 300373.SZ)
+        short_term_debt=23.82,
+        noncurrent_liab_1y=0.0,
+    )
+    res = normalize_ledger(_make_ledger([fy24, fy25, q3_26], as_of="2026-12-23"), decision_at="2026-12-23")
+    assert any("interim_interest_income_omitted" in n and "2025-12-31" in n for n in res.notes)
+    assert not any("Anomalous low cash yield" in n for n in res.notes)
+    # Healthy annual yield (~4.11% >= 1.5%) retains full monetary_funds without false cash-debt paradox haircut
+    assert res.clean_unrestricted_cash == pytest.approx(37.91)

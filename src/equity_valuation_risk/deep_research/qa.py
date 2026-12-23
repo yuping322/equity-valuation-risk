@@ -2263,6 +2263,25 @@ def run_qa(
         except Exception:
             pass
 
+    if isinstance(risk_assessment_obj, dict):
+        rm_action_any = str(risk_assessment_obj.get("gate_action") or "").strip().upper()
+        rm_eval = int(risk_assessment_obj.get("evaluated_rules_count") or 0)
+        rm_deg = int(risk_assessment_obj.get("degraded_count") or 0)
+        rm_deg_ratio = (rm_deg / rm_eval) if rm_eval > 0 else 0.0
+        if rm_action_any == "DEGRADED" or (rm_eval > 0 and rm_deg_ratio >= 0.50):
+            all_issues.append(
+                Issue(
+                    severity="Warning",
+                    location=str(rc.risk_assessment_path),
+                    description=(
+                        f"风控覆盖不足（DEGRADED）：Risk Monitor 有 {rm_deg}/{rm_eval} 条规则"
+                        f"（{rm_deg_ratio:.1%}）处于降级状态，当前未触发警报不代表零风险。"
+                    ),
+                    impact="超过半数风控规则缺少有效输入特征，可能遗漏股权质押、大股东减持或交易结构风险",
+                    suggested_fix="补充缺失的交易/治理/公告特征源，并在 IC 决策前人工核验未覆盖风控项",
+                )
+            )
+
     has_critical = any(i.severity == "Critical" for i in all_issues)
     has_warning = any(i.severity == "Warning" for i in all_issues)
     if has_critical:

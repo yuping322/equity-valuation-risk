@@ -140,6 +140,12 @@ class SevenTrackCandidateInput:
     net_cash_to_mv: float | None = None
     rd_ratio_pct: float | None = None
 
+    # Data-quality / audit metadata (optional; safe defaults for backward compatibility)
+    annualization_basis: str | None = None
+    is_seasonal_industry: bool = False
+    val_history_note: str | None = None
+    price_52w_source: str | None = None
+
 
 def classify_price_position(c: SevenTrackCandidateInput) -> tuple[str, str]:
     """Classify equity price/valuation zone without short-term technical signals."""
@@ -170,7 +176,13 @@ def classify_price_position(c: SevenTrackCandidateInput) -> tuple[str, str]:
         low_reasons.append(f"5Y PB分位{pb_pct * 100:.0f}%")
     if pe_pct is not None and pe_pct <= 0.30:
         low_reasons.append(f"5Y PE分位{pe_pct * 100:.0f}%")
-    if low_reasons:
+    n_avail = sum(x is not None for x in (pos_52, pb_pct, pe_pct))
+    extreme_low = (
+        (pos_52 is not None and pos_52 <= 0.20)
+        or (pe_pct is not None and pe_pct <= 0.15)
+        or (pb_pct is not None and pb_pct <= 0.15)
+    )
+    if len(low_reasons) >= 2 or extreme_low or (n_avail == 1 and len(low_reasons) == 1):
         return "低位区", "，".join(low_reasons)
 
     if pos_52 is not None or pe_pct is not None or pb_pct is not None:
@@ -183,6 +195,76 @@ def classify_price_position(c: SevenTrackCandidateInput) -> tuple[str, str]:
             bits.append(f"5Y PB {pb_pct * 100:.0f}%")
         return "合理区", " / ".join(bits)
     return "位置未知", "暂无历史估值/52周价格位置"
+
+
+DEEP_CYCLICAL_INDUSTRIES: tuple[str, ...] = (
+    "煤炭开采", "煤炭", "钢铁", "普钢", "特钢",
+    "有色金属", "工业金属", "小金属", "铝", "铜", "黄金",
+    "石油石化", "石油开采", "油气开采", "基础化工", "化学原料", "化学制品", "化纤", "农药化肥",
+    "建筑材料", "水泥", "玻璃玻纤", "航运港口", "水运", "造纸",
+)
+
+
+def is_deep_cyclical_industry(industry: str | None) -> bool:
+    """Return True if industry name matches a deep-cyclical commodity sector."""
+    text = str(industry or "").strip()
+    if not text:
+        return False
+    return any(k in text for k in DEEP_CYCLICAL_INDUSTRIES)
+
+
+def check_cyclical_v3_guardrail(
+    industry: str | None,
+    pe_ttm: float | None,
+    pb: float | None,
+    *,
+    max_pb: float = 2.0,
+    min_pe: float = 6.0,
+) -> tuple[bool, str]:
+    """V3 cyclical peak-earnings guardrail: deep cyclicals require PB <= 2.0 and PE_TTM >= 6.0."""
+    if not is_deep_cyclical_industry(industry):
+        return True, "非强周期行业"
+    reasons: list[str] = []
+    pb_val = _finite(pb)
+    pe_val = _finite(pe_ttm)
+    if pb_val is not None and pb_val > max_pb:
+        reasons.append(f"强周期PB={pb_val:.2f}>{max_pb:.1f}")
+    if pe_val is not None and 0.0 < pe_val < min_pe:
+        reasons.append(f"强周期PE={pe_val:.2f}<{min_pe:.1f}(景气高点陷阱)")
+    if reasons:
+        return False, "；".join(reasons)
+    return True, "通过V3强周期护栏"
+
+
+# Orthogonal factor clusters to prevent double-counting correlated tracks
+TRACK_FACTOR_CLUSTER: dict[str, str] = {
+    TRACK_A_DEEP_VALUE: "VALUATION",
+    TRACK_G_CASH_COW: "CASH_FLOW",
+    TRACK_I_WC_KING: "CASH_FLOW",
+    TRACK_E_NET_CASH_FLOOR: "BALANCE_SHEET",
+    TRACK_J_FORTRESS_COMPOUNDER: "GROWTH_MOAT",
+    TRACK_C2_GARP_GROWTH: "GROWTH_MOAT",
+    TRACK_F_HIGH_RD_MOAT: "GROWTH_MOAT",
+    TRACK_K_CYCLE_TURNAROUND: "TURNAROUND",
+}
+
+
+def compute_cluster_dedup_score(track_scores: dict[str, float]) -> tuple[list[str], int, float]:
+    """Group matched tracks into orthogonal factor clusters and take max score per cluster.
+
+    Returns ``(clusters_hit, n_clusters, cluster_score)``. This score represents
+    rule-match strength only — NOT expected return or validated alpha.
+    """
+    best_by_cluster: dict[str, float] = {}
+    for tname, sc in track_scores.items():
+        cluster = TRACK_FACTOR_CLUSTER.get(tname, tname)
+        val = float(sc)
+        if cluster not in best_by_cluster or val > best_by_cluster[cluster]:
+            best_by_cluster[cluster] = val
+    clusters_hit = sorted(best_by_cluster.keys())
+    n_clusters = len(clusters_hit)
+    cluster_score = round(sum(best_by_cluster.values()) / n_clusters, 2) if n_clusters > 0 else 0.0
+    return clusters_hit, n_clusters, cluster_score
 
 
 @dataclass(frozen=True)
@@ -694,6 +776,7 @@ def screen_seven_tracks(
         families_hit = list(dict.fromkeys(TRACK_FAMILIES.get(t, t) for t in tracks_hit))
         n_families = len(families_hit)
         avg_score = round(sum(scores.values()) / n_tracks, 2)
+        clusters_hit, n_clusters, cluster_score = compute_cluster_dedup_score(scores)
         pe = _finite(cand.pe_ttm)
         dedt_yoy = _finite(cand.dedt_yoy_pct)
         peg = (pe / dedt_yoy) if (pe is not None and pe > 0.0 and dedt_yoy is not None and dedt_yoy > 0.0) else None
@@ -707,6 +790,7 @@ def screen_seven_tracks(
                 pos_52 = _clamp((px - lo) / (hi - lo), 0.0, 1.0)
         price_pos_label, price_pos_detail = classify_price_position(cand)
 
+        cyc_pass, cyc_note = check_cyclical_v3_guardrail(cand.industry, pe, cand.pb)
         row: dict[str, Any] = {
             "ticker": cand.ticker,
             "name": cand.name,
@@ -727,7 +811,16 @@ def screen_seven_tracks(
             "n_tracks": n_tracks,
             "n_families": n_families,
             "families_hit": families_hit,
+            "cyclical_guardrail_pass": cyc_pass,
+            "cyclical_guardrail_note": cyc_note,
+            "annualization_basis": cand.annualization_basis,
+            "is_seasonal_industry": bool(cand.is_seasonal_industry),
+            "val_history_note": cand.val_history_note,
+            "price_52w_source": cand.price_52w_source,
             "tracks_hit": tracks_hit,
+            "n_clusters": n_clusters,
+            "factor_clusters_hit": clusters_hit,
+            "cluster_score": cluster_score,
             "track_scores": scores,
             "avg_score": avg_score,
             "pe_ttm": _round_opt(pe, 2),

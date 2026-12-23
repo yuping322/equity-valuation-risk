@@ -42,23 +42,33 @@ from equity_valuation_risk.deep_research.red_team import scaffold_red_team_memo
 from equity_valuation_risk.deep_research.variant_perception import (
     build_variant_perception,
 )
-from equity_valuation_risk.forensics.adapters.financial_fetcher import merge_risk_monitor_signals
+from equity_valuation_risk.forensics.adapters.financial_fetcher import (
+    merge_risk_monitor_signals,
+)
+from equity_valuation_risk.forensics.cli import (
+    run_single_payload as run_forensics_payload,
+)
+from equity_valuation_risk.forensics.engine.scoring import (
+    classify_financial_subtype,
+    classify_sector_profile,
+)
+from equity_valuation_risk.risk_monitor.engine.evaluator import (
+    SEVERITY_RANK,
+    RuleEvaluator,
+)
+from equity_valuation_risk.risk_monitor.engine.registry import (
+    FeatureRegistry,
+    FeatureValue,
+)
+from equity_valuation_risk.risk_monitor.orchestrator.runner import (
+    filter_rules_by_profile,
+    load_active_rules,
+)
 from equity_valuation_risk.valuation.core.cyclical_normalizer import (
     evaluate_forward_cliff,
     normalize_cyclical_earnings,
 )
 from equity_valuation_risk.valuation.core.model_router import resolve_valuation_route
-from equity_valuation_risk.forensics.cli import run_single_payload as run_forensics_payload
-from equity_valuation_risk.forensics.engine.scoring import (
-    classify_financial_subtype,
-    classify_sector_profile,
-)
-from equity_valuation_risk.risk_monitor.engine.evaluator import SEVERITY_RANK, RuleEvaluator
-from equity_valuation_risk.risk_monitor.engine.registry import FeatureRegistry, FeatureValue
-from equity_valuation_risk.risk_monitor.orchestrator.runner import (
-    filter_rules_by_profile,
-    load_active_rules,
-)
 
 _CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
 
@@ -205,6 +215,17 @@ def ledger_to_fqe_facts(
             if fy_ref.accounts_receivable > 0:
                 latest_interim_dict["ar_vs_fy_pct"] = round(
                     (lat_int.accounts_receivable - fy_ref.accounts_receivable) / fy_ref.accounts_receivable * 100.0, 2
+                )
+            # Annualized AR/Revenue ratio for interim working-capital materiality gating
+            rp_str = str(lat_int.report_period)
+            ann_factor = (
+                4.0 if rp_str.endswith("-03-31")
+                else (2.0 if rp_str.endswith("-06-30")
+                      else (4.0 / 3.0 if rp_str.endswith("-09-30") else 1.0))
+            )
+            if lat_int.revenue > 0 and lat_int.accounts_receivable >= 0:
+                latest_interim_dict["ar_to_ann_rev_pct"] = round(
+                    lat_int.accounts_receivable / (lat_int.revenue * ann_factor) * 100.0, 2
                 )
             if fy_ref.inventory > 0:
                 latest_interim_dict["inv_vs_fy_pct"] = round(
@@ -398,14 +419,40 @@ def ledger_to_risk_monitor_features(
             round(max(0.01, 0.12 - gov.pledge_near_liquidation_pct / 100.0), 4)
         )
 
-    if gov.lockup_unlock_90d_pct > 0:
-        features["unlock_ratio_90d"] = _fv(round(gov.lockup_unlock_90d_pct / 100.0, 4))
-    if gov.lockup_unlock_adv_multiple > 0:
+    mkt = canonical.market_data
+    if mkt is not None:
+        if mkt.adv_20d > 0:
+            features["avg_turnover_value_20d"] = _fv(round(mkt.adv_20d, 2))
+            features["adv20"] = _fv(round(mkt.adv_20d, 2))
+        if mkt.float_market_cap > 0:
+            features["current_float_mktcap"] = _fv(round(mkt.float_market_cap, 2))
+            if mkt.market_cap > 0:
+                features["free_float_ratio"] = _fv(round(min(1.0, mkt.float_market_cap / mkt.market_cap), 4))
+        if mkt.price_return_5d is not None:
+            features["price_return_5d"] = _fv(round(mkt.price_return_5d, 4))
+            features["pledge_warning_announcement"] = _fv(bool(gov.pledge_near_liquidation_pct > 0.0))
+
+    if gov.lockup_data_verified or gov.lockup_unlock_90d_pct > 0:
+        features["unlock_ratio_90d"] = _fv(round(max(gov.lockup_unlock_90d_pct, 0.0) / 100.0, 4))
+        features["unlock_value_to_adv20"] = _fv(round(max(gov.lockup_unlock_adv_multiple, 0.0), 4))
+        days_unlock = gov.days_to_next_unlock if gov.days_to_next_unlock is not None else (999 if gov.lockup_unlock_90d_pct <= 0 else 30)
+        features["days_to_unlock"] = _fv(int(days_unlock))
+    elif gov.lockup_unlock_adv_multiple > 0:
         features["unlock_value_to_adv20"] = _fv(round(gov.lockup_unlock_adv_multiple, 4))
-    if gov.major_holder_reduction_pct > 0:
-        red_ratio = round(gov.major_holder_reduction_pct / 100.0, 4)
+
+    if gov.holdertrade_data_verified or gov.major_holder_reduction_pct > 0:
+        red_ratio = round(max(gov.major_holder_reduction_pct, 0.0) / 100.0, 4)
         features["planned_reduction_ratio"] = _fv(red_ratio)
         features["major_holder_reduction_plan_ratio"] = _fv(red_ratio)
+        red_days = gov.reduction_pressure_days if gov.reduction_pressure_days is not None else 0.0
+        features["reduction_pressure_days"] = _fv(round(max(red_days, 0.0), 2))
+
+    if gov.controller_stability_gap is not None:
+        features["controller_stability_gap"] = _fv(round(gov.controller_stability_gap, 4))
+    if gov.top10_holder_turnover_4q is not None:
+        features["top10_holder_turnover_4q"] = _fv(round(gov.top10_holder_turnover_4q, 4))
+    if gov.institutional_holder_ratio_change_4q is not None:
+        features["institutional_holder_ratio_change_4q"] = _fv(round(gov.institutional_holder_ratio_change_4q, 4))
 
     if extra_features:
         for k, v in extra_features.items():
@@ -467,10 +514,13 @@ def run_ledger_risk_monitor(
         else:
             degraded_count += 1
 
+    degraded_ratio = round(degraded_count / max(len(rules), 1), 4)
     if max_sev == "critical":
         gate_action = "VETO"
-    elif max_sev == "high":
+    elif max_sev == "high" or (max_sev == "medium" and len(triggered_alerts) >= 2):
         gate_action = "WATCH"
+    elif len(rules) > 0 and degraded_ratio >= 0.50:
+        gate_action = "DEGRADED"
     else:
         gate_action = "PASS"
 
@@ -499,7 +549,9 @@ def run_ledger_risk_monitor(
         "triggered_count": len(triggered_alerts),
         "clear_count": clear_count,
         "degraded_count": degraded_count,
+        "degraded_ratio": degraded_ratio,
         "max_severity": max_sev,
+        "has_medium_warnings": bool(max_sev == "medium" and len(triggered_alerts) > 0),
         "gate_action": gate_action,
         "triggered_rule_ids": [a["rule_id"] for a in triggered_alerts],
         "triggered_alerts": triggered_alerts,
@@ -892,7 +944,28 @@ def run_research_workbench(
                 case_dir=case.root,
                 rules_path=fqe_rules_path,
             )
-            results["modules"]["fqe"] = fqe_res["verdict"]
+            fqe_verdict = fqe_res["verdict"]
+            fqe_overall = (fqe_verdict.get("scores") or {}).get("overall")
+            fqe_grade = fqe_verdict.get("grade") or fqe_verdict.get("quality_grade")
+            if fqe_grade is None and fqe_overall is not None:
+                s_val = float(fqe_overall)
+                fqe_grade = "A" if s_val >= 0.85 else ("B" if s_val >= 0.70 else ("C" if s_val >= 0.55 else "D"))
+            record_module_status(
+                case.root,
+                "financial_quality",
+                status="completed",
+                artifacts={
+                    "verdict": str(case.fq_verdict_path),
+                    "adjustments": str(case.fq_adjustments_path),
+                    "red_flags": str(case.fq_red_flags_path),
+                },
+                summary={
+                    "grade": fqe_grade,
+                    "overall_score": round(float(fqe_overall), 4) if fqe_overall is not None else None,
+                    "red_flag_count": len((fqe_res.get("red_flags") or {}).get("flags") or []),
+                },
+            )
+            results["modules"]["fqe"] = fqe_verdict
 
     # 4b. Optional v3.1 L1 Forensics (Quarterly Drift + QoE Bridge + Market Forensics + KillSwitch)
     if canonical is not None and run_v3_forensics:
