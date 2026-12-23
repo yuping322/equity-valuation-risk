@@ -6,6 +6,8 @@ LLM-free Python engine module.
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import finite_float as _common_finite_float, atomic_write_json, safe_float, safe_int
+
 from collections.abc import Sequence
 
 from equity_valuation_risk.common.paths import deep_research_rules_dir
@@ -19,7 +21,7 @@ import json
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, TypeGuard
 
 
 def _parse_iso_date(val: Any) -> Optional[Tuple[int, int, int]]:
@@ -70,6 +72,10 @@ def _num(val: Any) -> Optional[float]:
     except (TypeError, ValueError):
         return None
     return out if math.isfinite(out) else None
+
+
+def _is_fin_num(v: Any) -> TypeGuard[int | float]:
+    return _common_finite_float(v) is not None
 
 
 def _safe_div(a: Any, b: Any) -> Optional[float]:
@@ -215,7 +221,7 @@ def _apply_adjustments_to_net_income(reported_ni: float, adjustments: List[Dict[
     adjusted = reported_ni
     for a in adjustments:
         direction = a.get("direction")
-        amt = float(a.get("amount") or 0)
+        amt = safe_float(a.get("amount"), 0)
         if direction == "subtract":
             adjusted -= amt
         elif direction == "add":
@@ -291,7 +297,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     inv_yoy = _pct_change(inv, inv_prev)
 
     ocf_to_ni = _safe_div(ocf, ni) if (ni is not None and ni > 0) else None
-    fcf = (ocf - capex) if (ocf is not None and capex is not None) else None
+    fcf = (ocf - abs(capex)) if (ocf is not None and capex is not None) else None
     fcf_to_ni = _safe_div(fcf, ni) if (ni is not None and ni > 0) else None
 
     goodwill_to_equity = _safe_div(goodwill, equity) if (equity is not None and equity > 0) else None
@@ -377,7 +383,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     # fq_cash_003t: OCF/NI 连续 N 期偏低（真正的连续 run，不是计数）
     # min_run: 触发所需的最短连续期数
     # ------------------------------------------------------------------
-    trend_min_run = int(_rule_num(rules, "fq_cash_003t", ["params", "min_run"], 2) or 2)
+    trend_min_run = (safe_int(_rule_num(rules, "fq_cash_003t", ["params", "min_run"], 2), 2) or 2)
     trend_threshold = _rule_num(rules, "fq_cash_003t", ["params", "ocf_to_ni_lt"], 0.85)
     if archetype != "FINANCIAL" and trend_threshold is not None and len(periods) >= trend_min_run:
         ocf_ni_series = _ocf_ni_series(periods)
@@ -441,7 +447,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     # fq_rev_001t: AR/Revenue 比率连续上升（trailing run，语义对齐）
     # min_run: 触发所需的最短连续上升期数
     # ------------------------------------------------------------------
-    ar_rev_min_run = int(_rule_num(rules, "fq_rev_001t", ["params", "min_run"], 2) or 2)
+    ar_rev_min_run = (safe_int(_rule_num(rules, "fq_rev_001t", ["params", "min_run"], 2), 2) or 2)
     if len(periods) >= ar_rev_min_run + 1:
         # 需要 n+1 个点才能算 n 个变化方向
         ar_rev_ratios = [_safe_div(p.get("accounts_receivable"), p.get("revenue")) for p in periods]
@@ -599,7 +605,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
         i_ni = interim.get("net_income")
         i_ocf = interim.get("operating_cash_flow")
         i_per = str(interim.get("period") or "latest_interim")
-        if isinstance(i_ni, (int, float)) and isinstance(i_ocf, (int, float)) and i_ni > 0 and i_ocf < 0:
+        if _is_fin_num(i_ni) and _is_fin_num(i_ocf) and i_ni > 0 and i_ocf < 0:
             flags.append(
                 RedFlag(
                     id=f"rf_interim_ocf_neg_{i_per}",
@@ -618,12 +624,12 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
         pay_chg = interim.get("payables_vs_fy_pct")
         ar_to_ann_rev: float | None = None
         raw_ar_ratio = interim.get("ar_to_ann_rev_pct")
-        if isinstance(raw_ar_ratio, (int, float)):
+        if _is_fin_num(raw_ar_ratio):
             ar_to_ann_rev = float(raw_ar_ratio)
         else:
             i_ar = interim.get("accounts_receivable")
             i_rev = interim.get("revenue")
-            if isinstance(i_ar, (int, float)) and isinstance(i_rev, (int, float)) and i_rev > 0:
+            if _is_fin_num(i_ar) and _is_fin_num(i_rev) and i_rev > 0:
                 p_str = str(i_per or "")
                 ann_mult = (
                     4.0 if p_str.endswith("-03-31")
@@ -634,21 +640,21 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
         # Materiality gate: suppress small-base AR noise when AR / annualized revenue < 10%
         ar_material = ar_to_ann_rev is None or ar_to_ann_rev >= 10.0
         wc_notes = []
-        if isinstance(ar_chg, (int, float)) and ar_chg >= 35.0 and ar_material:
+        if _is_fin_num(ar_chg) and ar_chg >= 35.0 and ar_material:
             ar_note = f"应收账款较上年末增长 +{ar_chg:.1f}%"
             if ar_to_ann_rev is not None:
                 ar_note += f"（AR/年化营收 {ar_to_ann_rev:.1f}%）"
             wc_notes.append(ar_note)
-        if isinstance(inv_chg, (int, float)) and inv_chg >= 35.0:
+        if _is_fin_num(inv_chg) and inv_chg >= 35.0:
             wc_notes.append(f"存货较上年末增长 +{inv_chg:.1f}%")
         if wc_notes:
             i_cash = interim.get("cash")
             i_debt = interim.get("total_debt")
             benign_wc = (
-                isinstance(inv_chg, (int, float)) and inv_chg <= 0.0
-                and isinstance(i_ocf, (int, float)) and isinstance(i_ni, (int, float))
+                _is_fin_num(inv_chg) and inv_chg <= 0.0
+                and _is_fin_num(i_ocf) and _is_fin_num(i_ni)
                 and i_ni > 0 and i_ocf >= i_ni
-                and isinstance(i_cash, (int, float)) and isinstance(i_debt, (int, float))
+                and _is_fin_num(i_cash) and _is_fin_num(i_debt)
                 and i_cash > i_debt
             )
             flags.append(
@@ -672,7 +678,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
                 )
             )
         # v3.1.2: Payables collapse + negative OCF spiral (e.g. Seres -31B payables & -14.5B OCF)
-        if isinstance(pay_chg, (int, float)) and pay_chg <= -25.0 and isinstance(i_ocf, (int, float)) and i_ocf < 0:
+        if _is_fin_num(pay_chg) and pay_chg <= -25.0 and _is_fin_num(i_ocf) and i_ocf < 0:
             flags.append(
                 RedFlag(
                     id=f"rf_interim_payables_spiral_{i_per}",
@@ -692,7 +698,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
         sq_ni = single_q.get("net_income")
         sq_ocf = single_q.get("operating_cash_flow")
         sq_per = str(single_q.get("period") or "latest_quarter")
-        if isinstance(sq_ni, (int, float)) and isinstance(sq_ocf, (int, float)) and sq_ni > 0:
+        if _is_fin_num(sq_ni) and _is_fin_num(sq_ocf) and sq_ni > 0:
             sq_ratio = sq_ocf / sq_ni
             if sq_ratio < 0.35:
                 flags.append(
@@ -848,14 +854,14 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
             if qoe_flagged:
                 break
             sl_ni = sl.get("net_income")
-            if not isinstance(sl_ni, (int, float)) or sl_ni <= 0:
+            if not _is_fin_num(sl_ni) or sl_ni <= 0:
                 continue
             sl_op = sl.get("operating_profit")
             sl_ded = sl.get("deducted_net_profit")
             sl_fv = sl.get("fair_value_change_gain")
             sl_nr = sl.get("non_recurring_gain")
             sl_assoc = sl.get("associate_profit")
-            if (isinstance(sl_op, (int, float)) and sl_op < 0) or (isinstance(sl_ded, (int, float)) and sl_ded < 0):
+            if (_is_fin_num(sl_op) and sl_op < 0) or (_is_fin_num(sl_ded) and sl_ded < 0):
                 qoe_flagged = True
                 flags.append(
                     RedFlag(
@@ -870,9 +876,9 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
                     )
                 )
             elif (
-                (isinstance(sl_fv, (int, float)) and sl_fv / sl_ni >= 0.50)
-                or (isinstance(sl_nr, (int, float)) and sl_nr / sl_ni >= 0.50)
-                or (isinstance(sl_assoc, (int, float)) and sl_assoc / sl_ni >= 0.60)
+                (_is_fin_num(sl_fv) and sl_fv / sl_ni >= 0.50)
+                or (_is_fin_num(sl_nr) and sl_nr / sl_ni >= 0.50)
+                or (_is_fin_num(sl_assoc) and sl_assoc / sl_ni >= 0.60)
             ):
                 qoe_flagged = True
                 flags.append(
@@ -977,7 +983,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
     if archetype == "FINANCIAL":
         comp_inc = active_p.get("comprehensive_income")
         fin_ni = active_p.get("net_income")
-        if isinstance(comp_inc, (int, float)) and isinstance(fin_ni, (int, float)) and fin_ni > 0 and comp_inc < 0:
+        if _is_fin_num(comp_inc) and _is_fin_num(fin_ni) and fin_ni > 0 and comp_inc < 0:
             flags.append(
                 RedFlag(
                     id=f"rf_fin_oci_divergence_{active_lbl}",
@@ -992,7 +998,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
             )
         cet1 = active_p.get("cet1_ratio")
         solv = active_p.get("comprehensive_solvency_ratio")
-        if (isinstance(cet1, (int, float)) and cet1 < 0.085) or (isinstance(solv, (int, float)) and solv < 1.65):
+        if (_is_fin_num(cet1) and cet1 < 0.085) or (_is_fin_num(solv) and solv < 1.65):
             flags.append(
                 RedFlag(
                     id=f"rf_fin_thin_capital_{active_lbl}",
@@ -1291,6 +1297,10 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
     # 独立应计质量维度（Sloan 简化版）
     accrual_score = (0.75 if (ni is None or ni > 0) else 0.35) if archetype == "FINANCIAL" else _compute_accrual_quality(periods)
 
+    has_high_sbc = any(r.rule_id == "fq_sbc_001" and r.severity == "high" for r in red_flags)
+    if has_high_sbc:
+        cash_score = min(cash_score, 0.40)
+
     # earnings_quality = 应计质量 + 现金转化 + 治理基础的加权合成
     earnings_score = _clamp(0.40 * accrual_score + 0.40 * cash_score + 0.20 * gov_score, 0.0, 1.0)
 
@@ -1311,8 +1321,7 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
         overall = min(overall, 0.48)
     if any(r.rule_id in {"fq_qoe_001", "fq_fin_001"} and r.severity == "high" for r in red_flags):
         overall = min(overall, 0.55)
-    if any(r.rule_id == "fq_sbc_001" and r.severity == "high" for r in red_flags):
-        cash_score = min(cash_score, 0.40)
+    if has_high_sbc:
         overall = min(overall, 0.58)
     if any(r.rule_id == "fq_imp_001" and r.severity == "high" for r in red_flags):
         overall = min(overall, 0.60)
@@ -1354,7 +1363,7 @@ def _grade_from_overall(overall: float) -> str:
 
 
 def _build_verdict(payload: Dict[str, Any], scores: Dict[str, float], red_flags: List[RedFlag]) -> Dict[str, Any]:
-    overall = float(scores.get("overall", 0.0))
+    overall = safe_float(scores.get("overall"), 0.0)
     grade = _grade_from_overall(overall)
 
     key_uncertainties = []
@@ -1539,22 +1548,10 @@ def run_fqe(
     else:
         raise ValueError("Either case_dir or outdir must be provided")
 
-    out_normalized_financial_facts.write_text(
-        json.dumps(result["financial_facts"], ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    out_adjustments.write_text(
-        json.dumps(result["adjustments"], ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    out_red_flags.write_text(
-        json.dumps(result["red_flags"], ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    out_verdict.write_text(
-        json.dumps(result["verdict"], ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write_json(out_normalized_financial_facts, result["financial_facts"])
+    atomic_write_json(out_adjustments, result["adjustments"])
+    atomic_write_json(out_red_flags, result["red_flags"])
+    atomic_write_json(out_verdict, result["verdict"])
     evidence_lines = result["evidence_lines"]
     out_evidence.write_text(
         "\n".join(evidence_lines) + ("\n" if evidence_lines else ""),

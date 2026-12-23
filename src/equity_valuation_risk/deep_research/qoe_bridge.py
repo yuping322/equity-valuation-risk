@@ -131,10 +131,11 @@ def _default_tax_rate(ledger: CanonicalFinancialLedger) -> float:
 
 
 def _is_annual_period(period: FinancialPeriod) -> bool:
-    period_type = str(getattr(period, "period_type", "") or "").strip().upper()
-    if period_type:
-        return period_type == "FY"
-    return str(period.report_period).endswith("-12-31")
+    from equity_valuation_risk.common.numerics import is_annual_period_tag
+    return is_annual_period_tag(
+        getattr(period, "period_type", ""),
+        getattr(period, "report_period", ""),
+    )
 
 
 def _compute_period_pre_tax(period: FinancialPeriod, default_tax_rate: float) -> float | None:

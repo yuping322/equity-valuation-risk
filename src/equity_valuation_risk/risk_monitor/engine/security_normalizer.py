@@ -74,7 +74,9 @@ def normalize_security(raw: str, name: str = "", is_st: bool | None = None) -> S
         code, explicit_ex = m.group(3), m.group(4)
 
     exchange, board = _infer_exchange_and_board(code, explicit_ex)
-    detected_st = bool(is_st) if is_st is not None else ("ST" in name.upper() or "*ST" in name.upper())
+    from equity_valuation_risk.common.numerics import is_cn_st_name
+
+    detected_st = bool(is_st) if is_st is not None else is_cn_st_name(name)
 
     return SecurityInfo(
         raw=raw,

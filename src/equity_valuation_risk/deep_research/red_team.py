@@ -9,6 +9,7 @@ and valuation artifacts—free from confirmation bias.
 from __future__ import annotations
 
 import json
+import math
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from equity_valuation_risk.agent_bridge.facts_schema import (
     validate_evidence_tier_for_action,
 )
 from equity_valuation_risk.deep_research.case import record_module_status
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 RED_TEAM_PACKET_SCHEMA_VERSION = "red_team_packet/1.0"
 RED_TEAM_MEMO_SCHEMA_VERSION = "red_team_memo/1.0"
@@ -174,10 +176,7 @@ def scaffold_red_team_packet(
         red_team_dir = case_root / "red_team"
         red_team_dir.mkdir(parents=True, exist_ok=True)
         packet_path = red_team_dir / "input_packet.json"
-        packet_path.write_text(
-            json.dumps(packet, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(packet_path, packet)
         packet["packet_path"] = str(packet_path)
 
     return packet
@@ -308,10 +307,7 @@ def scaffold_red_team_memo(
 
     if overwrite or not memo_path.exists():
         payload = _default_red_team_memo(clean_ticker, clean_name, eff_as_of)
-        memo_path.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(memo_path, payload)
 
     record_module_status(
         case_root,
@@ -582,7 +578,7 @@ def adjudicate_red_team(memo: dict[str, Any]) -> dict[str, Any]:
                     "message": f"Scenario '{sid}' is missing a non-empty causal_chain.",
                 }
             )
-        if isinstance(downside, bool) or not isinstance(downside, (int, float)):
+        if isinstance(downside, bool) or not isinstance(downside, (int, float)) or not math.isfinite(float(downside)):
             structural_ok = False
             issues.append(
                 {

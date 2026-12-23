@@ -12,6 +12,7 @@ from functools import lru_cache
 from typing import Any
 
 from .registry import FeatureRegistry
+from equity_valuation_risk.common.numerics import safe_float, safe_int
 
 _SUSTAIN_RE = re.compile(r"^\s*(.+?)\s+for\s+(\d+)\s*(d|days?|w|weeks?|m|months?|q|quarters?)\s*$", re.IGNORECASE)
 
@@ -198,7 +199,7 @@ def parse_invalidation_condition(cond: str | dict[str, Any]) -> dict[str, Any]:
     if isinstance(cond, dict):
         return {
             "expr": cond.get("expr"),
-            "sustain_days": int(cond.get("sustain_days", 1)),
+            "sustain_days": safe_int(cond.get("sustain_days"), 1),
             "event_flag": cond.get("event_flag"),
             "raw": cond,
         }
@@ -429,7 +430,7 @@ class RuleEvaluator:
         severity = self._evaluate_severity(rule.get("severity", {}), env)
 
         # Compute dynamic confidence
-        base_conf = float(rule.get("confidence", {}).get("base_score", 0.7))
+        base_conf = safe_float(rule.get("confidence", {}).get("base_score"), 0.7)
         conf = base_conf
         conf -= 0.08 * stale_count
         conf -= 0.05 * estimated_count

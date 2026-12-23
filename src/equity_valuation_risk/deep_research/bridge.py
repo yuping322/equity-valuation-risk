@@ -7,6 +7,8 @@ preserving complete independence of every underlying EVR module (``core``,
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import strip_exchange_suffix, atomic_write_json, safe_int
+
 import json
 import re
 from datetime import date
@@ -123,7 +125,7 @@ def _select_pit_periods(
         and (
             str(p.report_period).endswith("-12-31")
             or (
-                int(getattr(p, "fiscal_year_end_month", 12) or 12) != 12
+                (safe_int(getattr(p, "fiscal_year_end_month", 12), 12) or 12) != 12
                 and len(str(p.report_period)) >= 7
                 and str(p.report_period)[5:7] == f"{int(getattr(p, 'fiscal_year_end_month', 12)):02d}"
             )
@@ -310,7 +312,7 @@ def ledger_to_fqe_facts(
                 "source": "EVR CanonicalFinancialLedger",
             })
 
-    clean_ticker = canonical.symbol.split(".")[0].strip() if canonical.symbol else canonical.instrument_id
+    clean_ticker = strip_exchange_suffix(canonical.symbol) if canonical.symbol else canonical.instrument_id
     payload_out: dict[str, Any] = {
         "company": canonical.name or clean_ticker,
         "ticker": clean_ticker,
@@ -816,10 +818,7 @@ def run_research_workbench(
     # 1. Optional EVR deterministic 3-stage core pipeline + investigation dossier
     evr_verdict_dict: dict[str, Any] | None = None
     if canonical is not None and run_evr_core:
-        case.evr_ledger_path.write_text(
-            json.dumps(canonical.to_dict(), ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.evr_ledger_path, canonical.to_dict())
         verdict = evaluate_ledger(
             canonical,
             qualitative_facts=qualitative_facts,
@@ -828,14 +827,8 @@ def run_research_workbench(
         evr_verdict_dict = verdict.to_dict()
         dossier = generate_investigation_dossier(canonical, verdict)
 
-        case.evr_verdict_path.write_text(
-            json.dumps(evr_verdict_dict, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        case.evr_dossier_path.write_text(
-            json.dumps(dossier, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.evr_verdict_path, evr_verdict_dict)
+        atomic_write_json(case.evr_dossier_path, dossier)
         record_module_status(
             case.root,
             "evr_core",
@@ -870,10 +863,7 @@ def run_research_workbench(
             )
         if rm_assessment is not None:
             case.risk_monitor_dir.mkdir(parents=True, exist_ok=True)
-            case.risk_assessment_path.write_text(
-                json.dumps(rm_assessment, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            atomic_write_json(case.risk_assessment_path, rm_assessment)
             record_module_status(
                 case.root,
                 "risk_monitor",
@@ -970,29 +960,20 @@ def run_research_workbench(
     # 4b. Optional v3.1 L1 Forensics (Quarterly Drift + QoE Bridge + Market Forensics + KillSwitch)
     if canonical is not None and run_v3_forensics:
         qd_res = evaluate_quarterly_drift(canonical, decision_at=resolved_as_of)
-        case.fq_quarterly_drift_path.write_text(
-            json.dumps(qd_res, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.fq_quarterly_drift_path, qd_res)
         qoe_obj = build_automated_qoe_bridge(
             canonical,
             decision_at=resolved_as_of,
             manual_adjustments=manual_adjustments,
         )
         qoe_dict = qoe_obj.to_dict() if hasattr(qoe_obj, "to_dict") else dict(qoe_obj.__dict__)
-        case.fq_qoe_bridge_path.write_text(
-            json.dumps(qoe_dict, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.fq_qoe_bridge_path, qoe_dict)
         mf_res = evaluate_market_and_offbs_forensics(
             canonical,
             qoe_result=qoe_dict,
             decision_at=resolved_as_of,
         )
-        case.fq_market_forensics_path.write_text(
-            json.dumps(mf_res, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.fq_market_forensics_path, mf_res)
         evr_aug_gate = (
             evr_verdict_dict.get("augmented_gate")
             if isinstance(evr_verdict_dict, dict)
@@ -1004,10 +985,7 @@ def run_research_workbench(
             quarterly_drift=qd_res,
             market_forensics=mf_res,
         )
-        case.kill_switch_path.write_text(
-            json.dumps(ks_res, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.kill_switch_path, ks_res)
         record_module_status(
             case.root,
             "v3_forensics",
@@ -1044,20 +1022,14 @@ def run_research_workbench(
             ledger=canonical,
         )
         route_dict = route.to_dict() if hasattr(route, "to_dict") else dict(route.__dict__)
-        case.valuation_route_path.write_text(
-            json.dumps(route_dict, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.valuation_route_path, route_dict)
         cyc_norm = normalize_cyclical_earnings(canonical, decision_at=resolved_as_of)
         fwd_cliff = evaluate_forward_cliff(canonical, decision_at=resolved_as_of)
         cyc_payload = {
             "cyclical_normalization": cyc_norm,
             "forward_cliff": fwd_cliff,
         }
-        case.cyclical_norm_path.write_text(
-            json.dumps(cyc_payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.cyclical_norm_path, cyc_payload)
         record_module_status(
             case.root,
             "valuation_routing",
@@ -1129,10 +1101,7 @@ def run_research_workbench(
             high_52w=high_52w,
         )
         drift_path = case.normalized_dir / "quarterly_drift.json"
-        drift_path.write_text(
-            json.dumps(drift_summary, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(drift_path, drift_summary)
         results["modules"]["quarterly_drift"] = drift_summary
 
     # 6. Optional Deep Research QA (automatically cross-checks EVR, Forensics, and Risk Monitor)

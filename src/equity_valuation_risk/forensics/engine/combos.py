@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
+from equity_valuation_risk.common.numerics import safe_float
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 100.0) -> float:
@@ -25,7 +26,7 @@ def compute_combo_score(
     bonus = 0.0
 
     def _s(key: str) -> float:
-        return float(point_scores.get(key, 0.0))
+        return safe_float(point_scores.get(key), 0.0)
 
     # 1. Working capital deterioration (v1 rule revived now that ocf_ni_risk works, enhanced with scissors)
     ar_stress = max(_s("receivables_risk"), _s("ar_rev_scissors_risk"))

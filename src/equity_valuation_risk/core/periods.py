@@ -119,6 +119,18 @@ class ObservationLike(Protocol):
     parent_ids: Any
 
 
+def _safe_revision_int(value: Any, default: int = 1) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return default
+    if f != f or f in (float("inf"), float("-inf")):
+        return default
+    return int(f)
+
+
 @dataclass(frozen=True)
 class PeriodObservation:
     """Immutable, stdlib-only observation contract for period arithmetic and PIT replay."""
@@ -168,7 +180,7 @@ class PeriodObservation:
             known_at=_optional_str(data.get("known_at")),
             source_ref=str(data.get("source_ref", "")),
             locator=str(data.get("locator", "")),
-            revision=int(data.get("revision", 1)),
+            revision=_safe_revision_int(data.get("revision"), 1),
             parent_ids=_normalize_parent_ids(data.get("parent_ids")),
             derivation_path=_optional_str(data.get("derivation_path")),
             notes=str(data.get("notes", "")),

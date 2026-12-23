@@ -16,6 +16,7 @@ from equity_valuation_risk.earnings.storage.providers import MarketDataProvider
 from equity_valuation_risk.earnings.storage.tushare_akshare_provider import (
     resolve_candidate_periods,
 )
+from equity_valuation_risk.common.numerics import safe_int
 
 
 def _to_float(val: Any) -> float | None:
@@ -83,8 +84,8 @@ def compute_forensics_from_lixinger_fs(
                 "date": dt,
                 "revenue": _extract_nested_t(ps.get("oi")),
                 "cost": _extract_nested_t(ps.get("oc")),
-                "net_income": _extract_nested_t(ps.get("npatoshopc")) or _extract_nested_t(ps.get("np")),
-                "equity": _extract_nested_t(bs.get("teatoshopc")) or _extract_nested_t(bs.get("te")),
+                "net_income": _extract_nested_t(ps.get("npatoshopc")) if _extract_nested_t(ps.get("npatoshopc")) is not None else _extract_nested_t(ps.get("np")),
+                "equity": _extract_nested_t(bs.get("teatoshopc")) if _extract_nested_t(bs.get("teatoshopc")) is not None else _extract_nested_t(bs.get("te")),
                 "ar": _extract_nested_t(bs.get("ar")),
                 "inv": _extract_nested_t(bs.get("inv")),
                 "gw": _extract_nested_t(bs.get("gw")),
@@ -98,7 +99,7 @@ def compute_forensics_from_lixinger_fs(
     parsed.sort(key=lambda x: x["date"], reverse=True)
     latest = parsed[0]
 
-    if latest["ocf"] is not None and latest["net_income"] is not None and abs(latest["net_income"]) > 1e-4:
+    if latest["ocf"] is not None and latest["net_income"] is not None and latest["net_income"] > 1e-4:
         res["ttm_ocf_to_np"] = latest["ocf"] / latest["net_income"]
 
     if latest["gw"] is not None and latest["equity"] is not None and latest["equity"] > 1e-4:
@@ -213,7 +214,7 @@ class LixingerEarningsProvider(MarketDataProvider):
                 if not row.empty:
                     val = _to_float(row.iloc[0].get("均值"))
                     if val is not None:
-                        cnt = int(_to_float(row.iloc[0].get("预测机构数")) or 1)
+                        cnt = (safe_int(_to_float(row.iloc[0].get("预测机构数")), 1) or 1)
                         return val * 1e4, cnt, 30  # 亿元 -> 万元
         except Exception:
             pass

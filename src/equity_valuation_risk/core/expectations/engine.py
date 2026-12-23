@@ -10,6 +10,7 @@ Pure stdlib + core.ledger/core.verdict module implementing:
 
 from __future__ import annotations
 
+import math
 import statistics
 
 from equity_valuation_risk.core.expectations.base_rates import BaseRateTable
@@ -90,6 +91,8 @@ def solve_implied_fcf_cagr(
     high_g: float = BISECTION_HIGH_G,
 ) -> tuple[float | None, str | None]:
     """Solve for implied FCF CAGR over fade_years via deterministic bisection."""
+    if not all(math.isfinite(x) for x in (target_ev, base_fcf, wacc, terminal_growth, low_g, high_g)):
+        return None, "Reverse DCF skipped: non-finite input parameter"
     if base_fcf <= 0.0:
         return None, f"Reverse DCF skipped: clean_fcf={base_fcf:.2f} <= 0"
     if target_ev <= 0.0:

@@ -137,7 +137,8 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
     raw_warns = val_issues.get("warnings")
     val_warns = [str(w) for w in raw_warns] if isinstance(raw_warns, list) else []
 
-    symbol = str(thesis.get("symbol") or meta.get("symbol") or root.name).split(".")[0].strip()
+    from equity_valuation_risk.common.numerics import strip_exchange_suffix
+    symbol = strip_exchange_suffix(thesis.get("symbol") or meta.get("symbol") or root.name)
     name = str(thesis.get("name") or meta.get("company") or symbol)
     market = str(meta.get("listing_market") or thesis.get("market") or "CN").upper()
     if market == "A":
@@ -213,6 +214,12 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
                 and not ch.get("resolved")
             ):
                 unresolved_rt = True
+    elif isinstance(rt_memo, dict) and "pre_mortem_scenarios" in rt_memo:
+        from equity_valuation_risk.deep_research.red_team import adjudicate_red_team
+
+        adj = adjudicate_red_team(rt_memo)
+        if not bool(adj.get("buy_allowed", False)):
+            unresolved_rt = True
 
     disqualifiers: list[str] = []
     strengths: list[str] = []
@@ -313,6 +320,8 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
         tier = "TIER_A_CORE_BUY"
     elif (
         not hard_blocked
+        and not has_hist_ov
+        and not has_mdiv
         and eff_cons_upside is not None
         and eff_cons_upside >= 0.10
         and score >= 60.0

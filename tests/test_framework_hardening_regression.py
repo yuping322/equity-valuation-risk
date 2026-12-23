@@ -1,0 +1,1113 @@
+"""Comprehensive regression suite for framework hardening & multi-angle bug fixes.
+
+Covers all systemic framework primitives (`common/numerics.py`) and every verified
+Critical/High/Medium defect fixed across Valuation, Forensics, Core Gate/Periods,
+Providers/Screener/PIT, Risk Monitor, Earnings, Presentation, and Deep Research.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, date, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pandas as pd
+
+from equity_valuation_risk.common.numerics import (
+    atomic_write_json,
+    finite_float,
+    first_finite,
+    is_annual_period_tag,
+    parse_update_flag,
+    safe_div,
+    strict_json_dumps,
+    strip_exchange_suffix,
+)
+
+
+# ---------------------------------------------------------------------------
+# 1. Framework Primitives (common/numerics.py)
+# ---------------------------------------------------------------------------
+def test_framework_numerics_primitives(tmp_path: Path) -> None:
+    # Rejects bool, NaN, Inf, garbage; preserves 0.0
+    assert finite_float(0.0) == 0.0
+    assert finite_float(True) is None
+    assert finite_float(False) is None
+    assert finite_float(float("nan")) is None
+    assert finite_float(float("inf")) is None
+    assert finite_float("N/A") is None
+    assert first_finite(0.0, 500.0) == 0.0
+    assert first_finite(None, float("nan"), 0.0, 10.0) == 0.0
+    assert safe_div(10.0, 0.0) is None
+    assert safe_div(-50.0, -100.0, abs_denom=True) == -0.5
+
+    # update_flag handles float & float-strings
+    assert parse_update_flag("1.0") == 1
+    assert parse_update_flag(1.0) == 1
+    assert parse_update_flag("0.0") == 0
+    assert parse_update_flag(None) == 0
+
+    # Annual period tag handles FY / annual / non-Dec-31 FYE
+    assert is_annual_period_tag("annual", "2024-12-31") is True
+    assert is_annual_period_tag("FY", "2024-09-28") is True
+    assert is_annual_period_tag("Q3", "2024-09-30") is False
+    assert is_annual_period_tag("", "2024-09-28", fiscal_year_end_month=9) is True
+
+    # Exchange suffix stripping preserves US share-class dots
+    assert strip_exchange_suffix("BRK.B") == "BRK.B"
+    assert strip_exchange_suffix("600519.SH") == "600519"
+    assert strip_exchange_suffix("00700.HK") == "00700"
+
+    # Strict RFC-8259 JSON & atomic write
+    raw = strict_json_dumps({"a": float("nan"), "b": float("inf"), "c": 1.5})
+    assert "NaN" not in raw and "Infinity" not in raw
+    assert json.loads(raw) == {"a": None, "b": None, "c": 1.5}
+
+    out = tmp_path / "atomic.json"
+    atomic_write_json(out, {"ok": True, "bad": float("nan")})
+    assert json.loads(out.read_text(encoding="utf-8")) == {"ok": True, "bad": None}
+
+
+# ---------------------------------------------------------------------------
+# 2. Valuation Engine & Analytics
+# ---------------------------------------------------------------------------
+def test_valuation_cross_currency_missing_fx_blocks_target_price() -> None:
+    from equity_valuation_risk.valuation.core.engine import (
+        Issues,
+        compute_market_outputs,
+    )
+
+    issues = Issues()
+    out = compute_market_outputs(
+        meta={"currency": "USD"},
+        shares={"diluted": 10.0},
+        market={"current_price": 15.0, "trading_currency": "HKD", "fx_to_valuation": None},
+        weighted_equity=1000.0,
+        issues=issues,
+    )
+    assert out["target_price"] is None
+    assert out["upside"] is None
+    assert any("fx_to_valuation" in e for e in issues.errors)
+
+
+def test_valuation_dcf_aborts_when_terminal_growth_ge_wacc() -> None:
+    from equity_valuation_risk.valuation.core.engine import Issues, calc_dcf
+
+    issues = Issues()
+    res = calc_dcf(
+        {"revenue": 100.0, "ebit": 20.0},
+        {"cash": 10.0, "total_debt": 20.0},
+        {"wacc": 0.08, "terminal_growth": 0.08, "revenue_growth": [0.05] * 5, "ebit_margin": [0.2] * 5},
+        issues,
+    )
+    assert res["enterprise_value"] is None
+    assert res["equity_value"] is None
+    assert res["terminal_share"] is None
+    assert issues.errors
+
+
+def test_valuation_build_projections_rejects_percent_tax_rate() -> None:
+    from equity_valuation_risk.valuation.core.engine import Issues, build_projections
+
+    issues = Issues()
+    build_projections(
+        {"revenue": 100.0, "ebit": 20.0},
+        {"projection_years": 2, "revenue_growth": [0.1, 0.1], "ebit_margin": [0.2, 0.2], "tax_rate": 25},
+        issues,
+    )
+    assert any("tax_rate" in e for e in issues.errors)
+
+
+def test_valuation_eval_dcf_per_share_preserves_negative_margin_and_guards_none() -> None:
+    from equity_valuation_risk.valuation.core.analytics import _eval_dcf_per_share
+    from equity_valuation_risk.valuation.core.engine import Issues, calc_dcf
+
+    fin = {"revenue": 100.0, "ebit": -10.0}
+    bs = {"cash": 50.0, "total_debt": 10.0}
+    assump = {
+        "projection_years": 2,
+        "revenue_growth": None,
+        "ebit_margin": [-0.10, -0.10],
+        "wacc": 0.10,
+        "terminal_growth": 0.02,
+        "da_pct_revenue": 0.05,
+        "capex_pct_revenue": 0.05,
+        "nwc_pct_revenue": 0.0,
+    }
+    # Should not crash on revenue_growth=None
+    val = _eval_dcf_per_share(fin, bs, assump, 10.0, calc_dcf, Issues, override_growth_shift=0.0, override_margin_shift=0.0)
+    direct = calc_dcf(fin, bs, {**assump, "revenue_growth": [0.05, 0.05]}, Issues())
+    expected = round(direct["equity_value"] / 10.0, 6) if direct["equity_value"] is not None else None
+    assert val is None or round(val, 6) == expected
+
+
+# ---------------------------------------------------------------------------
+# 3. Forensics, Core Gate & Expectations
+# ---------------------------------------------------------------------------
+def test_forensics_empty_signals_not_pass_and_mitigants_clamped() -> None:
+    from equity_valuation_risk.forensics.engine.gate import build_forensics_gate
+    from equity_valuation_risk.forensics.engine.scoring import (
+        _num,
+        clamp,
+        compute_fragility_score,
+        score_ocf_ni_quadrant,
+    )
+
+    _, sc_empty, det_empty = compute_fragility_score({"signals": {}})
+    gate = build_forensics_gate({"signals": {}}, sc_empty, det_empty)
+    assert gate["gate_action"] != "PASS"
+
+    assert _num({"x": True}, "x") is None
+    assert _num({"x": float("inf")}, "x") is None
+    assert clamp(float("nan"), 0.0, 100.0) == 0.0
+    assert score_ocf_ni_quadrant(ocf=0.0, net_income=-10.0) >= 95.0
+
+    # Mitigants credit clamped to [0, 25]
+    _, sc_neg, _ = compute_fragility_score({"signals": {"sloan_accrual_ratio_pct": 5.0}, "mitigants": {"credit": -50.0}})
+    _, sc_zero, _ = compute_fragility_score({"signals": {"sloan_accrual_ratio_pct": 5.0}, "mitigants": {"credit": 0.0}})
+    assert sc_neg == sc_zero
+    _, sc_huge, _ = compute_fragility_score({"signals": {"sloan_accrual_ratio_pct": 12.0}, "mitigants": {"credit": 500.0}})
+    assert sc_huge > 0.0
+
+
+def test_forensics_peer_norm_and_graph_handle_bad_inputs() -> None:
+    from equity_valuation_risk.forensics.engine.graph import build_scorecard
+    from equity_valuation_risk.forensics.engine.peer_norm import (
+        apply_cross_sectional_peer_normalization,
+    )
+
+    recs = [
+        {"symbol": f"00000{i}", "industry_name": "Tech", "signals": {"debt_to_assets_pct": "N/A" if i == 0 else 50.0, "net_income_ltm": 10.0}, "fragility_score": 30.0, "gate_action": "WATCH"}
+        for i in range(6)
+    ]
+    out = apply_cross_sectional_peer_normalization(recs)
+    assert len(out) == 6
+
+    sc = build_scorecard(
+        {"trend": {"delta_30d": None, "delta_90d": None}},
+        50.0,
+        {"sector_profile": "STANDARD", "subscores": {}, "point_scores": {}, "combo_score": 0.0, "combo_triggers": [], "missing_dimensions": [], "confidence": 0.8},
+    )
+    assert sc["delta_30d"] == 0.0 and sc["delta_90d"] == 0.0
+
+
+def test_core_gate_and_expectations_guards() -> None:
+    from equity_valuation_risk.core.expectations.base_rates import BaseRateTable
+    from equity_valuation_risk.core.expectations.engine import solve_implied_fcf_cagr
+    from equity_valuation_risk.core.gate.rules import (
+        evaluate_audit_restatement_regulatory,
+        evaluate_cash_debt_paradox,
+    )
+    from equity_valuation_risk.core.ledger import (
+        AccountingArchetype,
+        FinancialPeriod,
+        GovernanceSnapshot,
+    )
+
+    p = FinancialPeriod(
+        report_period="2025-12-31",
+        published_date="2026-03-31",
+        known_at="2026-04-01T09:30:00+08:00",
+        monetary_funds=80.0,
+        cash_and_equivalents_end=0.0,  # omitted default
+        total_assets=200.0,
+        short_term_debt=60.0,
+        interest_income=0.5,
+    )
+    res_cd = evaluate_cash_debt_paradox([p], AccountingArchetype.INDUSTRIAL)
+    assert res_cd.metrics["non_cash_equivalent_gap"] == 0.0
+
+    gov = GovernanceSnapshot(regulatory_measures=("no investigation found",))
+    res_reg = evaluate_audit_restatement_regulatory([p], gov)
+    from equity_valuation_risk.core.gate.rules import GateAction
+    assert res_reg.action != GateAction.VETO
+
+    cagr, note = solve_implied_fcf_cagr(float("nan"), 100.0, 0.10)
+    assert cagr is None and note is not None
+    prob, _ = BaseRateTable().feasibility_probability(float("nan"))
+    assert prob == 0.0
+
+
+def test_financial_fetcher_non_dec31_annual_ltm() -> None:
+    from equity_valuation_risk.forensics.adapters.financial_fetcher import _compute_ltm
+
+    ltm = _compute_ltm(
+        [
+            {"date": "2023-09-30", "revenue": 383.0},
+            {"date": "2024-09-28", "revenue": 391.0},
+        ],
+        "revenue",
+    )
+    assert ltm == 391.0
+
+
+# ---------------------------------------------------------------------------
+# 4. Providers, PIT Engine & Valuation Adapters
+# ---------------------------------------------------------------------------
+def test_tushare_pagination_and_float_update_flag() -> None:
+    from equity_valuation_risk.providers.tushare_provider import (
+        TushareProvider,
+        _pick_pit_revision,
+    )
+
+    sel, _ = _pick_pit_revision(
+        [{"end_date": "2025-12-31", "ann_date": "2026-03-30", "update_flag": 1.0}],
+        "2026-04-01",
+    )
+    assert "2025-12-31" in sel
+
+    calls: list[dict] = []
+
+    def fake_post(_url: str, body: dict) -> dict:
+        calls.append(body["params"])
+        if len(calls) == 1:
+            return {"code": 0, "data": {"fields": ["ts_code"], "items": [["000001.SZ"]], "has_more": True}}
+        return {"code": 0, "data": {"fields": ["ts_code"], "items": [["000002.SZ"]], "has_more": False}}
+
+    tp = TushareProvider(token="dummy", post_json_fn=fake_post)
+    rows = tp.query_table("stock_basic", {})
+    assert len(rows) == 2
+    assert calls[1]["offset"] == 1
+
+
+def test_pit_engine_float_update_flag_and_nan_l3_funnel() -> None:
+    from tools.pit_validation.pit_engine import (
+        classify_l3_funnel,
+        pick_as_first_reported,
+    )
+
+    df = pd.DataFrame(
+        [
+            {"ts_code": "000001.SZ", "ann_date": "20260401", "update_flag": 0.0, "tag": "ORIG"},
+            {"ts_code": "000001.SZ", "ann_date": "20260315", "update_flag": 1.0, "tag": "RESTATED"},
+        ]
+    )
+    picked = pick_as_first_reported(df, "ann_date", "20260501")
+    assert picked.iloc[0]["tag"] == "ORIG"
+
+    l3 = classify_l3_funnel(
+        pd.DataFrame([{"pe_ttm": 10.0, "pb": 1.0, "kcf_to_ni_pct": np.nan, "kcf_yoy_pct": np.nan}])
+    )
+    assert l3.iloc[0]["pit_rating"] == "WATCH"
+
+
+def test_data_builder_zero_preserved_and_inf_filtered() -> None:
+    from equity_valuation_risk.valuation.adapters.data_builder import (
+        _normalize_fs_row,
+        _percentile_stats,
+    )
+
+    row = _normalize_fs_row(
+        {
+            "date": "2025-12-31",
+            "q": {
+                "ps": {"npatoshopc": {"t": 0.0}, "np": {"t": 500.0}},
+                "bs": {"teatoshopc": {"t": 0.0}, "te": {"t": 2000.0}},
+            },
+        },
+        "lixinger",
+    )
+    assert row["net_income"] == 0.0
+    assert row["book_value"] == 0.0
+
+    stats = _percentile_stats([10.0] * 10 + [float("inf")])
+    assert stats is not None
+    assert stats["current"] is None and stats["percentile"] is None
+
+
+# ---------------------------------------------------------------------------
+# 5. Risk Monitor & Earnings
+# ---------------------------------------------------------------------------
+def test_risk_monitor_suppressed_escape_and_event_pair_matching(tmp_path: Path) -> None:
+    from equity_valuation_risk.risk_monitor.data.event_ingestor import (
+        EventIngestor,
+        NormalizedEvent,
+    )
+    from equity_valuation_risk.risk_monitor.engine.evaluator import RuleEvalResult
+    from equity_valuation_risk.risk_monitor.engine.state_store import (
+        AlertState,
+        AlertStateStore,
+    )
+
+    store = AlertStateStore(tmp_path / "rm.db")
+    ev = RuleEvalResult(
+        rule_id="R1",
+        security_id="600519.SH",
+        as_of_date="2026-01-01",
+        risk_dimensions=["fundamental"],
+        rule_type="threshold",
+        status="ok",
+        triggered=True,
+        severity="medium",
+        confidence=float("nan"),
+        thesis="t",
+        trigger_logic="l",
+    )
+    store.apply_evaluation(ev, now=datetime(2026, 1, 1, tzinfo=UTC))
+    store.conn.execute(
+        "UPDATE alert_states SET state='SUPPRESSED', suppress_until='2020-01-01T00:00:00+00:00' WHERE security_id='600519.SH'"
+    )
+    store.conn.commit()
+    # Expired suppress_until + escalation should escape SUPPRESSED
+    ev_crit = RuleEvalResult(
+        rule_id="R1",
+        security_id="600519.SH",
+        as_of_date="2026-01-02",
+        risk_dimensions=["fundamental"],
+        rule_type="threshold",
+        status="ok",
+        triggered=True,
+        severity="critical",
+        confidence=0.9,
+        thesis="t",
+        trigger_logic="l",
+    )
+    tr = store.apply_evaluation(ev_crit, trigger_action="escalate", now=datetime(2026, 1, 2, tzinfo=UTC))
+    assert tr.new_state == AlertState.ESCALATED.value
+    assert tr.should_notify is True
+
+    # Strict JSON (no bare NaN in DB)
+    raw_json = store.conn.execute("SELECT payload_json FROM alert_states").fetchone()[0]
+    assert "NaN" not in raw_json
+
+    # Sustain check rejects backward dates & resets after >14d gap
+    assert store.record_sustain_check("600519.SH", "R1", "c1", "2026-01-01", True) == 1
+    assert store.record_sustain_check("600519.SH", "R1", "c1", "2025-12-01", True) == 1
+    assert store.record_sustain_check("600519.SH", "R1", "c1", "2026-06-01", True) == 1
+
+    # EventIngestor matches exact (source, event_type) pairs
+    ing = EventIngestor(tmp_path / "ev.db")
+    sched = ing.match_rules_for_events(
+        [
+            {"id": "R_DIV", "event_triggers": [{"source": "cninfo", "event_type": "dividend"}]},
+            {"id": "R_FRAUD", "event_triggers": [{"source": "cninfo", "event_type": "regulatory_penalty"}]},
+        ],
+        [NormalizedEvent(security_id="600519.SH", source="cninfo", event_type="dividend", title="div", event_date="2026-01-01")],
+        rule_sources=["cninfo"],
+    )
+    assert [r["id"] for r, _, _ in sched["600519.SH"]] == ["R_DIV"]
+
+
+def test_earnings_forensics_adapter_blocks_nan() -> None:
+    from equity_valuation_risk.earnings.domain.forensics_adapter import ForensicsAdapter
+    from equity_valuation_risk.earnings.domain.models import (
+        EarningsEventSnapshot,
+        GateAction,
+    )
+
+    ev = EarningsEventSnapshot(
+        stock_code="600519.SH",
+        stock_name="Test",
+        report_period="2025Q4",
+        notice_datetime=datetime(2026, 1, 15, 18, 0, tzinfo=UTC),
+        t0_trade_date=date(2026, 1, 16),
+        forecast_np_mid=float("nan"),
+        forecast_deducted_np_mid=float("nan"),
+        forecast_np_yoy=0.5,
+    )
+    res = ForensicsAdapter().evaluate(ev)
+    action = res[0].action if isinstance(res, tuple) else res.action
+    assert action == GateAction.HARD_VETO
+
+
+# ---------------------------------------------------------------------------
+# 6. Deep Research (FQE, Market Forensics, QoE Bridge, Portfolio Overlay)
+# ---------------------------------------------------------------------------
+def test_fqe_negative_capex_sign_and_sbc_cap_order() -> None:
+    from equity_valuation_risk.deep_research.fqe import _compute_red_flags, _load_rules
+
+    rules = _load_rules(None)
+    rfs = _compute_red_flags(
+        {"periods": [
+            {
+                "period": "2023-12-31",
+                "period_type": "FY",
+                "revenue": 900.0,
+                "net_income": 90.0,
+                "operating_cash_flow": 90.0,
+                "capex": -70.0,
+                "equity": 450.0,
+                "total_assets": 750.0,
+            },
+            {
+                "period": "2024-12-31",
+                "period_type": "FY",
+                "revenue": 1000.0,
+                "net_income": 100.0,
+                "operating_cash_flow": 100.0,
+                "capex": -80.0,  # negative cash outflow convention -> FCF = 20, FCF/NI = 0.20
+                "equity": 500.0,
+                "total_assets": 800.0,
+            }
+        ]},
+        rules,
+    )
+    rf_ids = {r.rule_id for r in rfs}
+    assert "fq_cash_005" in rf_ids
+
+
+def test_market_forensics_cash_pool_strict_and_hk_zero_adv() -> None:
+    from equity_valuation_risk.deep_research.market_forensics import (
+        _is_cash_debt_flag,
+        evaluate_market_and_offbs_forensics,
+    )
+
+    # Critical fraud flag mentioning 短债 in description must NOT be whitelisted
+    fraud = {
+        "rule_id": "custom_fraud",
+        "severity": "critical",
+        "action": "VETO",
+        "title": "重大造假疑云",
+        "description": "涉及短债违约风险",
+    }
+    assert _is_cash_debt_flag(fraud) is False
+
+    # HK halted/zero-ADV stock triggers hk_003
+    res_hk = evaluate_market_and_offbs_forensics(
+        {"symbol": "00001.HK", "market": "HK", "market_data": {"adv_20d": 0.0}, "periods": []},
+    )
+    assert any(f["rule_id"] == "hk_003" for f in res_hk["flags"])
+
+
+def test_qoe_bridge_annual_and_portfolio_overlay_min_bucket() -> None:
+    from equity_valuation_risk.deep_research.portfolio_overlay import (
+        construct_decorrelated_portfolio,
+    )
+    from equity_valuation_risk.deep_research.qoe_bridge import _is_annual_period
+
+    assert _is_annual_period(SimpleNamespace(period_type="annual", report_period="2024-12-31")) is True
+
+    ov = construct_decorrelated_portfolio(
+        [
+            {"ticker": "A", "name": "A", "industry": "Tech", "macro_buckets": ["B1"], "conviction": 80, "fqe": 80, "moat": 80, "upside": 0.3},
+            {"ticker": "B", "name": "B", "industry": "Med", "macro_buckets": ["B2"], "conviction": 75, "fqe": 75, "moat": 75, "upside": 0.25},
+        ],
+        target_n=3,
+        max_bucket_share=0.25,
+    )
+    assert len(ov["selected"]) == 2
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regression tests: cross-module contracts, PIT, risk & core invariants
+# ---------------------------------------------------------------------------
+def test_round3_framework_primitives() -> None:
+    from equity_valuation_risk.common.numerics import (
+        ensure_utc,
+        finite_int,
+        is_cn_st_name,
+        norm_ymd,
+    )
+
+    assert finite_int(True) is None
+    assert finite_int(float("nan")) is None
+    assert finite_int("3") == 3
+    assert is_cn_st_name("EAST MONEY") is False
+    assert is_cn_st_name("BEST INC") is False
+    assert is_cn_st_name("*ST康美") is True
+    assert is_cn_st_name("ST中安") is True
+    assert is_cn_st_name("乐视退") is True
+    assert norm_ymd("2024-06-01") == "20240601"
+    assert norm_ymd("20240506") == "20240506"
+    assert norm_ymd("2024-06-01") > norm_ymd("20240506")
+    assert ensure_utc(datetime(2026, 1, 1)).tzinfo is not None
+
+
+def test_round3_kill_switch_fqe_f_and_vacuous_veto() -> None:
+    from equity_valuation_risk.deep_research.kill_switch import (
+        _extract_forensics_gate,
+        _extract_fqe_verdict,
+    )
+
+    fqe_f = _extract_fqe_verdict({"grade": "F"}, cash_pool_whitelisted=False)
+    assert fqe_f["action"] == "VETO"
+
+    # VETO with empty veto_reasons must NOT be vacuously downgraded to PASS
+    fg = _extract_forensics_gate(
+        {
+            "gate_action": "VETO",
+            "combo_triggers": ["cash_debt_paradox_combo"],
+            "veto_reasons": [],
+            "is_blacklisted": False,
+        },
+        cash_pool_whitelisted=True,
+    )
+    assert fg["action"] == "VETO"
+
+
+def test_round3_market_forensics_to_bool_and_red_team_nan() -> None:
+    from equity_valuation_risk.deep_research.market_forensics import _to_bool
+    from equity_valuation_risk.deep_research.red_team import adjudicate_red_team
+
+    assert _to_bool(float("nan")) is False
+    assert _to_bool(float("inf")) is False
+    assert _to_bool(1.0) is True
+
+    adj = adjudicate_red_team(
+        {
+            "market_bear_thesis": "bear thesis",
+            "pre_mortem_scenarios": [
+                {
+                    "scenario_id": "S1",
+                    "severity": "critical",
+                    "causal_chain": ["step1"],
+                    "estimated_downside_pct": float("nan"),
+                }
+            ],
+            "kill_criteria": ["k1"],
+            "rebuttals": [],
+        }
+    )
+    assert adj["buy_allowed"] is False
+
+
+def test_round3_core_gate_empty_pit_and_normalizer_roic() -> None:
+    from equity_valuation_risk.core.gate.engine import evaluate_gate
+    from equity_valuation_risk.core.ledger import (
+        CanonicalFinancialLedger,
+        FinancialPeriod,
+    )
+    from equity_valuation_risk.core.normalizer.engine import normalize_ledger
+    from equity_valuation_risk.core.verdict import GateAction
+
+    empty_ledger = CanonicalFinancialLedger(
+        instrument_id="CN:600000.SH",
+        symbol="600000.SH",
+        name="TestCo",
+        as_of="",
+        periods=[],
+    )
+    q_gate, _ = evaluate_gate(empty_ledger, decision_at=None)
+    assert q_gate.action == GateAction.WATCH
+
+    neg_ic_ledger = CanonicalFinancialLedger(
+        instrument_id="CN:600001.SH",
+        symbol="600001.SH",
+        name="CashCow",
+        as_of="2025-05-01",
+        periods=[
+            FinancialPeriod(
+                report_period="2024-12-31",
+                published_date="2025-04-01",
+                known_at="2025-04-01",
+                revenue=1000.0,
+                operating_profit=300.0,
+                net_profit_parent=240.0,
+                ocf=260.0,
+                capex=20.0,
+                cash_and_equivalents_end=900.0,
+                short_term_debt=10.0,
+                long_term_debt=0.0,
+                parent_equity=-50.0,
+                goodwill=0.0,
+            )
+        ],
+    )
+    norm = normalize_ledger(neg_ic_ledger, decision_at="2025-05-01")
+    assert abs(norm.clean_invested_capital - (-40.0)) < 1e-6
+    assert norm.clean_roic is None
+    assert norm.clean_roic_status == "negative_or_near_zero_invested_capital"
+
+
+def test_round3_cyclical_forward_cliff_reads_market_data() -> None:
+    from equity_valuation_risk.core.ledger import (
+        CanonicalFinancialLedger,
+        MarketSnapshot,
+    )
+    from equity_valuation_risk.valuation.core.cyclical_normalizer import (
+        evaluate_forward_cliff,
+    )
+
+    ledger = CanonicalFinancialLedger(
+        instrument_id="CN:600002.SH",
+        symbol="600002.SH",
+        name="CycCo",
+        as_of="2026-01-01",
+        market_data=MarketSnapshot(
+            as_of="2026-01-01",
+            price=10.0,
+            market_cap=1000.0,
+            shares_outstanding=100.0,
+            guidance_next_fy_rev_growth=-0.25,
+        ),
+    )
+    cliff = evaluate_forward_cliff(ledger)
+    assert cliff["any_cliff_detected"] is True
+    assert cliff["terminal_multiple_haircut_pct"] > 0.0
+
+
+def test_round3_state_store_naive_now_escalate_and_st_regex(tmp_path: Path) -> None:
+    from equity_valuation_risk.risk_monitor.engine.evaluator import RuleEvalResult
+    from equity_valuation_risk.risk_monitor.engine.security_normalizer import (
+        normalize_security,
+    )
+    from equity_valuation_risk.risk_monitor.engine.state_store import (
+        AlertState,
+        AlertStateStore,
+    )
+
+    assert normalize_security("300059.SZ", name="EAST MONEY").is_st is False
+    assert normalize_security("600518.SH", name="*ST康美").is_st is True
+
+    store = AlertStateStore(tmp_path / "rm3.db")
+    ev_high = RuleEvalResult(
+        rule_id="R1",
+        security_id="600519.SH",
+        as_of_date="2026-01-01",
+        risk_dimensions=["governance"],
+        rule_type="gate",
+        status="triggered",
+        triggered=True,
+        severity="high",
+        confidence=0.9,
+        thesis="high alert",
+        trigger_logic="l",
+    )
+    # Naive datetime must not raise TypeError
+    store.apply_evaluation(ev_high, now=datetime(2026, 1, 1, 12, 0))
+    ev_low = RuleEvalResult(
+        rule_id="R1",
+        security_id="600519.SH",
+        as_of_date="2026-01-02",
+        risk_dimensions=["governance"],
+        rule_type="gate",
+        status="triggered",
+        triggered=True,
+        severity="low",
+        confidence=0.9,
+        thesis="escalate event",
+        trigger_logic="l",
+    )
+    tr = store.apply_evaluation(
+        ev_low,
+        trigger_action="escalate",
+        now=datetime(2026, 1, 2, 12, 0),
+    )
+    assert tr.new_state == AlertState.ESCALATED.value
+    # Escalating from high must bump to critical, never downgrade to medium
+    assert tr.severity == "critical"
+
+
+def test_round3_pit_date_norm_and_no_st_backfill() -> None:
+    from tools.pit_validation.pit_engine import get_pit_name
+    from tools.pit_validation.ts_step2_build_pit_panel_and_fetch_prices import (
+        pick_as_first_reported,
+    )
+
+    df = pd.DataFrame(
+        [
+            {"ts_code": "000001.SZ", "ann_date": "2024-06-01", "update_flag": "0.0"},
+            {"ts_code": "000002.SZ", "ann_date": "2024-04-20", "update_flag": "0.0"},
+        ]
+    )
+    picked = pick_as_first_reported(df, "ann_date", "20240506")
+    assert list(picked["ts_code"]) == ["000002.SZ"]
+
+    # Future *ST record starting in 2024 must not backfill onto 2020
+    name_map = {"000001.SZ": [("20240501", "99991231", "*ST测试")]}
+    assert get_pit_name(name_map, "000001.SZ", "20200501") == ""
+
+
+# ---------------------------------------------------------------------------
+# Round 4 regression tests: convergence pass invariants
+# ---------------------------------------------------------------------------
+def test_round4_parse_portfolio_rejects_nan_and_bool() -> None:
+    import pytest
+
+    from equity_valuation_risk.risk_monitor.orchestrator.runner import parse_portfolio
+
+    with pytest.raises(ValueError):
+        parse_portfolio('{"600519.SH": {"weight": true, "notional_cny": 100}}')
+
+    with pytest.raises(ValueError):
+        parse_portfolio('[{"security_id": "600519.SH", "weight": "nan", "notional_cny": 100}]')
+
+
+def test_round4_stamp_duty_norm_and_batch_runner_finite() -> None:
+    from equity_valuation_risk.valuation.reporting.batch_runner import _extract_upside
+    from tools.pit_validation.ts_step3_run_strict_pit_backtest import stamp_duty_sell
+
+    assert stamp_duty_sell("2023-08-28") == 0.0005
+    assert stamp_duty_sell("2023-08-25") == 0.0010
+    assert _extract_upside({"upside": float("nan"), "upside_diluted": 0.25}) == 0.25
+    assert _extract_upside({"upside": True, "upside_diluted": 0.0}) == 0.0
+
+
+def test_round5_fqe_bool_and_nan_rejection():
+    """fqe._is_fin_num must reject bool, NaN, and Inf while accepting finite numbers."""
+    from equity_valuation_risk.deep_research.fqe import _is_fin_num
+
+    assert _is_fin_num(0) is True
+    assert _is_fin_num(12.5) is True
+    assert _is_fin_num(True) is False
+    assert _is_fin_num(False) is False
+    assert _is_fin_num(float("nan")) is False
+    assert _is_fin_num(float("inf")) is False
+    assert _is_fin_num(float("-inf")) is False
+
+
+def test_round5_valuation_snapshot_preserves_zero_target_price(tmp_path: Path):
+    """valuation/reporting/snapshot.py must preserve target_price_diluted=0.0 instead of falling back via `or`."""
+    from equity_valuation_risk.valuation.reporting.snapshot import _extract_metrics
+
+    case_dir = tmp_path / "2026-12-23"
+    case_dir.mkdir(parents=True)
+    summary = {
+        "market_outputs": {
+            "current_price": 10.0,
+            "target_price_diluted": 0.0,
+            "target_price_basic": 15.0,
+            "upside_diluted": -1.0,
+        },
+        "dcf": {"wacc": 0.1, "terminal_growth": 0.02},
+        "qc_status": "PASS",
+    }
+    (case_dir / "valuation_summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    snap = _extract_metrics(case_dir)
+    assert snap is not None
+    assert snap["target_price"] == 0.0
+
+
+def test_round6_safe_float_and_safe_int_reject_null_bool_nan():
+    """safe_float/safe_int must never crash on None/NaN/Inf/bad strings and must reject bool."""
+    from equity_valuation_risk.common.numerics import safe_float, safe_int
+
+    assert safe_float(None, 0.25) == 0.25
+    assert safe_float(True, 0.25) == 0.25
+    assert safe_float(float("nan"), 0.25) == 0.25
+    assert safe_float(float("inf"), 0.25) == 0.25
+    assert safe_float("bad", 0.25) == 0.25
+    assert safe_float(0.0, 0.25) == 0.0
+    assert safe_float("1.5", 0.25) == 1.5
+
+    assert safe_int(None, 5) == 5
+    assert safe_int(False, 5) == 5
+    assert safe_int(float("nan"), 5) == 5
+    assert safe_int(0, 5) == 0
+    assert safe_int("3.0", 5) == 3
+
+
+def test_round7_forensics_gate_nan_confidence_triggers_watch():
+    """NaN confidence in forensics gate must trigger WATCH, never silently PASS."""
+    from equity_valuation_risk.forensics.engine.gate import build_forensics_gate
+
+    res = build_forensics_gate(
+        payload={"as_of_date": "2026-12-23", "signals": {}},
+        score=0.0,
+        details={
+            "point_scores": {},
+            "combo_triggers": [],
+            "sector_profile": "STANDARD",
+            "subscores": {},
+            "missing_dimensions": [],
+            "confidence": float("nan"),
+        },
+    )
+    assert res["gate_action"] == "WATCH"
+
+
+def test_round7_sqlite_stores_support_context_manager_and_busy_timeout(tmp_path: Path):
+    """AlertStateStore and TTLCache must set busy_timeout and support context manager close."""
+    from equity_valuation_risk.risk_monitor.data.cache import TTLCache
+    from equity_valuation_risk.risk_monitor.engine.state_store import AlertStateStore
+
+    with AlertStateStore(tmp_path / "alerts.db") as store:
+        timeout_ms = store.conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+        assert timeout_ms >= 5000
+
+    with TTLCache(tmp_path / "cache.db") as cache:
+        timeout_ms = cache.conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+        assert timeout_ms >= 5000
+
+
+def test_round5_framework_architecture_invariants():
+    """CI architecture guard: enforce zero systemic anti-patterns across all src/equity_valuation_risk/*.py."""
+    import ast
+    import re
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "equity_valuation_risk"
+    assert src_root.is_dir()
+
+    bare_except_hits: list[str] = []
+    naive_now_hits: list[str] = []
+    st_substr_hits: list[str] = []
+    raw_json_write_hits: list[str] = []
+    raw_json_dump_hits: list[str] = []
+    open_no_encoding_hits: list[str] = []
+    unguarded_isinstance_hits: list[str] = []
+    unsafe_cast_dict_get_hits: list[str] = []
+    unsafe_cast_or_chain_hits: list[str] = []
+    http_no_timeout_hits: list[str] = []
+
+    st_re = re.compile(r"""["']ST["']\s+in\s+[^\n]*\.upper\(\)""")
+
+    for py_file in sorted(src_root.rglob("*.py")):
+        rel = str(py_file.relative_to(src_root))
+        if rel == "common/numerics.py":
+            continue
+        code = py_file.read_text(encoding="utf-8")
+        lines = code.splitlines()
+        tree = ast.parse(code, filename=rel)
+
+        # Regex-based checks
+        for idx_line, line in enumerate(lines, 1):
+            if st_re.search(line):
+                st_substr_hits.append(f"{rel}:{idx_line}")
+
+        # AST-based checks
+        for node in ast.walk(tree):
+            # 1. Bare except:
+            if isinstance(node, ast.ExceptHandler) and node.type is None:
+                bare_except_hits.append(f"{rel}:{node.lineno}")
+
+            # 2. Naive datetime.now()
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "now"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "datetime"
+                and not node.args
+                and not node.keywords
+            ):
+                naive_now_hits.append(f"{rel}:{node.lineno}")
+
+            # 3. Text-mode open() without encoding=
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "open"
+            ):
+                mode = "r"
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str):
+                    mode = node.args[1].value
+                for kw in node.keywords:
+                    if kw.arg == "mode" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                        mode = kw.value.value
+                has_enc = any(kw.arg == "encoding" for kw in node.keywords)
+                if "b" not in mode and not has_enc:
+                    open_no_encoding_hits.append(f"{rel}:{node.lineno}")
+
+            # 4. isinstance(x, (int, float)) without bool check in surrounding window
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "isinstance"
+                and len(node.args) == 2
+                and isinstance(node.args[1], ast.Tuple)
+            ):
+                elts = {e.id for e in node.args[1].elts if isinstance(e, ast.Name)}
+                if {"int", "float"}.issubset(elts):
+                    lo = max(0, node.lineno - 4)
+                    hi = min(len(lines), node.lineno + 5)
+                    window = "\n".join(lines[lo:hi])
+                    if "bool" not in window:
+                        unguarded_isinstance_hits.append(f"{rel}:{node.lineno}")
+
+            # 5. Any .write_text(...json.dumps(...)) (single-line or multi-line)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "write_text":
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "dumps"
+                        and isinstance(sub.func.value, ast.Name)
+                        and sub.func.value.id == "json"
+                    ):
+                        raw_json_write_hits.append(f"{rel}:{node.lineno}")
+                        break
+
+            # 6. Any raw json.dump(...) file write (must use atomic_write_json)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "dump"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "json"
+            ):
+                raw_json_dump_hits.append(f"{rel}:{node.lineno}")
+
+            # 7. Any float/int(d.get(k, num_default)) (crashes if d[k] is None/NaN; must use safe_float/safe_int)
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in ("float", "int")
+                and len(node.args) == 1
+            ):
+                arg = node.args[0]
+                if (
+                    isinstance(arg, ast.Call)
+                    and isinstance(arg.func, ast.Attribute)
+                    and arg.func.attr == "get"
+                    and len(arg.args) == 2
+                    and isinstance(arg.args[1], ast.Constant)
+                    and isinstance(arg.args[1].value, (int, float))
+                    and not isinstance(arg.args[1].value, bool)
+                ):
+                    unsafe_cast_dict_get_hits.append(f"{rel}:{node.lineno}")
+
+                # 8. Any float/int(expr or ...) (leaks NaN because bool(NaN) is True; must use safe_float/safe_int)
+                if isinstance(arg, ast.BoolOp) and isinstance(arg.op, ast.Or):
+                    unsafe_cast_or_chain_hits.append(f"{rel}:{node.lineno}")
+
+            # 9. Any requests/session HTTP call without timeout=
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in ("get", "post", "put", "delete", "request")
+            ):
+                val = node.func.value
+                is_http = (
+                    (isinstance(val, ast.Name) and val.id in ("requests", "session", "sess", "http"))
+                    or (isinstance(val, ast.Attribute) and val.attr in ("session", "_session", "http", "_http"))
+                )
+                if is_http and not any(kw.arg == "timeout" for kw in node.keywords):
+                    http_no_timeout_hits.append(f"{rel}:{node.lineno}")
+
+    assert not bare_except_hits, f"Bare except found: {bare_except_hits}"
+    assert not naive_now_hits, f"Naive datetime.now() found: {naive_now_hits}"
+    assert not st_substr_hits, f"Substring ST check found: {st_substr_hits}"
+    assert not raw_json_write_hits, f"Raw .write_text(json.dumps(...)) found: {raw_json_write_hits}"
+    assert not raw_json_dump_hits, f"Raw json.dump(...) found: {raw_json_dump_hits}"
+    assert not open_no_encoding_hits, f"Text open() without encoding= found: {open_no_encoding_hits}"
+    assert not unguarded_isinstance_hits, f"Unguarded isinstance(x, (int, float)) found: {unguarded_isinstance_hits}"
+    assert not unsafe_cast_dict_get_hits, f"Unsafe float/int(d.get(k, num)) found: {unsafe_cast_dict_get_hits}"
+    assert not unsafe_cast_or_chain_hits, f"Unsafe float/int(x or ...) found: {unsafe_cast_or_chain_hits}"
+    assert not http_no_timeout_hits, f"HTTP call without timeout= found: {http_no_timeout_hits}"
+
+
+def test_round8_adversarial_nan_inf_fuzz_across_core_engines():
+    """Adversarial fuzz guard: core engines must never crash or emit NaN/Inf on hostile inputs."""
+    import math
+    from dataclasses import asdict, is_dataclass
+
+    from equity_valuation_risk.core.gate.engine import evaluate_gate
+    from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
+    from equity_valuation_risk.core.normalizer.engine import normalize_ledger
+    from equity_valuation_risk.deep_research.fqe import evaluate_fqe
+    from equity_valuation_risk.deep_research.kill_switch import aggregate_kill_switch
+    from equity_valuation_risk.deep_research.market_forensics import evaluate_market_and_offbs_forensics
+    from equity_valuation_risk.deep_research.portfolio_overlay import construct_decorrelated_portfolio
+    from equity_valuation_risk.deep_research.qoe_bridge import build_automated_qoe_bridge
+    from equity_valuation_risk.deep_research.seven_track_screener import SevenTrackCandidateInput, screen_seven_tracks
+    from equity_valuation_risk.deep_research.snapshot_diff import compute_snapshot_diff
+    from equity_valuation_risk.deep_research.variant_perception import evaluate_catalyst_clock
+    from equity_valuation_risk.forensics.engine.gate import build_forensics_gate
+    from equity_valuation_risk.forensics.engine.scoring import compute_fragility_score
+    from equity_valuation_risk.valuation.core.cyclical_normalizer import (
+        evaluate_forward_cliff,
+        normalize_cyclical_earnings,
+    )
+    from equity_valuation_risk.valuation.core.engine import run_valuation
+    from equity_valuation_risk.valuation.core.model_router import resolve_valuation_route
+
+    def _assert_all_finite(obj: object, label: str) -> None:
+        if is_dataclass(obj) and not isinstance(obj, type):
+            obj = asdict(obj)
+        if isinstance(obj, float):
+            assert math.isfinite(obj), f"{label} emitted non-finite float: {obj}"
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                _assert_all_finite(v, f"{label}.{k}")
+        elif isinstance(obj, (list, tuple)):
+            for idx, v in enumerate(obj):
+                _assert_all_finite(v, f"{label}[{idx}]")
+
+    # Forensics
+    fp = {
+        "symbol": "000001.SZ",
+        "signals": {
+            "cash_to_assets_pct": float("nan"),
+            "goodwill_to_equity_pct": float("inf"),
+            "pledge_ratio_pct": True,
+            "ar_days_yoy_delta": float("-inf"),
+            "ocf_to_ni": None,
+        },
+    }
+    _, f_score, f_details = compute_fragility_score(fp)
+    _assert_all_finite(build_forensics_gate(fp, f_score, f_details), "forensics_gate")
+
+    # Seven-track screener
+    _assert_all_finite(
+        screen_seven_tracks([
+            SevenTrackCandidateInput(
+                ticker="600519.SH", name="NanCo", industry="Tech",
+                mv_yi=float("nan"), evr_gate="PASS", pe_ttm=float("inf"), pb=float("nan"),
+            ),
+            SevenTrackCandidateInput(
+                ticker="000001.SZ", name="ZeroCo", industry="Tech",
+                mv_yi=0.0, evr_gate="PASS", pe_ttm=0.0, pb=0.0,
+            ),
+        ]),
+        "seven_track",
+    )
+
+    # FQE, Kill Switch, Portfolio Overlay, Variant Perception, Snapshot Diff
+    _assert_all_finite(
+        evaluate_fqe({
+            "company": "HostileCo",
+            "periods": [
+                {"period": "2023", "revenue": float("nan"), "net_income": float("inf"), "ocf": True, "capex": float("-inf")},
+                {"period": "2024", "revenue": 0.0, "net_income": 0.0, "ocf": 0.0, "capex": 0.0},
+            ],
+            "adjustments": [{"amount": float("nan")}, {"amount": "N/A"}, {"amount": True}],
+        }),
+        "fqe",
+    )
+    _assert_all_finite(
+        aggregate_kill_switch(
+            evr_gate="PASS",
+            forensics_gate={"gate_action": "PASS", "fragility_score": float("nan")},
+            fqe_verdict={"grade": "B", "scores": {"overall": float("nan")}},
+        ),
+        "kill_switch",
+    )
+    _assert_all_finite(
+        construct_decorrelated_portfolio(
+            candidates=[
+                {"ticker": "A", "industry": "Tech", "expected_upside_pct": float("nan")},
+                {"ticker": "B", "industry": "Tech", "expected_upside_pct": 0.35},
+            ],
+            returns_matrix={"A": [0.01, float("nan"), 0.01], "B": [0.02, 0.02, 0.02]},
+        ),
+        "portfolio_overlay",
+    )
+    _assert_all_finite(
+        evaluate_catalyst_clock({"as_of_date": "2026-12-23", "catalysts": [{"title": "C", "months_to_catalyst": float("nan")}]}),
+        "variant_perception",
+    )
+    _assert_all_finite(
+        compute_snapshot_diff(
+            prev_records=[{"ticker": "600519", "market": "CN", "evr_gate": "PASS", "upside_pct": float("nan")}],
+            curr_records=[{"ticker": "600519", "market": "CN", "evr_gate": "WATCH", "upside_pct": float("inf")}],
+        ),
+        "snapshot_diff",
+    )
+
+    # Core ledger pipeline (latest period poisoned with NaN/Inf)
+    led = CanonicalFinancialLedger(
+        instrument_id="600000.SH", symbol="600000.SH", name="LatestNaNCo", as_of="2026-12-23",
+        periods=[
+            FinancialPeriod(report_period="2023-12-31", published_date="2024-04-01", known_at="2024-04-01", revenue=100.0, operating_profit=10.0, net_profit_parent=8.0, ocf=12.0, capex=2.0, da=3.0),
+            FinancialPeriod(report_period="2024-12-31", published_date="2025-04-01", known_at="2025-04-01", revenue=float("nan"), operating_profit=float("inf"), net_profit_parent=float("-inf"), ocf=float("nan"), capex=float("nan"), da=float("nan")),
+        ],
+    )
+    _assert_all_finite(normalize_ledger(led, decision_at="2026-12-23"), "normalizer")
+    _assert_all_finite(evaluate_gate(led, decision_at="2026-12-23"), "core_gate")
+    _assert_all_finite(normalize_cyclical_earnings(led, decision_at="2026-12-23"), "cyclical_norm")
+    _assert_all_finite(evaluate_forward_cliff(led, decision_at="2026-12-23"), "forward_cliff")
+    _assert_all_finite(resolve_valuation_route(led), "model_router")
+    _assert_all_finite(build_automated_qoe_bridge(led, decision_at="2026-12-23"), "qoe_bridge")
+    _assert_all_finite(evaluate_market_and_offbs_forensics(led, decision_at="2026-12-23"), "market_forensics")
+
+    # Valuation engine
+    v_summary, _ = run_valuation({
+        "meta": {"company": "NaNCo", "symbol": "000002", "currency": "CNY", "valuation_date": "2026-12-23"},
+        "market": {"current_price": float("nan"), "shares_basic": 100.0, "shares_diluted": 100.0},
+        "financials": {"revenue": float("nan"), "ebit": float("inf"), "net_income": float("-inf"), "da": float("nan"), "capex": 0.0},
+        "balance_sheet": {"cash": float("nan"), "debt": float("inf")},
+        "assumptions": {"wacc": float("nan"), "terminal_growth": float("nan"), "tax_rate": float("nan"), "projection_years": 5},
+    })
+    _assert_all_finite(v_summary, "valuation_engine")

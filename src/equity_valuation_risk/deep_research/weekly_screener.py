@@ -37,6 +37,7 @@ from equity_valuation_risk.deep_research.seven_track_screener import (
     format_seven_track_csv,
     screen_seven_tracks,
 )
+from equity_valuation_risk.common.numerics import safe_int, safe_float
 
 TRACK_LABELS_ZH: dict[str, str] = {
     TRACK_A_DEEP_VALUE: "深度价值红利",
@@ -232,7 +233,7 @@ def render_weekly_research_pack_markdown(
 
     require_evr_pass = bool(sm.get("require_evr_pass", True))
     gate_counts = sm.get("evr_gate_counts") or {}
-    not_eval_n = int(gate_counts.get("NOT_EVALUATED", 0))
+    not_eval_n = safe_int(gate_counts.get("NOT_EVALUATED"), 0)
     baseline_note = "首次基准快照（不计算周度新增/跌出）" if is_baseline else f"`{prev_as_of}` → `{as_of}`"
 
     lines: list[str] = [
@@ -461,7 +462,7 @@ def run_weekly_screen(
     for r in actionable_new:
         if len(featured_new) >= max_total_new:
             break
-        if int(r.get("n_tracks") or 0) >= 2 and _can_take_featured(r):
+        if safe_int(r.get("n_tracks"), 0) >= 2 and _can_take_featured(r):
             _take_featured(r)
     # Then fill up to max_new_per_track per non-K track
     for tname in ALL_EIGHT_TRACKS:
@@ -472,7 +473,7 @@ def run_weekly_screen(
             for r in actionable_new
             if tname in (r.get("tracks_hit") or []) and str(r["ticker"]) not in seen_featured
         ]
-        t_rows.sort(key=lambda r: -float((r.get("track_scores") or {}).get(tname) or 0.0))
+        t_rows.sort(key=lambda r: -safe_float((r.get("track_scores") or {}).get(tname), 0.0))
         taken_this_track = 0
         for r in t_rows:
             if taken_this_track >= max_new_per_track or len(featured_new) >= max_total_new:
@@ -491,7 +492,7 @@ def run_weekly_screen(
     k_all.sort(
         key=lambda r: (
             0 if (not is_baseline and _norm_sym(str(r["ticker"])) not in prev_matched_map) else 1,
-            -float((r.get("track_scores") or {}).get(TRACK_K_CYCLE_TURNAROUND) or 0.0),
+            -safe_float((r.get("track_scores") or {}).get(TRACK_K_CYCLE_TURNAROUND), 0.0),
         )
     )
     turnaround_picks: list[dict[str, Any]] = []

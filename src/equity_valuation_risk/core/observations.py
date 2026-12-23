@@ -114,7 +114,7 @@ def parse_optional_float(raw: Any) -> tuple[float | None, ObservationStatus]:
         return None, ObservationStatus.NOT_DISCLOSED
     if isinstance(raw, bool):
         return None, ObservationStatus.CONFLICT
-    if isinstance(raw, (int, float)):
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
         num = float(raw)
         if not math.isfinite(num):
             return None, ObservationStatus.CONFLICT

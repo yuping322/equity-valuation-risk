@@ -30,6 +30,7 @@ from equity_valuation_risk.core.ledger import (
     CanonicalFinancialLedger,
     is_pit_available,
 )
+from equity_valuation_risk.common.numerics import safe_float, safe_int
 
 MARKET_FORENSICS_SCHEMA_VERSION = "3.1.0"
 WHITELIST_REASON_CASH_POOL = "cross_border_cash_pool_or_spread_mgmt"
@@ -96,7 +97,7 @@ def _to_bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
     if isinstance(value, (int, float)):
-        return bool(value)
+        return math.isfinite(float(value)) and float(value) != 0.0
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "y"}
     return False
@@ -512,8 +513,8 @@ def _evaluate_cn_rules(
     # cn_001: Related-party fund occupation / non-operating other receivables
     r1 = rules.get("cn_001") or {}
     p1 = r1.get("params") or {}
-    oth_high = float(p1.get("other_receivables_to_assets_high", 0.08))
-    oth_crit = float(p1.get("other_receivables_to_assets_critical", 0.15))
+    oth_high = safe_float(p1.get("other_receivables_to_assets_high"), 0.08)
+    oth_crit = safe_float(p1.get("other_receivables_to_assets_critical"), 0.15)
     keywords_1 = [str(k).lower() for k in (p1.get("keywords") or ("资金占用", "违规担保"))]
 
     rp_occ_flag = (
@@ -553,8 +554,8 @@ def _evaluate_cn_rules(
     # cn_002: Goodwill earnout clock (e.g. CR Sanjiu / Kunyao)
     r2 = rules.get("cn_002") or {}
     p2 = r2.get("params") or {}
-    gw_thresh = float(p2.get("goodwill_to_equity_gt", 0.25))
-    win_months = int(p2.get("earnout_window_months", 12))
+    gw_thresh = safe_float(p2.get("goodwill_to_equity_gt"), 0.25)
+    win_months = safe_int(p2.get("earnout_window_months"), 12)
     if latest is not None:
         gw = _get_float(latest, "goodwill", default=0.0) or 0.0
         eq = _get_float(latest, "parent_equity", "equity")
@@ -619,11 +620,11 @@ def _evaluate_cn_rules(
     # cn_004: Refinancing dilution & high pledge/reduction resonance
     r4 = rules.get("cn_004") or {}
     p4 = r4.get("params") or {}
-    dil_thresh = float(p4.get("share_dilution_3y_gt", 0.15))
-    refin_cnt_thresh = int(p4.get("refinancing_count_3y_gte", 2))
-    pledge_high = float(p4.get("pledge_ratio_pct_high", 50.0))
-    pledge_liq_veto = float(p4.get("pledge_near_liquidation_pct_veto", 5.0))
-    red_high = float(p4.get("major_holder_reduction_pct_high", 5.0))
+    dil_thresh = safe_float(p4.get("share_dilution_3y_gt"), 0.15)
+    refin_cnt_thresh = safe_int(p4.get("refinancing_count_3y_gte"), 2)
+    pledge_high = safe_float(p4.get("pledge_ratio_pct_high"), 50.0)
+    pledge_liq_veto = safe_float(p4.get("pledge_near_liquidation_pct_veto"), 5.0)
+    red_high = safe_float(p4.get("major_holder_reduction_pct_high"), 5.0)
 
     share_dilution = _get_float(ledger, "share_dilution_3y")
     if share_dilution is None:
@@ -685,10 +686,10 @@ def _evaluate_hk_rules(
     # hk_001: Rights issue / share consolidation trap (VETO)
     r1 = rules.get("hk_001") or {}
     p1 = r1.get("params") or {}
-    ri_disc_thresh = float(p1.get("rights_issue_discount_pct_gte", 0.30))
-    ri_cnt_thresh = int(p1.get("rights_issue_count_3y_gte", 2))
-    consol_thresh = int(p1.get("share_consolidation_count_3y_gte", 1))
-    dil_thresh = float(p1.get("share_dilution_3y_gte", 0.30))
+    ri_disc_thresh = safe_float(p1.get("rights_issue_discount_pct_gte"), 0.30)
+    ri_cnt_thresh = safe_int(p1.get("rights_issue_count_3y_gte"), 2)
+    consol_thresh = safe_int(p1.get("share_consolidation_count_3y_gte"), 1)
+    dil_thresh = safe_float(p1.get("share_dilution_3y_gte"), 0.30)
 
     ri_discount = _get_float(gov, "rights_issue_discount_pct")
     if ri_discount is None:
@@ -736,9 +737,9 @@ def _evaluate_hk_rules(
     # hk_002: Controlling shareholder tunneling
     r2 = rules.get("hk_002") or {}
     p2 = r2.get("params") or {}
-    ct_rev_thresh = float(p2.get("connected_transaction_to_revenue_gte", 0.20))
-    ct_eq_thresh = float(p2.get("connected_transaction_to_equity_gte", 0.15))
-    prep_thresh = float(p2.get("prepayments_to_assets_gte", 0.15))
+    ct_rev_thresh = safe_float(p2.get("connected_transaction_to_revenue_gte"), 0.20)
+    ct_eq_thresh = safe_float(p2.get("connected_transaction_to_equity_gte"), 0.15)
+    prep_thresh = safe_float(p2.get("prepayments_to_assets_gte"), 0.15)
 
     tunnel_flag = _to_bool(_get_attr(gov, "controlling_shareholder_tunneling_flag")) or _to_bool(
         _get_attr(ledger, "controlling_shareholder_tunneling_flag")
@@ -784,8 +785,8 @@ def _evaluate_hk_rules(
     # hk_003: SFC high concentration / low liquidity
     r3 = rules.get("hk_003") or {}
     p3 = r3.get("params") or {}
-    top20_thresh = float(p3.get("top20_shareholder_pct_gte", 90.0))
-    min_adv = float(p3.get("min_adv_20d_hkd", 1_000_000.0))
+    top20_thresh = safe_float(p3.get("top20_shareholder_pct_gte"), 90.0)
+    min_adv = safe_float(p3.get("min_adv_20d_hkd"), 1_000_000.0)
 
     sfc_warn = (
         _to_bool(_get_attr(gov, "sfc_high_concentration_warning"))
@@ -795,7 +796,7 @@ def _evaluate_hk_rules(
     )
     top20_pct = _get_float(gov, "top20_shareholder_pct") or _get_float(ledger, "top20_shareholder_pct")
     adv_20d = _get_float(mkt, "adv_20d")
-    low_liq = adv_20d is not None and 0.0 < adv_20d < min_adv
+    low_liq = adv_20d is not None and 0.0 <= adv_20d < min_adv
 
     if sfc_warn or (top20_pct is not None and top20_pct >= top20_thresh) or low_liq:
         is_veto = sfc_warn or (top20_pct is not None and top20_pct >= top20_thresh)
@@ -893,10 +894,10 @@ def _evaluate_us_rules(
     # us_001: Non-GAAP / SBC magic
     r1 = rules.get("us_001") or {}
     p1 = r1.get("params") or {}
-    sbc_rev_med = float(p1.get("sbc_to_revenue_medium", 0.10))
-    sbc_rev_high = float(p1.get("sbc_to_revenue_high", 0.15))
-    sbc_ocf_high = float(p1.get("sbc_to_ocf_high", 0.50))
-    gap_high = float(p1.get("nongaap_gaap_gap_ratio_high", 0.40))
+    sbc_rev_med = safe_float(p1.get("sbc_to_revenue_medium"), 0.10)
+    sbc_rev_high = safe_float(p1.get("sbc_to_revenue_high"), 0.15)
+    sbc_ocf_high = safe_float(p1.get("sbc_to_ocf_high"), 0.50)
+    gap_high = safe_float(p1.get("nongaap_gaap_gap_ratio_high"), 0.40)
 
     if latest is not None:
         sbc = _get_float(latest, "sbc", "stock_based_compensation")
@@ -1013,9 +1014,9 @@ def _evaluate_us_rules(
     # us_004: SaaS unbilled AR / cRPO divergence
     r4 = rules.get("us_004") or {}
     p4 = r4.get("params") or {}
-    unbilled_ar_thresh = float(p4.get("unbilled_ar_to_ar_gte", 0.30))
-    unbilled_delta_thresh = float(p4.get("unbilled_ar_minus_rev_yoy_gte", 0.25))
-    crpo_div_thresh = float(p4.get("rev_minus_crpo_yoy_gte", 0.15))
+    unbilled_ar_thresh = safe_float(p4.get("unbilled_ar_to_ar_gte"), 0.30)
+    unbilled_delta_thresh = safe_float(p4.get("unbilled_ar_minus_rev_yoy_gte"), 0.25)
+    crpo_div_thresh = safe_float(p4.get("rev_minus_crpo_yoy_gte"), 0.15)
 
     if latest is not None:
         unbilled = _get_float(latest, "unbilled_ar", "unbilled_receivables")
@@ -1103,10 +1104,13 @@ def _evaluate_cash_pool_whitelist(
     recent_3 = annual_periods[-3:]
     cum_3y_ocf_to_ni: float | None = None
     if len(recent_3) >= 2:
-        sum_ocf = sum(_get_float(p, "ocf", "operating_cash_flow", default=0.0) or 0.0 for p in recent_3)
-        sum_ni = sum(_get_float(p, "net_profit_parent", "net_income", default=0.0) or 0.0 for p in recent_3)
-        if sum_ni > 0:
-            cum_3y_ocf_to_ni = sum_ocf / sum_ni
+        ocf_vals = [_get_float(p, "ocf", "operating_cash_flow") for p in recent_3]
+        ni_vals = [_get_float(p, "net_profit_parent", "net_income") for p in recent_3]
+        if all(v is not None for v in ocf_vals) and all(v is not None for v in ni_vals):
+            sum_ocf = sum(float(v) for v in ocf_vals if v is not None)
+            sum_ni = sum(float(v) for v in ni_vals if v is not None)
+            if sum_ni > 0:
+                cum_3y_ocf_to_ni = sum_ocf / sum_ni
     if cum_3y_ocf_to_ni is None and isinstance(qoe_result, dict):
         cum_3y_ocf_to_ni = _to_float(qoe_result.get("cum_3y_ocf_to_ni"))
 
@@ -1146,6 +1150,7 @@ def _evaluate_cash_pool_whitelist(
     if (
         not low_cost_spread
         and implied_debt_cost is not None
+        and implied_debt_cost > 0.0
         and implied_cash_yield is not None
         and (implied_debt_cost <= 0.030 or (implied_debt_cost - implied_cash_yield) <= 0.015)
     ):
@@ -1177,11 +1182,17 @@ def _evaluate_cash_pool_whitelist(
 
 
 def _is_cash_debt_flag(item: dict[str, Any]) -> bool:
-    blob = " ".join(
+    id_blob = " ".join(
         str(item.get(k) or "")
-        for k in ("rule_id", "code", "id", "title", "category", "description", "message")
+        for k in ("rule_id", "code", "id", "category")
     ).lower()
-    return any(tok in blob for tok in CASH_DEBT_FLAG_TOKENS)
+    if any(tok in id_blob for tok in CASH_DEBT_FLAG_TOKENS):
+        return True
+    # Never allow free-text substring whitelisting on critical/VETO alerts lacking a cash-debt rule ID
+    if str(item.get("severity") or "").lower() == "critical" or str(item.get("action") or "").upper() == "VETO":
+        return False
+    title_blob = str(item.get("title") or "").lower()
+    return any(tok in title_blob for tok in CASH_DEBT_FLAG_TOKENS)
 
 
 def _extract_external_cash_debt_flags(

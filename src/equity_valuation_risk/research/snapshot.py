@@ -504,7 +504,9 @@ def _atomic_write_text(target: Path, text: str) -> str:
     """Write text to a temp file, verify SHA-256 hash, and atomically rename."""
     target.parent.mkdir(parents=True, exist_ok=True)
     expected_hash = _sha256_text(text)
-    tmp_path = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    import threading
+
+    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp_path.write_text(text, encoding="utf-8")
     actual_hash = _sha256_text(tmp_path.read_text(encoding="utf-8"))
     if actual_hash != expected_hash:

@@ -40,6 +40,7 @@ from equity_valuation_risk.research.monitoring import (
     review_thesis_state,
 )
 from equity_valuation_risk.research.review import render_one_page_summary_zh
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 TIER1_CORE = "TIER1_CORE"
 TIER2_POOL = "TIER2_POOL"
@@ -422,18 +423,19 @@ def _fetch_tushare_disclosures(
     except Exception as exc:
         warnings.append(f"tushare:forecast unavailable: {exc}")
 
-    # 2. Earnings Express (express)
+    # 2. Earnings Express (express) — query per announcement day to prevent PIT leak / truncation
     try:
-        exp_rows = tp.query_table(
+        exp_rows = by_announcement_day(
             "express",
-            {"start_date": start_c, "end_date": end_c},
-            fields="ts_code,ann_date,end_date,revenue,yoy_sales,n_income,yoy_net_profit,diluted_eps,diluted_roe",
+            "ts_code,ann_date,end_date,revenue,yoy_sales,n_income,yoy_net_profit,diluted_eps,diluted_roe",
         )
         for r in exp_rows:
             sym = _norm_symbol(str(r.get("ts_code") or ""))
             if not sym:
                 continue
             ann_iso = _fmt_ymd_iso(r.get("ann_date")) or as_of
+            if not (start_c <= ann_iso.replace("-", "") <= end_c):
+                continue
             rp_iso = _fmt_ymd_iso(r.get("end_date"))
             nm = name_map.get(sym, sym)
             events.append(
@@ -473,11 +475,12 @@ def _fetch_tushare_disclosures(
             )
         except Exception as exc:
             warnings.append(f"tushare:fina_indicator_vip unavailable, limited fallback: {exc}")
+            _fb_start = (dt.date.fromisoformat(as_of) - dt.timedelta(days=400)).strftime("%Y%m%d")
             for sym in focus_syms[:40]:
                 fi_rows.extend(
                     tp.query_table(
                         "fina_indicator",
-                        {"ts_code": sym, "start_date": start_c, "end_date": end_c},
+                        {"ts_code": sym, "start_date": _fb_start, "end_date": end_c},
                         fields="ts_code,ann_date,end_date,eps,roe,grossprofit_margin,profit_dedt,tr_yoy,dt_netprofit_yoy,ocfps",
                     )
                 )
@@ -1076,10 +1079,7 @@ def run_earnings_watch(
         }
     )
     flash_md_path.write_text(md_text, encoding="utf-8")
-    flash_json_path.write_text(
-        json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write_json(flash_json_path, result)
     result["markdown"] = md_text
     return result
 

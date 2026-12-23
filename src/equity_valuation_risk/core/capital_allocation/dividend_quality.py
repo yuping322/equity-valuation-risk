@@ -9,6 +9,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from equity_valuation_risk.common.numerics import safe_float, safe_int
 
 
 def _safe_div(num: float | None, den: float | None) -> float | None:
@@ -96,11 +97,11 @@ def evaluate_dividend_quality(
 ) -> DividendQualityReport:
     """Evaluate dividend sustainability and capital allocation anti-trap rules."""
     cfg = rules or {}
-    min_3y_cov = float(cfg.get("min_3y_fcf_dividend_coverage", 1.0))
-    min_payout_trigger = float(cfg.get("min_payout_ratio_trigger", 0.50))
-    neg_fcf_streak_req = int(cfg.get("consecutive_negative_fcf_years", 2))
-    min_prior_streak = int(cfg.get("min_prior_streak_years", 3))
-    cut_drop_threshold = float(cfg.get("cut_drop_threshold", 0.40))
+    min_3y_cov = safe_float(cfg.get("min_3y_fcf_dividend_coverage"), 1.0)
+    min_payout_trigger = safe_float(cfg.get("min_payout_ratio_trigger"), 0.50)
+    neg_fcf_streak_req = safe_int(cfg.get("consecutive_negative_fcf_years"), 2)
+    min_prior_streak = safe_int(cfg.get("min_prior_streak_years"), 3)
+    cut_drop_threshold = safe_float(cfg.get("cut_drop_threshold"), 0.40)
 
     ordered = sorted(points, key=lambda p: p.fiscal_year)
     if not ordered:
@@ -146,8 +147,8 @@ def evaluate_dividend_quality(
     recent_3 = ordered[-3:]
     cum_3y_cov: float | None = None
     if len(recent_3) >= 2 and all(p.free_cash_flow is not None and p.cash_dividends_paid is not None for p in recent_3):
-        sum_fcf = sum(float(p.free_cash_flow or 0.0) for p in recent_3)
-        sum_div = sum(float(p.cash_dividends_paid or 0.0) for p in recent_3)
+        sum_fcf = sum(safe_float(p.free_cash_flow, 0.0) for p in recent_3)
+        sum_div = sum(safe_float(p.cash_dividends_paid, 0.0) for p in recent_3)
         if sum_div > 0:
             cum_3y_cov = _safe_div(sum_fcf, sum_div)
 

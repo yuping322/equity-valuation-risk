@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import strip_exchange_suffix
+
 import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -525,7 +527,7 @@ def infer_macro_buckets(
 
     if not combined:
         if ticker:
-            clean_tk = str(ticker).strip().upper().split(".")[0]
+            clean_tk = strip_exchange_suffix(str(ticker).strip().upper())
             return [b for b in MACRO_RISK_BUCKETS if b in _TICKER_MACRO_FALLBACK.get(clean_tk, ())]
         return []
 
@@ -565,7 +567,7 @@ def infer_macro_buckets(
         matched.add(MACRO_LONG_DURATION_GROWTH)
 
     if not matched and ticker:
-        clean_tk = str(ticker).strip().upper().split(".")[0]
+        clean_tk = strip_exchange_suffix(str(ticker).strip().upper())
         for fb in _TICKER_MACRO_FALLBACK.get(clean_tk, ()):
             matched.add(fb)
     return [bucket for bucket in MACRO_RISK_BUCKETS if bucket in matched]
@@ -829,7 +831,7 @@ def construct_decorrelated_portfolio(
                 bench_substitutes.append(benched)
 
     # Step 2: Greedy selection enforcing bucket_count / target_n <= max_bucket_share
-    max_bucket_count = math.floor(target_n * max_bucket_share + 1e-12)
+    max_bucket_count = max(1, math.floor(target_n * max_bucket_share + 1e-12)) if (target_n > 0 and max_bucket_share > 0) else 0
     bucket_counts: dict[str, int] = defaultdict(int)
     bucket_tickers: dict[str, list[str]] = defaultdict(list)
 
@@ -854,7 +856,7 @@ def construct_decorrelated_portfolio(
         breached = [
             b
             for b in item["macro_buckets"]
-            if (bucket_counts[b] + 1) / target_n > max_bucket_share + 1e-12
+            if (bucket_counts[b] + 1) > max_bucket_count
         ]
         if breached:
             bucket_capped_count += 1

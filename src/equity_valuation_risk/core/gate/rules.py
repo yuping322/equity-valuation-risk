@@ -141,7 +141,13 @@ def evaluate_cash_debt_paradox(
         avg_monetary_funds = monetary_funds
 
     implied_yield = float(latest.interest_income) / avg_monetary_funds if avg_monetary_funds > 0.0 else 0.0
-    non_cash_gap = max(0.0, (monetary_funds - float(latest.cash_and_equivalents_end)) / monetary_funds)
+    cash_eq_end = float(latest.cash_and_equivalents_end)
+    if cash_eq_end > 0.0:
+        non_cash_gap = max(0.0, (monetary_funds - cash_eq_end) / monetary_funds)
+    elif float(latest.restricted_cash) > 0.0:
+        non_cash_gap = min(1.0, max(0.0, float(latest.restricted_cash) / monetary_funds))
+    else:
+        non_cash_gap = 0.0
 
     metrics = {
         "cash_to_assets": round(cash_to_assets, 4),
@@ -409,7 +415,22 @@ def evaluate_audit_restatement_regulatory(
         for item in measures:
             text = _flatten_item_text(item)
             item_type = str(item.get("type", "")).strip().lower() if isinstance(item, dict) else ""
-            if item_type == "pcar" or any(kw in text for kw in VETO_REGULATORY_KEYWORDS):
+            _is_negated_inv = any(
+                neg in text
+                for neg in (
+                    "no investigation",
+                    "not under investigation",
+                    "closed investigation",
+                    "investigation closed",
+                    "no regulatory action",
+                    "未立案",
+                    "不予立案",
+                    "撤销立案",
+                )
+            )
+            if item_type == "pcar" or (
+                not _is_negated_inv and any(kw in text for kw in VETO_REGULATORY_KEYWORDS)
+            ):
                 severe_measures.append(text)
             else:
                 other_measures.append(text)

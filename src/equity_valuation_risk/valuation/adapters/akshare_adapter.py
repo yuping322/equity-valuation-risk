@@ -26,6 +26,7 @@ from typing import Any, ClassVar, Dict, List, Optional, Tuple
 import requests
 
 from equity_valuation_risk.common.paths import valuation_peers_cache_dir
+from equity_valuation_risk.common.numerics import atomic_write_json, safe_float
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (compatible; Google-Agent; "
@@ -475,7 +476,7 @@ class AkShareAdapter:
         if not cleaned:
             return []
 
-        if target_mv_yi is not None and target_mv_yi > 0:
+        if target_mv_yi is not None and math.isfinite(target_mv_yi) and target_mv_yi > 0:
             with_mv = [c for c in cleaned if (c.get("_mv_yi") or 0.0) > 0]
             if with_mv:
                 def _dist(item: Dict[str, Any]) -> float:
@@ -493,7 +494,7 @@ class AkShareAdapter:
                 return [{k: v for k, v in s.items() if not k.startswith("_")} for s in selected]
 
         # Fallback: sort by market cap descending
-        cleaned.sort(key=lambda x: float(x.get("_mv_yi") or 0.0), reverse=True)
+        cleaned.sort(key=lambda x: safe_float(x.get("_mv_yi"), 0.0), reverse=True)
         return [{k: v for k, v in s.items() if not k.startswith("_")} for s in cleaned[:max_peers]]
 
     def _lookup_industry_codes_cached(
@@ -599,7 +600,7 @@ class AkShareAdapter:
             self._ind_codes_cache[industry_name] = result
             if cache_file is not None:
                 try:
-                    cache_file.write_text(json.dumps(result), encoding="utf-8")
+                    atomic_write_json(cache_file, result, indent=None, trailing_newline=False)
                 except Exception:
                     pass
         return result
@@ -904,7 +905,7 @@ class AkShareAdapter:
             if allow_online_backfill and ind:
                 tight_local = [
                     p for p in pool
-                    if target_mv_yi and target_mv_yi > 0 and 0.2 * target_mv_yi <= float(p.get("_mv_yi") or 0.0) <= 5.0 * target_mv_yi
+                    if target_mv_yi and target_mv_yi > 0 and 0.2 * target_mv_yi <= safe_float(p.get("_mv_yi"), 0.0) <= 5.0 * target_mv_yi
                 ]
                 if len(pool) < min_peers or (target_mv_yi and len(tight_local) < min_peers):
                     online_cands = [c for c in _get_online_cands(ind) if c.get("stockCode") != sym]
@@ -933,7 +934,7 @@ class AkShareAdapter:
                     return False
                 if _target_mv and _target_mv > 0:
                     # Ensure at least min_peers survive size band if possible
-                    mv_map = {c["stockCode"]: float(c.get("_mv_yi") or 0.0) for c in cands}
+                    mv_map = {c["stockCode"]: safe_float(c.get("_mv_yi"), 0.0) for c in cands}
                     in_band = [f for f in filt if 0.1 * _target_mv <= mv_map.get(f["stockCode"], 0.0) <= 10.0 * _target_mv]
                     return len(in_band) >= min_peers
                 return True

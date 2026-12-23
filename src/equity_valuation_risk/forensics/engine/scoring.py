@@ -15,6 +15,8 @@ Key upgrades over v1:
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -183,7 +185,7 @@ def score_ocf_ni_quadrant(
             ratio = ocf / net_income
             return PointSignal("ocf_ni_risk", ratio, safe_threshold=1.0, danger_threshold=0.4).score()
         # net_income <= 0
-        if ocf < 0:
+        if ocf <= 0:
             return 95.0 if abs(ocf) < abs(net_income) * 0.5 else 100.0
         # Accounting loss but positive operating cash flow (e.g. heavy depreciation / impairment)
         return 45.0
@@ -223,11 +225,11 @@ def score_cash_debt_paradox(
 
 def _num(signals: Dict[str, Any], key: str) -> Optional[float]:
     v = signals.get(key)
-    if v is None:
+    if v is None or isinstance(v, bool):
         return None
     try:
         f = float(v)
-        return None if f != f else f
+        return f if math.isfinite(f) else None
     except (TypeError, ValueError):
         return None
 
@@ -541,7 +543,9 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
     else:
         forensics_scope = "FULL_INDUSTRIAL"
 
-    mitigants_credit = float((payload.get("mitigants") or {}).get("credit", 0.0) or 0.0)
+    from equity_valuation_risk.common.numerics import finite_float as _ff
+    _raw_mit = _ff((payload.get("mitigants") or {}).get("credit"), 0.0)
+    mitigants_credit = max(0.0, min(25.0, _raw_mit if _raw_mit is not None else 0.0))
     combo_score, combos = compute_combo_score(points, weights, hedge_offset=mitigants_credit * 0.5)
 
     dim_buckets: Dict[str, List[Tuple[float, float]]] = {
@@ -643,7 +647,8 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
             else:
                 severe_floor = max(severe_floor, 56.0)
 
-    uncertainty_penalty = float((payload.get("data_quality") or {}).get("uncertainty_penalty", 0.0) or 0.0)
+    _raw_unc = _ff((payload.get("data_quality") or {}).get("uncertainty_penalty"), 0.0)
+    uncertainty_penalty = max(0.0, _raw_unc if _raw_unc is not None else 0.0)
     fragility = clamp(max(weighted + chain_amplifier - mitigants_credit + uncertainty_penalty, severe_floor))
 
     dq = payload.get("data_quality") or {}

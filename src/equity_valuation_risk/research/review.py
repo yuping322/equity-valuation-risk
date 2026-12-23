@@ -237,7 +237,9 @@ def render_one_page_summary_zh(
     stress_mod = modules.get("stress_tests", {}).get("metrics", {})
     stress_outcomes = stress_mod.get("outcomes", [])
     if stress_outcomes:
-        worst_gap = max(float(o.get("cash_gap") or 0.0) for o in stress_outcomes)
+        from equity_valuation_risk.common.numerics import finite_float as _ff_gap
+
+        worst_gap = max((_ff_gap(o.get("cash_gap"), default=0.0) or 0.0) for o in stress_outcomes)
         lines.append(f"- **压力测试**：共 {len(stress_outcomes)} 个冲击情景，最大现金缺口 = {_fmt_val(worst_gap)}")
 
     lines.extend(["", "## 4. 哪些假设需要修订"])
@@ -249,7 +251,7 @@ def render_one_page_summary_zh(
     ]
     for ev in flagged_evals:
         lines.append(
-            f"- **投资逻辑监控 [{ev.get('outcome')}]**：{ev.get('indicator_id', '')}（连续偏离 {ev.get('consecutive_deviations', 0)} 期）— {ev.get('explanation', '')}"
+            f"- **投资逻辑监控 [{ev.get('outcome')}]**：{ev.get('indicator_id', '')}（连续偏离 {ev.get('consecutive_deviations', 0)} 期）— {ev.get('notes') or ev.get('explanation', '')}"
         )
     if forecast_comparisons:
         for fc in forecast_comparisons:

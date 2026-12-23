@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-import json
+from datetime import date as _dt_date
+
+from equity_valuation_risk.common.numerics import strict_json_dumps
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -63,6 +65,7 @@ class AlertStateStore:
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
         self._in_tx = False
+        self.conn.execute("PRAGMA busy_timeout = 5000;")
         if self.db_path != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL;")
             self.conn.execute("PRAGMA synchronous=NORMAL;")
@@ -132,6 +135,12 @@ class AlertStateStore:
     def close(self) -> None:
         self.conn.close()
 
+    def __enter__(self) -> AlertStateStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()
+
     def record_sustain_check(
         self,
         security_id: str,
@@ -165,7 +174,20 @@ class AlertStateStore:
         elif row["last_as_of_date"] == as_of_date:
             new_streak = int(row["streak_days"])
         else:
-            new_streak = int(row["streak_days"]) + 1
+            prev_s = str(row["last_as_of_date"] or "")[:10]
+            cur_s = str(as_of_date or "")[:10]
+            try:
+                delta_days = (_dt_date.fromisoformat(cur_s) - _dt_date.fromisoformat(prev_s)).days
+            except ValueError:
+                delta_days = 1
+            if delta_days < 0:
+                # Stale/out-of-order replay: do not inflate streak or overwrite newer date
+                return int(row["streak_days"])
+            elif delta_days > 14:
+                # Non-consecutive gap (> 2 calendar weeks): restart streak
+                new_streak = 1
+            else:
+                new_streak = int(row["streak_days"]) + 1
 
         self.conn.execute(
             """
@@ -194,7 +216,9 @@ class AlertStateStore:
         now: datetime | None = None,
     ) -> StateTransition:
         """Apply a rule evaluation + event trigger action to the alert state machine."""
-        now_dt = now or datetime.now(timezone.utc)
+        from equity_valuation_risk.common.numerics import ensure_utc
+
+        now_dt = ensure_utc(now)
         now_iso = now_dt.isoformat()
         debounce_sec = parse_duration_seconds(debounce)
 
@@ -239,13 +263,27 @@ class AlertStateStore:
                 last_notified_at=now_iso if should_notify else last_notified_at,
             )
 
-        # Not triggered: check invalidation for previously active alerts
+        # Check suppress_until expiry before evaluating transitions
+        if prev_state == AlertState.SUPPRESSED.value and existing and existing.get("suppress_until"):
+            sup_raw = str(existing["suppress_until"]).strip()
+            if sup_raw:
+                try:
+                    sup_dt = datetime.fromisoformat(sup_raw.replace("Z", "+00:00"))
+                    if sup_dt.tzinfo is None:
+                        sup_dt = sup_dt.replace(tzinfo=timezone.utc)
+                    if now_dt >= sup_dt:
+                        prev_state = AlertState.ACTIVE.value
+                except ValueError:
+                    pass
+
+        # Not triggered: check invalidation for previously active (or suppressed) alerts
         if not eval_result.triggered:
             if prev_state in {
                 AlertState.NEW.value,
                 AlertState.ACTIVE.value,
                 AlertState.ESCALATED.value,
                 AlertState.WATCHING.value,
+                AlertState.SUPPRESSED.value,
             } and eval_result.invalidation_met:
                 return self._commit_transition(
                     eval_result=eval_result,
@@ -273,13 +311,17 @@ class AlertStateStore:
         curr_rank = SEVERITY_RANK.get(eval_result.severity, 0)
         prev_rank = SEVERITY_RANK.get(prev_sev, 0)
 
-        # Escalate if trigger_action == "escalate" or severity increased
-        if prev_state in {AlertState.NEW.value, AlertState.ACTIVE.value, AlertState.WATCHING.value, AlertState.ESCALATED.value} and (
-            trigger_action == "escalate" or curr_rank > prev_rank
-        ):
-            eff_sev = eval_result.severity
+        # Escalate if trigger_action == "escalate" or severity increased (including escaping SUPPRESSED)
+        if prev_state in {
+            AlertState.NEW.value,
+            AlertState.ACTIVE.value,
+            AlertState.WATCHING.value,
+            AlertState.ESCALATED.value,
+            AlertState.SUPPRESSED.value,
+        } and (trigger_action == "escalate" or curr_rank > prev_rank):
+            eff_sev = eval_result.severity if curr_rank >= prev_rank else prev_sev
             if trigger_action == "escalate" and curr_rank <= prev_rank and eff_sev != "critical":
-                # Bump severity one notch on explicit escalate action
+                # Bump severity one notch from the higher of prev/current on explicit escalate
                 next_map = {"info": "low", "low": "medium", "medium": "high", "high": "critical"}
                 eff_sev = next_map.get(eff_sev, eff_sev)
             return self._commit_transition(
@@ -362,14 +404,14 @@ class AlertStateStore:
         now_iso: str,
         last_notified_at: str | None,
     ) -> StateTransition:
-        payload = json.dumps(eval_result.to_alert_dict(), ensure_ascii=False)
+        payload = strict_json_dumps(eval_result.to_alert_dict(), ensure_ascii=False)
         self.conn.execute(
             """
             INSERT INTO alert_states (
                 security_id, rule_id, state, severity,
-                last_triggered_at, last_notified_at, updated_at, payload_json
+                last_triggered_at, last_notified_at, updated_at, payload_json, suppress_until
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(security_id, rule_id)
             DO UPDATE SET
                 state = excluded.state,
@@ -377,7 +419,11 @@ class AlertStateStore:
                 last_triggered_at = excluded.last_triggered_at,
                 last_notified_at = excluded.last_notified_at,
                 updated_at = excluded.updated_at,
-                payload_json = excluded.payload_json
+                payload_json = excluded.payload_json,
+                suppress_until = CASE
+                    WHEN excluded.state = 'SUPPRESSED' THEN COALESCE(alert_states.suppress_until, excluded.suppress_until)
+                    ELSE NULL
+                END
             """,
             (
                 eval_result.security_id,
@@ -388,6 +434,7 @@ class AlertStateStore:
                 last_notified_at,
                 now_iso,
                 payload,
+                None,
             ),
         )
         self.conn.execute(

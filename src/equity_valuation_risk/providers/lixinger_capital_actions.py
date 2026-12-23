@@ -13,6 +13,7 @@ from equity_valuation_risk.core.observations import (
     parse_optional_float,
     resolve_date_only_known_at,
 )
+from equity_valuation_risk.common.numerics import safe_float
 
 PostFn = Callable[[str, dict[str, Any]], list[dict[str, Any]]]
 
@@ -228,7 +229,10 @@ def align_dividends_by_fiscal_year(dividends: Sequence[DividendRecord]) -> dict[
     for rec in dividends:
         if not rec.fs_end_date or len(rec.fs_end_date) < 4:
             continue
-        fy = int(rec.fs_end_date[:4])
+        try:
+            fy = int(str(rec.fs_end_date)[:4])
+        except (TypeError, ValueError):
+            continue
         bucket = grouped.setdefault(
             fy,
             {
@@ -274,8 +278,8 @@ def summarize_share_dilution(
             "reasons": [r.change_reason for r in in_window if r.change_reason],
         }
 
-    start_shares = float(in_window[0].capitalization or 0.0)
-    end_shares = float(in_window[-1].capitalization or 0.0)
+    start_shares = safe_float(in_window[0].capitalization, 0.0)
+    end_shares = safe_float(in_window[-1].capitalization, 0.0)
     net_change_pct = (end_shares - start_shares) / start_shares if start_shares > 0 else None
     reasons = [r.change_reason for r in in_window if r.change_reason]
     if net_change_pct is None:

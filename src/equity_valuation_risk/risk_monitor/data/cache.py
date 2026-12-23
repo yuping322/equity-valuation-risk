@@ -40,6 +40,7 @@ class TTLCache:
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
         if self.db_path != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL;")
+            self.conn.execute("PRAGMA busy_timeout=5000;")
             self.conn.execute("PRAGMA synchronous=NORMAL;")
         self.conn.execute(
             """
@@ -95,3 +96,9 @@ class TTLCache:
 
     def close(self) -> None:
         self.conn.close()
+
+    def __enter__(self) -> TTLCache:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        self.close()

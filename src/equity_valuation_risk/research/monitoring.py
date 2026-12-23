@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import norm_ymd, safe_int
+
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -116,7 +118,7 @@ class ThesisIndicator:
             period_basis=str(payload["period_basis"]),
             operator=str(payload["operator"]),
             threshold=float(payload["threshold"]),
-            consecutive_periods_required=int(payload.get("consecutive_periods_required", 2)),
+            consecutive_periods_required=safe_int(payload.get("consecutive_periods_required"), 2),
             warning_threshold=(
                 float(payload["warning_threshold"])
                 if payload.get("warning_threshold") is not None
@@ -184,7 +186,7 @@ class ThesisRecord:
             claim=str(payload["claim"]),
             owner=str(payload["owner"]),
             expires_at=str(payload["expires_at"]),
-            version=int(payload.get("version", 1)),
+            version=safe_int(payload.get("version"), 1),
             indicators=tuple(
                 ThesisIndicator.from_dict(ind) for ind in payload.get("indicators", ())
             ),
@@ -252,13 +254,14 @@ def evaluate_thesis_indicator(
     required_basis = indicator.period_basis.strip().upper()
     ordered = sorted(observations, key=lambda o: o.period_end)
 
-    matched: list[IndicatorObservation] = []
+    matched_by_period: dict[str, IndicatorObservation] = {}
     ignored: list[str] = []
     for obs in ordered:
         if obs.period_basis.strip().upper() != required_basis:
             ignored.append(f"{obs.period_end}:{obs.period_basis}")
             continue
-        matched.append(obs)
+        matched_by_period[obs.period_end] = obs
+    matched = [matched_by_period[k] for k in sorted(matched_by_period)]
 
     if not matched:
         return ThesisEvaluationResult(
@@ -440,7 +443,7 @@ def review_thesis_state(
             cat.status is CatalystStatus.PENDING
             and as_of_date
             and cat.expected_by
-            and as_of_date > cat.expected_by
+            and norm_ymd(as_of_date) > norm_ymd(cat.expected_by) > ""
         ):
             expired_catalysts.append(cat.catalyst_id)
             updated_catalysts.append(replace(cat, status=CatalystStatus.EXPIRED))
@@ -464,6 +467,9 @@ def review_thesis_state(
     elif strengthened_triggers:
         new_state = ThesisLifecycleState.STRENGTHENED
         active_triggers = strengthened_triggers
+    elif record.lifecycle_state is ThesisLifecycleState.FALSIFIED_DOWNGRADE and not new_observations:
+        new_state = ThesisLifecycleState.FALSIFIED_DOWNGRADE
+        active_triggers = ["retained_falsified_downgrade:no_new_observations"]
     else:
         new_state = ThesisLifecycleState.ON_TRACK
         active_triggers = ["on_track"]

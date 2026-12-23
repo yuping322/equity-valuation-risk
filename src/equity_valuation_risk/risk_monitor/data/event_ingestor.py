@@ -181,16 +181,14 @@ class EventIngestor:
         source_set = set(rule_sources)
 
         for sec, sec_events in by_sec.items():
-            ev_sources = {e.source for e in sec_events}
+            ev_pairs = {(e.source, e.event_type) for e in sec_events}
             ev_types = {e.event_type for e in sec_events}
             matched: list[tuple[dict[str, Any], str, str | None]] = []
             for rule in rules:
                 for trig in rule.get("event_triggers", []):
                     t_src = trig.get("source")
                     t_type = trig.get("event_type")
-                    if (t_src in ev_sources or t_src in source_set) and (
-                        t_type in ev_types or t_src in ev_sources
-                    ):
+                    if (t_src, t_type) in ev_pairs or (t_src in source_set and t_type in ev_types):
                         matched.append(
                             (rule, trig.get("action", "recompute"), trig.get("debounce"))
                         )

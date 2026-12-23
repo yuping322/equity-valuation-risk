@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import date
 from typing import Any, Dict, List
 
+from equity_valuation_risk.common.numerics import finite_float as _ff
+
 from .scoring import band
 
 
@@ -181,7 +183,7 @@ def build_red_flag_graph(payload: Dict[str, Any], score: float, details: Dict[st
     # Add mitigants as `invalidates` edges when present
     mitigants = payload.get("mitigants") or {}
     mit_notes = mitigants.get("notes") or []
-    mit_credit = float(mitigants.get("credit", 0.0) or 0.0)
+    mit_credit = _ff(mitigants.get("credit"), 0.0) or 0.0
     if mit_credit > 0 or mit_notes:
         nodes.append({
             "id": "ev_mitigants",
@@ -242,8 +244,8 @@ def build_scorecard(payload: Dict[str, Any], score: float, details: Dict[str, An
         "combo_score": details["combo_score"],
         "combo_triggers": details["combo_triggers"],
         "missing_dimensions": details["missing_dimensions"],
-        "delta_30d": float(trend.get("delta_30d", 0.0)),
-        "delta_90d": float(trend.get("delta_90d", 0.0)),
+        "delta_30d": _ff(trend.get("delta_30d"), 0.0) or 0.0,
+        "delta_90d": _ff(trend.get("delta_90d"), 0.0) or 0.0,
         "fragility_trend": trend.get("fragility_trend", "stable"),
         "top_drivers": top,
         "mitigants": payload.get("mitigants", {}),

@@ -16,6 +16,7 @@ import math
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 SCHEMA_VERSION = "fpe_trading_restrictions/1.0"
 
@@ -342,10 +343,7 @@ def write_fpe_restrictions_json(
     payload = export_fpe_trading_restrictions(verdicts, as_of=as_of)
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(
-        json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write_json(out, payload, sanitize_non_finite=False)
     return out
 
 

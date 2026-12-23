@@ -28,6 +28,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from equity_valuation_risk.common.numerics import safe_int, atomic_write_json
 
 _COMMON_NAME_TICKER_MAP = {
     "宁德时代": "300750",
@@ -1579,7 +1580,7 @@ def _check_v3_hard_gates(
 
     # 1. DR_V3_VALUATION_RATING_INVERSION
     val_summary_path = case.raw_valuation_dir / "summary.json"
-    if rating == "BUY" and val_summary_path.exists():
+    if rating in _BULL_IC_RATINGS and val_summary_path.exists():
         try:
             val_sum = _read_json(val_summary_path)
             upside = _safe_float(val_sum.get("upside_pct"))
@@ -1601,11 +1602,19 @@ def _check_v3_hard_gates(
             pass
 
     # 2. DR_V3_RED_TEAM_UNREBUTTED
-    if rating == "BUY" and case.red_team_memo_path.exists():
+    if rating in _BULL_IC_RATINGS and case.red_team_memo_path.exists():
         try:
             rt_memo = _read_json(case.red_team_memo_path)
-            adj = adjudicate_red_team(rt_memo)
-            can_buy = bool(adj.get("can_award_buy", False))
+            if isinstance(rt_memo, dict) and "challenges" in rt_memo and "pre_mortem_scenarios" not in rt_memo:
+                rt_res = evaluate_red_team_gate(rt_memo, proposed_rating=rating)
+                can_buy = bool(rt_res.get("gate_passed", False))
+            else:
+                adj = adjudicate_red_team(rt_memo)
+                can_buy = bool(
+                    adj.get("buy_allowed")
+                    if "buy_allowed" in adj
+                    else adj.get("gate_passed", False)
+                )
             _record_constraint(constraint_coverage, "DR_V3_RED_TEAM_UNREBUTTED", can_buy)
             if not can_buy:
                 issues.append(
@@ -1621,11 +1630,15 @@ def _check_v3_hard_gates(
             pass
 
     # 3. DR_V3_NO_CATALYST_VALUE_TRAP
-    if rating == "BUY" and case.variant_perception_path.exists():
+    if rating in _BULL_IC_RATINGS and case.variant_perception_path.exists():
         try:
             vp_doc = _read_json(case.variant_perception_path)
             clock = evaluate_catalyst_clock(vp_doc)
-            has_cat = bool(clock.get("has_valid_catalyst", False))
+            has_cat = bool(
+                clock.get("buy_allowed_by_catalyst")
+                if "buy_allowed_by_catalyst" in clock
+                else clock.get("has_actionable_catalyst_18m", False)
+            )
             _record_constraint(constraint_coverage, "DR_V3_NO_CATALYST_VALUE_TRAP", has_cat)
             if not has_cat:
                 issues.append(
@@ -1641,7 +1654,7 @@ def _check_v3_hard_gates(
             pass
 
     # 4. DR_V3_CLIFF_OVERRIDE_REQUIRED
-    if rating == "BUY" and case.cyclical_norm_path.exists():
+    if rating in _BULL_IC_RATINGS and case.cyclical_norm_path.exists():
         try:
             cyc_doc = _read_json(case.cyclical_norm_path)
             cliff = cyc_doc.get("forward_cliff") or {}
@@ -1937,7 +1950,16 @@ def _check_valuation_and_thesis_consistency(
                 )
             )
 
-    if red_team_memo is not None or (ic_rec in _BULL_IC_RATINGS and any(str(a.get("severity") or "").lower() in {"high", "critical"} for a in q_alerts)):
+    is_v1_premortem_only = (
+        isinstance(red_team_memo, dict)
+        and "pre_mortem_scenarios" in red_team_memo
+        and "challenges" not in red_team_memo
+    )
+    if (red_team_memo is not None and not is_v1_premortem_only) or (
+        red_team_memo is None
+        and ic_rec in _BULL_IC_RATINGS
+        and any(str(a.get("severity") or "").lower() in {"high", "critical"} for a in q_alerts)
+    ):
         rt_gate = evaluate_red_team_gate(
             red_team_memo,
             proposed_rating=ic_rec,
@@ -2169,7 +2191,7 @@ def run_qa(
         try:
             st_obj = json.loads(st_path.read_text(encoding="utf-8"))
             ic_rec = str(st_obj.get("ic_recommendation") or "").strip().upper()
-            if ic_rec == "BUY":
+            if ic_rec in _BULL_IC_RATINGS:
                 val_up_pct = None
                 val_p = case_path / "valuation_v10_4_result.json"
                 snap_p = case_path / "batch_v10_4_snapshot.json"
@@ -2265,8 +2287,8 @@ def run_qa(
 
     if isinstance(risk_assessment_obj, dict):
         rm_action_any = str(risk_assessment_obj.get("gate_action") or "").strip().upper()
-        rm_eval = int(risk_assessment_obj.get("evaluated_rules_count") or 0)
-        rm_deg = int(risk_assessment_obj.get("degraded_count") or 0)
+        rm_eval = safe_int(risk_assessment_obj.get("evaluated_rules_count"), 0)
+        rm_deg = safe_int(risk_assessment_obj.get("degraded_count"), 0)
         rm_deg_ratio = (rm_deg / rm_eval) if rm_eval > 0 else 0.0
         if rm_action_any == "DEGRADED" or (rm_eval > 0 and rm_deg_ratio >= 0.50):
             all_issues.append(
@@ -2314,10 +2336,7 @@ def run_qa(
 
     if write_report:
         eff_out.parent.mkdir(parents=True, exist_ok=True)
-        eff_out.write_text(
-            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(eff_out, report)
         record_module_status(
             case_path,
             "qa",

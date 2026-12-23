@@ -6,6 +6,7 @@ from datetime import date
 from typing import Any
 
 from .scoring import SPECIALIZED_FINANCIAL_POINTS, band
+from equity_valuation_risk.common.numerics import safe_float
 
 PRESETS: dict[str, dict[str, float]] = {
     "standard": {
@@ -59,7 +60,7 @@ def build_forensics_gate(
     combos: list[str] = list(details["combo_triggers"])
     veto_reasons: list[str] = []
 
-    st_score = float(points.get("st_risk", 0.0))
+    st_score = safe_float(points.get("st_risk"), 0.0)
     if st_score >= 70.0:
         veto_reasons.append(f"st_delist_redline (st_risk={st_score})")
     if score >= cfg["veto_score"]:
@@ -68,7 +69,7 @@ def build_forensics_gate(
         veto_reasons.append(f"multi_combo_resonance ({', '.join(combos)})")
     signals_raw = payload.get("signals") or {}
     spread_v = signals_raw.get("interest_yield_spread_pct")
-    ocf_ni_pt = float(points.get("ocf_ni_risk", 0.0))
+    ocf_ni_pt = safe_float(points.get("ocf_ni_risk"), 0.0)
     ocf_unverified_strict = preset_name == "strict_smallcap" and "ocf_ni_risk" not in points
     ocf_deteriorated = ocf_ni_pt >= 45.0 or ocf_unverified_strict
     if "cash_debt_paradox_combo" in combos and (
@@ -103,12 +104,15 @@ def build_forensics_gate(
     ):
         action = "WATCH"
         haircut = 5.0
+    elif not points and safe_float(details.get("confidence"), 0.0 if "confidence" in details else 1.0) <= 0.25:
+        action = "WATCH"
+        haircut = 5.0
     else:
         action = "PASS"
         haircut = 0.0
 
-    point_sorted = sorted(points.items(), key=lambda x: x[1], reverse=True)
-    top_drivers = [name for name, val in point_sorted[:3] if val > 0]
+    point_sorted = sorted(points.items(), key=lambda x: safe_float(x[1], -1e18), reverse=True)
+    top_drivers = [name for name, val in point_sorted[:3] if safe_float(val, 0.0) > 0]
 
     if details.get("forensics_scope"):
         forensics_scope = details["forensics_scope"]

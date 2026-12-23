@@ -13,6 +13,7 @@ from equity_valuation_risk.core.observations import (
     parse_optional_float,
     resolve_date_only_known_at,
 )
+from equity_valuation_risk.common.numerics import safe_float
 
 PostFn = Callable[[str, dict[str, Any]], list[dict[str, Any]]]
 
@@ -225,7 +226,7 @@ def reconcile_segments_to_consolidated(
         for s in segments
         if s.classify_type == classify_type and s.parent_item_name is None and s.revenue is not None
     ]
-    seg_sum = sum(float(s.revenue or 0.0) for s in top_level)
+    seg_sum = sum(safe_float(s.revenue, 0.0) for s in top_level)
     residual = consolidated_revenue - seg_sum
     residual_pct = abs(residual) / abs(consolidated_revenue) if consolidated_revenue != 0 else 0.0
     return SegmentReconciliation(

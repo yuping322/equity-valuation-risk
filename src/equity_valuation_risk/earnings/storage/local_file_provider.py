@@ -8,6 +8,7 @@ from typing import Any
 
 from equity_valuation_risk.earnings.domain.models import EarningsEventSnapshot
 from equity_valuation_risk.earnings.storage.providers import MarketDataProvider
+from equity_valuation_risk.common.numerics import safe_int, safe_float
 
 
 def _opt_float(val: Any) -> float | None:
@@ -68,22 +69,22 @@ def parse_snapshot_record(row: dict[str, Any]) -> EarningsEventSnapshot:
         forecast_deducted_np_yoy=_opt_float(row.get("forecast_deducted_np_yoy", row.get("deducted_np_yoy"))),
         forecast_deducted_np_mid=_opt_float(row.get("forecast_deducted_np_mid", row.get("deducted_np_mid"))),
         consensus_np=consensus_np,
-        analyst_count=int(float(row.get("analyst_count") or 0)),
+        analyst_count=safe_int(row.get("analyst_count"), 0),
         days_since_consensus_update=int(days_val) if (days_val := _opt_float(row.get("days_since_consensus_update"))) is not None else 999,
         implied_anchor_np=_opt_float(row.get("implied_anchor_np")),
         revision_up_diffusion=_opt_float(row.get("revision_up_diffusion")),
         valuation_percentile=_opt_float(row.get("valuation_percentile")),
-        pre_10d_return=float(row.get("pre_10d_return") or 0.0),
-        t0_open_gap=float(row.get("t0_open_gap", row.get("gap_ret")) or 0.0),
-        t0_intraday_return=float(row.get("t0_intraday_return") or 0.0),
-        t0_close_return=float(row.get("t0_close_return", row.get("open_day_ret")) or 0.0),
-        t0_upper_shadow_ratio=float(row.get("t0_upper_shadow_ratio") or 0.0),
+        pre_10d_return=safe_float(row.get("pre_10d_return"), 0.0),
+        t0_open_gap=safe_float(row.get("t0_open_gap", row.get("gap_ret")), 0.0),
+        t0_intraday_return=safe_float(row.get("t0_intraday_return"), 0.0),
+        t0_close_return=safe_float(row.get("t0_close_return", row.get("open_day_ret")), 0.0),
+        t0_upper_shadow_ratio=safe_float(row.get("t0_upper_shadow_ratio"), 0.0),
         t0_vol_ratio_20d=vol_val if (vol_val := _opt_float(row.get("t0_vol_ratio_20d"))) is not None else 1.0,
         t0_is_limit_up_one_word=_opt_bool(row.get("t0_is_limit_up_one_word"), False),
         on_lhb=_opt_bool(row.get("on_lhb"), False),
         lhb_inst_buy_exists=_opt_bool(row.get("lhb_inst_buy_exists"), False),
         lhb_inst_sell_exists=_opt_bool(row.get("lhb_inst_sell_exists"), False),
-        lhb_net_buy_amount=float(row.get("lhb_net_buy_amount") or 0.0),
+        lhb_net_buy_amount=safe_float(row.get("lhb_net_buy_amount"), 0.0),
         ttm_ocf_to_np=_opt_float(row.get("ttm_ocf_to_np")),
         ar_yoy_minus_rev_yoy=_opt_float(row.get("ar_yoy_minus_rev_yoy")),
         goodwill_to_equity=_opt_float(row.get("goodwill_to_equity")),

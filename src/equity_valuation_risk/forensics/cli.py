@@ -36,6 +36,7 @@ from equity_valuation_risk.forensics.engine.graph import (
 )
 from equity_valuation_risk.forensics.engine.peer_norm import apply_cross_sectional_peer_normalization
 from equity_valuation_risk.forensics.engine.scoring import compute_fragility_score
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 
 def load_json(path: Path) -> Dict[str, Any]:
@@ -45,9 +46,7 @@ def load_json(path: Path) -> Dict[str, Any]:
 
 def dump_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    atomic_write_json(path, payload)
 
 
 def run_single_payload(

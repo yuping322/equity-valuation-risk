@@ -27,6 +27,7 @@ from equity_valuation_risk.research.snapshot import (
     build_research_snapshot,
     write_snapshot_atomic,
 )
+from equity_valuation_risk.common.numerics import safe_int, safe_float
 
 
 def _canonical_hash(payload: Any) -> str:
@@ -122,8 +123,8 @@ def check_data_readiness(
 
     if require_restatement:
         has_restatement = any(
-            abs(float(p.get("restatement_net_profit_diff") or 0.0)) > 0.0
-            or abs(float(p.get("restatement_equity_diff") or 0.0)) > 0.0
+            abs(safe_float(p.get("restatement_net_profit_diff"), 0.0)) > 0.0
+            or abs(safe_float(p.get("restatement_equity_diff"), 0.0)) > 0.0
             or bool(str(p.get("restatement_reason") or "").strip())
             for p in matched
         )
@@ -509,7 +510,7 @@ class ResearchEventStore:
                 notification_created=notif_created,
             )
         except Exception as exc:  # noqa: BLE001
-            next_retry = int(ev.get("retry_count", 0)) + 1
+            next_retry = safe_int(ev.get("retry_count"), 0) + 1
             next_status = "needs_manual_review" if next_retry >= max_retries else "failed"
             with self._connect() as conn:
                 conn.execute(

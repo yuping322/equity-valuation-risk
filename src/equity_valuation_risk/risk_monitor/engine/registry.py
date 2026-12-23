@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from equity_valuation_risk.common.paths import risk_monitor_templates_dir
+from equity_valuation_risk.common.numerics import safe_int
 
 DEFAULT_REGISTRY_PATH = risk_monitor_templates_dir() / "feature-registry.json"
 
@@ -66,10 +67,10 @@ class FeatureRegistry:
                 aliases=aliases,
                 type=meta.get("type", "number"),
                 unit=meta.get("unit", ""),
-                tier=int(meta.get("tier", 1)),
+                tier=safe_int(meta.get("tier"), 1),
                 primary_source=meta.get("primary_source", ""),
                 fallback_source=meta.get("fallback_source"),
-                ttl_seconds=int(meta.get("ttl_seconds", 3600)),
+                ttl_seconds=safe_int(meta.get("ttl_seconds"), 3600),
                 description=meta.get("description", ""),
             )
             self.specs[canonical] = spec

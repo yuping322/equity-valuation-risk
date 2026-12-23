@@ -12,6 +12,7 @@ from equity_valuation_risk.risk_monitor.engine.registry import FeatureRegistry, 
 from equity_valuation_risk.risk_monitor.engine.security_normalizer import SecurityInfo, normalize_security
 from .akshare_adapter import AkShareAdapter
 from .lixinger_adapter import LixingerAdapter
+from equity_valuation_risk.common.numerics import safe_float
 
 
 @dataclass
@@ -78,7 +79,9 @@ class FeatureBuilder:
         for info in sec_infos:
             basic = basic_map.get(info.code, {})
             name = str(basic.get("name") or info.name or "")
-            is_st = ("ST" in name.upper()) or (info.code in st_set) or info.is_st
+            from equity_valuation_risk.common.numerics import is_cn_st_name
+
+            is_st = is_cn_st_name(name) or (info.code in st_set) or info.is_st
             enriched = normalize_security(info.raw, name=name, is_st=is_st)
             bundle = SecurityFeatureBundle(security=enriched, as_of_date=as_of_date, errors=list(batch_errors))
 
@@ -168,18 +171,18 @@ class FeatureBuilder:
             return
 
         last_bar = bars[-1]
-        if float(last_bar.get("volume", 0) or 0) == 0:
+        if safe_float(last_bar.get("volume", 0), 0) == 0:
             bundle.suspended = True
 
         recent20 = bars[-20:]
-        amounts = [float(b.get("amount", 0) or 0) for b in recent20 if float(b.get("amount", 0) or 0) > 0]
+        amounts = [safe_float(b.get("amount", 0), 0) for b in recent20 if safe_float(b.get("amount", 0), 0) > 0]
         if amounts:
             adv20 = sum(amounts) / len(amounts)
             bundle.features["adv20"] = FeatureValue(
                 value=round(adv20, 2), as_of=bundle.as_of_date, source="lixinger:candlestick", quality="ok"
             )
 
-        turnovers = [float(b.get("to_r", b.get("turnoverRate", 0)) or 0) for b in recent20]
+        turnovers = [safe_float(b.get("to_r", b.get("turnoverRate", 0)), 0) for b in recent20]
         if any(t > 0 for t in turnovers):
             bundle.features["avg_daily_turnover_20d"] = FeatureValue(
                 value=round(sum(turnovers) / len(turnovers), 6),
@@ -201,7 +204,7 @@ class FeatureBuilder:
                 quality="ok",
             )
 
-        closes = [float(b.get("close", 0) or 0) for b in bars]
+        closes = [safe_float(b.get("close", 0), 0) for b in bars]
         if len(closes) >= 6 and closes[-6] > 0:
             bundle.features["price_return_5d"] = FeatureValue(
                 value=round(closes[-1] / closes[-6] - 1.0, 6),
@@ -239,8 +242,8 @@ class FeatureBuilder:
         tol = 0.005
         ld_streak = 0
         for i in range(len(bars) - 1, 0, -1):
-            prev_c = float(bars[i - 1].get("close", 0) or 0)
-            curr_c = float(bars[i].get("close", 0) or 0)
+            prev_c = safe_float(bars[i - 1].get("close", 0), 0)
+            curr_c = safe_float(bars[i].get("close", 0), 0)
             if prev_c > 0 and (curr_c / prev_c - 1.0) <= -(limit_pct - tol):
                 ld_streak += 1
             else:
@@ -257,11 +260,11 @@ class FeatureBuilder:
         max_upper_shadow = 0.0
         min_intraday_dd = 0.0
         for i in recent5_idx:
-            prev_c = float(bars[i - 1].get("close", 0) or 0)
-            o = float(bars[i].get("open", 0) or 0)
-            h = float(bars[i].get("high", 0) or 0)
-            low_px = float(bars[i].get("low", 0) or 0)
-            c = float(bars[i].get("close", 0) or 0)
+            prev_c = safe_float(bars[i - 1].get("close", 0), 0)
+            o = safe_float(bars[i].get("open", 0), 0)
+            h = safe_float(bars[i].get("high", 0), 0)
+            low_px = safe_float(bars[i].get("low", 0), 0)
+            c = safe_float(bars[i].get("close", 0), 0)
             if prev_c <= 0:
                 continue
             hit_limit_up = (h / prev_c - 1.0) >= (limit_pct - tol)
@@ -285,8 +288,8 @@ class FeatureBuilder:
         )
 
         if len(bars) >= 2:
-            prev_c = float(bars[-2].get("close", 0) or 0)
-            curr_o = float(bars[-1].get("open", 0) or 0)
+            prev_c = safe_float(bars[-2].get("close", 0), 0)
+            curr_o = safe_float(bars[-1].get("open", 0), 0)
             if prev_c > 0:
                 bundle.features["open_auction_gap"] = FeatureValue(
                     value=round(curr_o / prev_c - 1.0, 6),
@@ -346,8 +349,8 @@ class FeatureBuilder:
                 value=round(ocf / abs(np_val), 4), as_of=bundle.as_of_date, source="lixinger:fs", quality="ok"
             )
 
-        # Annual reports only for consecutive loss & revenue delist floor
-        annuals = [r for r in fs_rows if str(r.get("date", ""))[5:10] == "12-31"] or fs_rows
+        # Annual reports only for consecutive loss & revenue delist floor (never substitute interim rows)
+        annuals = [r for r in fs_rows if str(r.get("date", ""))[5:10] == "12-31"]
         neg_years = 0
         for row in reversed(annuals):
             rps = _section(row, "ps")
@@ -411,11 +414,12 @@ class FeatureBuilder:
         if not rows:
             return
         latest = rows[-1]
-        ratio = (
-            latest.get("accumulatedPledgeRatioOfControllingShareholder")
-            or latest.get("accumulatedPledgePercentageOfTotalEquity")
-            or latest.get("pledgePercentageOfTotalEquity")
-            or latest.get("pledgeRatio")
+        from equity_valuation_risk.common.numerics import first_finite
+        ratio = first_finite(
+            latest.get("accumulatedPledgeRatioOfControllingShareholder"),
+            latest.get("accumulatedPledgePercentageOfTotalEquity"),
+            latest.get("pledgePercentageOfTotalEquity"),
+            latest.get("pledgeRatio"),
         )
         if ratio is not None:
             bundle.features["pledge_ratio_controller"] = FeatureValue(
@@ -432,7 +436,7 @@ class FeatureBuilder:
             return
         if not rows:
             return
-        bals = [float(r.get("financingBalance", r.get("marginBalance", 0)) or 0) for r in rows]
+        bals = [safe_float(r.get("financingBalance", r.get("marginBalance", 0)), 0) for r in rows]
         if not bals or bals[-1] <= 0:
             return
         if float_mc and float(float_mc) > 0:
@@ -469,16 +473,16 @@ class FeatureBuilder:
         dates = sorted(by_date.keys())
         latest_holders = sorted(
             by_date[dates[-1]],
-            key=lambda x: float(x.get("holdingsRatio", x.get("ratio", 0)) or 0),
+            key=lambda x: safe_float(x.get("holdingsRatio", x.get("ratio", 0)), 0),
             reverse=True,
         )
         if latest_holders:
-            top1 = float(latest_holders[0].get("holdingsRatio", latest_holders[0].get("ratio", 0)) or 0)
+            top1 = safe_float(latest_holders[0].get("holdingsRatio", latest_holders[0].get("ratio", 0)), 0)
             bundle.features["top1_holder_share_pct"] = FeatureValue(
                 value=round(top1, 4), as_of=dates[-1], source="lixinger:shareholders", quality="ok"
             )
             if len(latest_holders) >= 2:
-                top2 = float(latest_holders[1].get("holdingsRatio", latest_holders[1].get("ratio", 0)) or 0)
+                top2 = safe_float(latest_holders[1].get("holdingsRatio", latest_holders[1].get("ratio", 0)), 0)
                 bundle.features["controller_stability_gap"] = FeatureValue(
                     value=round(top1 - top2, 4), as_of=dates[-1], source="lixinger:shareholders", quality="ok"
                 )
@@ -499,7 +503,7 @@ class FeatureBuilder:
             return
         if not rows:
             return
-        discounts = [float(r.get("discountRate", r.get("premiumRate", 0)) or 0) for r in rows if r.get("discountRate") is not None or r.get("premiumRate") is not None]
+        discounts = [safe_float(r.get("discountRate", r.get("premiumRate", 0)), 0) for r in rows if r.get("discountRate") is not None or r.get("premiumRate") is not None]
         if discounts:
             bundle.features["block_trade_discount"] = FeatureValue(
                 value=round(sum(discounts) / len(discounts), 4),
@@ -596,25 +600,28 @@ class FeatureBuilder:
                 udt = str(r.get("解禁时间", r.get("unlock_date", "")))[:10]
                 try:
                     d = (datetime.strptime(udt, "%Y-%m-%d") - as_of_dt).days
-                    if d < 0:
+                    if d < 0 or d > 90:
                         continue
                     min_days = min(min_days, d)
                 except ValueError:
-                    pass
+                    continue
                 upcoming_count += 1
                 val = r.get("实际解禁市值")
                 if val is None or val == "":
                     val = r.get("解禁市值", r.get("unlock_value", 0))
-                total_val += float(val or 0)
-                ratio_raw = r.get("占解禁前流通市值比例")
-                if ratio_raw is None or ratio_raw == "":
-                    ratio_raw = r.get("unlock_ratio_90d")
-                if ratio_raw is not None and ratio_raw != "":
-                    rv = float(ratio_raw)
-                    if rv > 1.0:
-                        rv = rv / 100.0
-                    total_ratio += rv
+                total_val += safe_float(val, 0)
+                ratio_pct = r.get("占解禁前流通市值比例")
+                if ratio_pct is not None and ratio_pct != "":
+                    rv = float(ratio_pct)
+                    # EastMoney/AkShare percentage column is always in percent (e.g. 0.8 = 0.8%)
+                    total_ratio += rv / 100.0
                     has_ratio = True
+                else:
+                    ratio_dec = r.get("unlock_ratio_90d")
+                    if ratio_dec is not None and ratio_dec != "":
+                        rv = float(ratio_dec)
+                        total_ratio += rv / 100.0 if rv > 1.0 else rv
+                        has_ratio = True
                 utype = str(r.get("限售股类型", ""))
                 if "首发原股东" in utype or "首发战略配售" in utype:
                     has_pe = True

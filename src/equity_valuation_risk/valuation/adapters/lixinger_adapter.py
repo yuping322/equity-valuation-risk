@@ -77,7 +77,7 @@ class LixingerAdapter:
 
         # 4. Financial statements (5Y) - income, balance sheet, cash flow
         fs_metrics = [
-            "q.ps.oi.t", "q.ps.oc.t", "q.ps.op.t", "q.ps.np.t", "q.ps.npatoshopc.t", "q.ps.it.t",
+            "q.ps.oi.t", "q.ps.oc.t", "q.ps.op.t", "q.ps.np.t", "q.ps.npatoshopc.t", "q.ps.ite.t", "q.ps.it.t",
             "q.bs.c_and_ce.t", "q.bs.st_b.t", "q.bs.ncl_w1y.t", "q.bs.lt_b.t", "q.bs.bp.t", "q.bs.ll.t",
             "q.bs.ta.t", "q.bs.tl.t", "q.bs.te.t", "q.bs.teatoshopc.t", "q.bs.mi.t",
             "q.bs.ar.t", "q.bs.inv.t", "q.bs.ap.t", "q.bs.gw.t", "q.bs.lt_ei.t",
@@ -95,7 +95,15 @@ class LixingerAdapter:
         if prefix == "cn":
             try:
                 ind_rows = self.post("cn/company/industries", {"stockCode": code})
-                sw3 = [r for r in ind_rows if r.get("source") == "sw_2021" and r.get("level") == "three"]
+                sw3 = [
+                    r for r in ind_rows
+                    if r.get("level") == "three"
+                    or (
+                        str(r.get("source") or "").startswith("sw")
+                        and len(str(r.get("stockCode") or "")) == 6
+                        and not str(r.get("stockCode") or "").endswith("00")
+                    )
+                ]
                 chosen_ind = sw3[0] if sw3 else (ind_rows[0] if ind_rows else None)
                 if chosen_ind:
                     industry_name = chosen_ind.get("name", "")
@@ -115,7 +123,15 @@ class LixingerAdapter:
                             )
                             # Pick up to 8 closest by market cap
                             target_mc = (fund_rows[-1].get("mc") if fund_rows else None) or 0
-                            peer_funds.sort(key=lambda r: abs((r.get("mc") or 0) - target_mc))
+                            from equity_valuation_risk.common.numerics import finite_float as _ff_mc
+
+                            peer_funds.sort(
+                                key=lambda r: (
+                                    abs(_ff_mc(r.get("mc")) - target_mc)  # type: ignore[operator]
+                                    if _ff_mc(r.get("mc")) is not None
+                                    else float("inf")
+                                )
+                            )
                             peers_raw = peer_funds[:8]
             except Exception:
                 pass

@@ -31,6 +31,7 @@ from equity_valuation_risk.core.observations import (
     parse_optional_float,
 )
 
+from equity_valuation_risk.common.numerics import safe_float, parse_update_flag, safe_int
 from .cache import RateLimiter, TTLCache
 from .lixinger_provider import next_trading_day_open
 from .protocol import (
@@ -162,7 +163,7 @@ def _pick_pit_revision(
         # Prefer latest update_flag (1 = restated/updated > 0 = original), then latest ann_date
         candidates.sort(
             key=lambda r: (
-                int(str(r.get("update_flag") or "0").strip() or "0"),
+                parse_update_flag(r.get("update_flag"), default=0),
                 _fmt_ymd_iso(r.get("ann_date") or r.get("f_ann_date")),
             )
         )
@@ -239,27 +240,44 @@ class TushareProvider:
         if cached is not None:
             return cached
 
-        self.rate_limiter.wait()
-        body: dict[str, Any] = {
-            "api_name": api_name,
-            "token": self.token,
-            "params": clean_params,
-        }
-        if fields:
-            body["fields"] = fields
-        resp = self._http_post(body)
-        if not isinstance(resp, dict):
-            raise TushareAPIError(api_name, -1, f"Unexpected response type: {type(resp).__name__}")
-        code = resp.get("code")
-        if code not in (0, "0", None):
-            raise TushareAPIError(api_name, code, str(resp.get("msg") or "unknown error"))
+        all_rows: list[dict[str, Any]] = []
+        page_offset = safe_int(clean_params.get("offset"), 0) if "offset" in clean_params else 0
+        caller_explicit_paging = "offset" in clean_params or "limit" in clean_params
+        truncated = False
+        max_pages = 20
+        for page_idx in range(max_pages):
+            self.rate_limiter.wait()
+            req_params = dict(clean_params)
+            if page_idx > 0:
+                req_params["offset"] = page_offset
+            body: dict[str, Any] = {
+                "api_name": api_name,
+                "token": self.token,
+                "params": req_params,
+            }
+            if fields:
+                body["fields"] = fields
+            resp = self._http_post(body)
+            if not isinstance(resp, dict):
+                raise TushareAPIError(api_name, -1, f"Unexpected response type: {type(resp).__name__}")
+            code = resp.get("code")
+            if code not in (0, "0", None):
+                raise TushareAPIError(api_name, code, str(resp.get("msg") or "unknown error"))
 
-        data = resp.get("data") or {}
-        col_names = data.get("fields") or []
-        items = data.get("items") or []
-        rows = [dict(zip(col_names, row, strict=False)) for row in items]
-        self.cache.set(cache_key, rows, ttl_seconds)
-        return rows
+            data = resp.get("data") or {}
+            col_names = data.get("fields") or []
+            items = data.get("items") or []
+            page_rows = [dict(zip(col_names, row, strict=False)) for row in items]
+            all_rows.extend(page_rows)
+            has_more = bool(data.get("has_more"))
+            if not has_more or not items or caller_explicit_paging:
+                break
+            page_offset += len(items)
+            if page_idx == max_pages - 1:
+                truncated = True
+        if not truncated:
+            self.cache.set(cache_key, all_rows, ttl_seconds)
+        return all_rows
 
     def _safe_query(
         self,
@@ -331,6 +349,9 @@ class TushareProvider:
         rows = self.query_table("fina_mainbz", {"ts_code": ts_code, "type": "P"})
         out: list[dict[str, Any]] = []
         for r in rows:
+            ann_iso = _fmt_ymd_iso(r.get("ann_date"))
+            if ann_iso and not is_pit_available(ann_iso, str(as_of)[:10]):
+                continue
             end_iso = _fmt_ymd_iso(r.get("end_date"))
             if end_iso and end_iso > str(as_of)[:10]:
                 continue
@@ -682,7 +703,15 @@ class TushareProvider:
         pledge_rows = [
             r
             for r in pledge_rows
-            if (end_d := _fmt_ymd_iso(r.get("end_date"))) and end_d <= cutoff
+            if (
+                (ann_d := _fmt_ymd_iso(r.get("ann_date")))
+                and is_pit_available(ann_d, cutoff)
+            )
+            or (
+                not _fmt_ymd_iso(r.get("ann_date"))
+                and (end_d := _fmt_ymd_iso(r.get("end_date")))
+                and is_pit_available(end_d, cutoff)
+            )
         ]
         pledge_rows.sort(key=lambda r: _fmt_ymd_iso(r.get("end_date")))
         pledge_ratio = 0.0
@@ -708,7 +737,7 @@ class TushareProvider:
         if "share_float" not in missing_endpoints[pre_missing_len:]:
             lockup_data_verified = True
             days_to_next_unlock = 999
-            mcap_now = float((market_data or {}).get("market_cap") or 0.0)
+            mcap_now = safe_float((market_data or {}).get("market_cap"), 0.0)
             for r in sf_rows:
                 ann_d = _fmt_ymd_iso(r.get("ann_date"))
                 if ann_d and ann_d > cutoff:
@@ -724,7 +753,7 @@ class TushareProvider:
                     # Tushare share_float.float_ratio is in % (e.g. 5.2 means 5.2%) or decimal (<1);
                     # if float_share & shares_outstanding exist, derive exact pct directly
                     flt_sh, _ = parse_optional_float(r.get("float_share"))
-                    tot_sh = float((market_data or {}).get("shares_outstanding") or 0.0)
+                    tot_sh = safe_float((market_data or {}).get("shares_outstanding"), 0.0)
                     if flt_sh is not None and flt_sh > 0 and tot_sh > 0:
                         pct = (flt_sh / tot_sh) * 100.0
                     else:
@@ -763,7 +792,7 @@ class TushareProvider:
                 if chg_r is not None and chg_r > 0:
                     major_holder_reduction_pct += chg_r
             major_holder_reduction_pct = round(major_holder_reduction_pct, 4)
-            mcap_now = float((market_data or {}).get("market_cap") or 0.0)
+            mcap_now = safe_float((market_data or {}).get("market_cap"), 0.0)
             if major_holder_reduction_pct > 0 and mcap_now > 0 and adv_20d > 0:
                 reduction_pressure_days = round((mcap_now * (major_holder_reduction_pct / 100.0)) / adv_20d, 2)
             else:

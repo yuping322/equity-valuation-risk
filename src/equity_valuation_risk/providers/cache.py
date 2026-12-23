@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+
+from equity_valuation_risk.common.numerics import strict_json_dumps
 import sqlite3
 import threading
 import time
@@ -41,6 +43,7 @@ class TTLCache:
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn.execute("PRAGMA busy_timeout = 5000")
         if self.db_path != ":memory:":
             self.conn.execute("PRAGMA journal_mode=WAL;")
             self.conn.execute("PRAGMA synchronous=NORMAL;")
@@ -99,7 +102,7 @@ class TTLCache:
                 ON CONFLICT(cache_key)
                 DO UPDATE SET payload_json = excluded.payload_json, expires_at = excluded.expires_at
                 """,
-                (key, json.dumps(value, ensure_ascii=False, default=str), expires_at),
+                (key, strict_json_dumps(value, ensure_ascii=False, default=str), expires_at),
             )
             self.conn.commit()
 

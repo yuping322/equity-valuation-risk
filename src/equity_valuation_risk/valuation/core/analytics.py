@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from equity_valuation_risk.common.numerics import safe_float, safe_int
 
 
 def _eval_dcf_per_share(
@@ -31,23 +32,27 @@ def _eval_dcf_per_share(
         return None
 
     assump = copy.deepcopy(base_assumptions)
-    years = int(assump.get("projection_years", 5) or 5)
+    years = (safe_int(assump.get("projection_years", 5), 5) or 5)
 
     if override_growth is not None:
         assump["revenue_growth"] = [override_growth] * years
     elif override_growth_shift is not None:
-        base_g = assump.get("revenue_growth", 0.05)
+        base_g = assump.get("revenue_growth")
+        if base_g is None:
+            base_g = 0.05
         if isinstance(base_g, list):
-            assump["revenue_growth"] = [float(x) + override_growth_shift for x in base_g]
+            assump["revenue_growth"] = [(float(x) if x is not None else 0.05) + override_growth_shift for x in base_g]
         else:
             assump["revenue_growth"] = [float(base_g) + override_growth_shift] * years
 
     if override_margin_shift is not None:
-        base_m = assump.get("ebit_margin", 0.15)
+        base_m = assump.get("ebit_margin")
+        if base_m is None:
+            base_m = 0.15
         if isinstance(base_m, list):
-            assump["ebit_margin"] = [max(0.005, float(x) + override_margin_shift) for x in base_m]
+            assump["ebit_margin"] = [(float(x) if x is not None else 0.15) + override_margin_shift for x in base_m]
         else:
-            assump["ebit_margin"] = [max(0.005, float(base_m) + override_margin_shift)] * years
+            assump["ebit_margin"] = [float(base_m) + override_margin_shift] * years
 
     if override_wacc is not None:
         assump["wacc"] = override_wacc
@@ -205,11 +210,15 @@ def calc_reverse_dcf(
 
     cp = float(current_price)
     shares = float(diluted_shares)
+    from equity_valuation_risk.common.numerics import finite_float
+
     base_g_raw = assumptions.get("revenue_growth", 0.05)
     if isinstance(base_g_raw, list) and base_g_raw:
-        base_avg_growth = sum(float(x) for x in base_g_raw) / len(base_g_raw)
+        _valid_g = [g for g in (finite_float(x) for x in base_g_raw) if g is not None]
+        base_avg_growth = (sum(_valid_g) / len(_valid_g)) if _valid_g else 0.05
     else:
-        base_avg_growth = float(base_g_raw) if base_g_raw is not None else 0.05
+        _g_scalar = finite_float(base_g_raw)
+        base_avg_growth = _g_scalar if _g_scalar is not None else 0.05
 
     base_wacc = dcf_res.get("wacc") if dcf_res.get("wacc") is not None else assumptions.get("wacc")
     raw_tg = dcf_res.get("terminal_growth")
@@ -438,11 +447,11 @@ def calc_historical_valuation_anchor(
     ebitda = model_financials.get("ebitda")
     raw_bs = data.get("balance_sheet") or {}
     book_value = raw_bs.get("book_value") or raw_bs.get("shareholders_equity") or model_balance_sheet.get("book_value")
-    cash = float(model_balance_sheet.get("cash") or 0.0)
-    debt = float(model_balance_sheet.get("debt") or 0.0)
-    preferred = float(model_balance_sheet.get("preferred") or 0.0)
-    minority = float(model_balance_sheet.get("minority_interest") or 0.0)
-    non_op = float(model_balance_sheet.get("non_operating_assets") or 0.0)
+    cash = safe_float(model_balance_sheet.get("cash"), 0.0)
+    debt = safe_float(model_balance_sheet.get("debt"), 0.0)
+    preferred = safe_float(model_balance_sheet.get("preferred"), 0.0)
+    minority = safe_float(model_balance_sheet.get("minority_interest"), 0.0)
+    non_op = safe_float(model_balance_sheet.get("non_operating_assets"), 0.0)
     net_debt = debt - cash
 
     anchors: Dict[str, Any] = {}
@@ -464,8 +473,11 @@ def calc_historical_valuation_anchor(
             "implied_price_p75": None,
             "implied_price_p90": None,
         }
-        if stats.get("percentile") is not None:
-            percentiles.append(float(stats["percentile"]))
+        from equity_valuation_risk.common.numerics import finite_float as _ff
+
+        _pct_val = _ff(stats.get("percentile"))
+        if _pct_val is not None:
+            percentiles.append(_pct_val)
 
         if not diluted_shares or float(diluted_shares) <= 0:
             return entry

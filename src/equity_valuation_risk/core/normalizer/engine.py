@@ -388,13 +388,13 @@ def _select_normalization_windows(
                 f"from {len(interim_periods)} interim YTD period(s) to prevent YTD/FY mixing."
             )
     elif unknown_periods and not interim_periods:
-        flow_window = periods[-5:]
+        flow_window = ordered_periods[-5:]
         window_warnings.append(
-            "Unrecognized period labels; fell back to raw period window for normalization."
+            "Unrecognized period labels; fell back to chronological period window for normalization."
         )
     else:
         # Only interim YTD periods exist and zero FY periods exist: never average Q1/H1/Q3 together
-        flow_window = [periods[-1]]
+        flow_window = [ordered_periods[-1]]
         blocked_metrics.extend(["annualized_clean_nopat", "annualized_clean_fcf"])
         msg = (
             f"No complete FY periods available (only {len(interim_periods)} interim YTD period(s)); "
@@ -508,8 +508,9 @@ def normalize_ledger(
     # ------------------------------------------------------------------
     raw_cash = max(0.0, latest.monetary_funds)
     cash_equiv = max(0.0, latest.cash_and_equivalents_end)
-    if len(periods) >= 2:
-        avg_monetary_funds = (max(0.0, periods[-2].monetary_funds) + raw_cash) / 2.0
+    _chron_periods = sorted(periods, key=lambda p: _infer_period_end_and_basis(p.report_period)[0] or "")
+    if len(_chron_periods) >= 2:
+        avg_monetary_funds = (max(0.0, _chron_periods[-2].monetary_funds) + raw_cash) / 2.0
     else:
         avg_monetary_funds = raw_cash
     latest_rp = str(latest.report_period or "")
@@ -831,7 +832,7 @@ def normalize_ledger(
         if f_pe:
             matched_idx: int | None = None
             for i, w_pe in enumerate(win_period_ends):
-                if w_pe and (w_pe == f_pe or w_pe[:4] == f_pe[:4]):
+                if w_pe and w_pe == f_pe:
                     matched_idx = i
                     break
             if matched_idx is None:

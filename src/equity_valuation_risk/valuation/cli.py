@@ -12,13 +12,13 @@ Commands:
 from __future__ import annotations
 
 import argparse
-import json
 from pathlib import Path
 
 from equity_valuation_risk.valuation.adapters.data_builder import DataBuilder
 from equity_valuation_risk.valuation.core.engine import load_input, run_valuation
 from equity_valuation_risk.valuation.reporting.batch_runner import load_batch_targets, run_batch
 from equity_valuation_risk.valuation.reporting.snapshot import diff_snapshots
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 
 def cmd_fetch(args: argparse.Namespace) -> None:
@@ -26,7 +26,7 @@ def cmd_fetch(args: argparse.Namespace) -> None:
     payload = builder.fetch_and_build(args.symbol, market=args.market, lookback_years=args.years, auto_peers=not args.no_auto_peers)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_json(out_path, payload)
     print(f"Wrote valuation input JSON: {out_path}")
     print(f"Company: {payload['meta']['company']} | Basis: {payload['basis']} | Price: {payload['market']['current_price']}")
 
@@ -99,7 +99,7 @@ def cmd_diff(args: argparse.Namespace) -> None:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(md, encoding="utf-8")
-        out_p.with_suffix(".json").write_text(json.dumps(diff_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        atomic_write_json(out_p.with_suffix(".json"), diff_obj)
         print(f"Saved diff to {out_p}")
 
 

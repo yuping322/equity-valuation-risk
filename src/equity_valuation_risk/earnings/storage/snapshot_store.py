@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import json
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -43,7 +42,7 @@ class SnapshotStore:
         out_path = self.base_dir / f"signals_{trade_date.isoformat()}.json"
         payload = {
             "trade_date": trade_date.isoformat(),
-            "generated_at": datetime.now().isoformat(),
+            "generated_at": datetime.now(timezone.utc).isoformat(),
             "mode": mode,
             "count": len(candidates),
             "vetoed_count": len(vetoed or []),
@@ -87,5 +86,6 @@ class SnapshotStore:
                 for b in (below_threshold or [])
             ],
         }
-        out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        from equity_valuation_risk.common.numerics import atomic_write_json
+        atomic_write_json(out_path, payload, ensure_ascii=False, indent=2)
         return out_path

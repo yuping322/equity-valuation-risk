@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from .cache import RateLimiter, TTLCache
+from equity_valuation_risk.common.numerics import safe_float
 
 _FETCH_ERROR = object()
 
@@ -112,8 +113,8 @@ class AkShareAdapter:
             kv = dict(zip(df.iloc[:, 0].astype(str), df.iloc[:, 1], strict=False))
             total = 0.0
             for lvl in range(1, 6):
-                p = float(kv.get(f"buy_{lvl}", 0) or 0)
-                v = float(kv.get(f"buy_{lvl}_vol", 0) or 0) * 100.0
+                p = safe_float(kv.get(f"buy_{lvl}", 0), 0)
+                v = safe_float(kv.get(f"buy_{lvl}_vol", 0), 0) * 100.0
                 total += p * v
             return total if total > 0 else None
 

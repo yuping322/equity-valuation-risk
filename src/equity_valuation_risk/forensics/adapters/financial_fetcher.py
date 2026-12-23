@@ -22,9 +22,12 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from equity_valuation_risk.common.numerics import first_finite, safe_float
+
 import requests
 
 from equity_valuation_risk.common.lixinger_client import resolve_lixinger_token
+from equity_valuation_risk.common.numerics import atomic_write_json
 from equity_valuation_risk.forensics.engine.scoring import (
     classify_financial_subtype,
     classify_sector_profile,
@@ -247,9 +250,9 @@ class ForensicsFinancialFetcher:
                     "date": dt,
                     "revenue": _t(ps, "oi"),
                     "cost_of_revenue": _t(ps, "oc"),
-                    "net_income": _t(ps, "npatoshopc") or _t(ps, "np"),
-                    "interest_expense": _t(ps, "ieife") or _t(ps, "fe_ie"),
-                    "interest_income": _t(ps, "iiife") or _t(ps, "fe_ii"),
+                    "net_income": first_finite(_t(ps, "npatoshopc"), _t(ps, "np")),
+                    "interest_expense": first_finite(_t(ps, "ieife"), _t(ps, "fe_ie")),
+                    "interest_income": first_finite(_t(ps, "iiife"), _t(ps, "fe_ii")),
                     "cash": _t(bs, "c_and_ce"),
                     "short_loan": _t(bs, "st_b"),
                     "noncurrent_liab_1year": _t(bs, "ncl_w1y"),
@@ -257,7 +260,7 @@ class ForensicsFinancialFetcher:
                     "bonds_payable": _t(bs, "bp"),
                     "total_assets": _t(bs, "ta"),
                     "total_liabilities": _t(bs, "tl"),
-                    "total_parent_equity": _t(bs, "teatoshopc") or _t(bs, "te"),
+                    "total_parent_equity": first_finite(_t(bs, "teatoshopc"), _t(bs, "te")),
                     "receivables": _t(bs, "ar"),
                     "other_receivables": _t(bs, "o_r"),
                     "inventory": _t(bs, "inv"),
@@ -406,9 +409,9 @@ class ForensicsFinancialFetcher:
 
             row_out: Dict[str, Any] = {
                 "date": dt,
-                "revenue": _g("TOTAL_OPERATE_INCOME") or _g("OPERATE_INCOME"),
-                "revenue_yoy": _g("TOTAL_OPERATE_INCOME_YOY") or _g("OPERATE_INCOME_YOY"),
-                "cost_of_revenue": _g("OPERATE_COST") or _g("TOTAL_OPERATE_COST") or _g("OPERATE_EXPENSE"),
+                "revenue": first_finite(_g("TOTAL_OPERATE_INCOME"), _g("OPERATE_INCOME")),
+                "revenue_yoy": first_finite(_g("TOTAL_OPERATE_INCOME_YOY"), _g("OPERATE_INCOME_YOY")),
+                "cost_of_revenue": first_finite(_g("OPERATE_COST"), _g("TOTAL_OPERATE_COST"), _g("OPERATE_EXPENSE")),
                 "net_income": _g("PARENT_NETPROFIT") if _g("PARENT_NETPROFIT") is not None else _g("NETPROFIT"),
                 "interest_expense": _g("FE_INTEREST_EXPENSE"),
                 "interest_income": _g("FE_INTEREST_INCOME"),
@@ -543,7 +546,7 @@ class ForensicsFinancialFetcher:
                 if self._needs_financial_enrichment(cached, fin_sub):
                     try:
                         if self._enrich_financial_bundle(cached, fin_sub):
-                            cache_file.write_text(json.dumps(cached, ensure_ascii=False, indent=2), encoding="utf-8")
+                            atomic_write_json(cache_file, cached)
                     except Exception:
                         pass
             cached["from_cache"] = True
@@ -576,7 +579,7 @@ class ForensicsFinancialFetcher:
         bundle["from_cache"] = False
 
         if cache_file and bundle.get("fs_rows"):
-            cache_file.write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_json(cache_file, bundle)
         return bundle
 
 
@@ -590,6 +593,17 @@ def _compute_ltm(rows: List[Dict[str, Any]], field: str) -> Optional[float]:
         return float(latest[field])
     year = int(ld[:4])
     mmdd = ld[5:10]
+    # Detect non-Dec-31 annual series (e.g. Apple Sep FYE, Nike May FYE): consecutive ~365d spacing
+    if len(valid) >= 2:
+        from datetime import date as _dt_date
+        try:
+            d_cur = _dt_date.fromisoformat(ld)
+            d_prev = _dt_date.fromisoformat(str(valid[-2]["date"])[:10])
+            gap_days = (d_cur - d_prev).days
+            if 345 <= gap_days <= 385:
+                return float(latest[field])
+        except ValueError:
+            pass
     prev_annual = next((r for r in reversed(valid) if str(r["date"])[:10] == f"{year - 1}-12-31"), None)
     prior_same = next((r for r in reversed(valid) if str(r["date"])[:10] == f"{year - 1}-{mmdd}"), None)
     if prev_annual is not None and prior_same is not None:
@@ -968,7 +982,7 @@ def merge_risk_monitor_signals(
             fv = _to_float(v)
             if fv is not None:
                 if target_k == "st_delist_risk_score":
-                    sig[target_k] = max(float(sig.get(target_k) or 0.0), fv)
+                    sig[target_k] = max(safe_float(sig.get(target_k), 0.0), fv)
                 else:
                     sig[target_k] = fv
                 break

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from equity_valuation_risk.core.ledger import AccountingArchetype
+from equity_valuation_risk.common.numerics import safe_float
 
 
 @dataclass(frozen=True)
@@ -423,15 +424,15 @@ def run_scenario_forecast(
                 )
             )
 
-        elim = float(spec.intersegment_elimination_by_year.get(yr, 0.0))
-        unalloc = float(spec.unallocated_revenue_by_year.get(yr, 0.0))
+        elim = safe_float(spec.intersegment_elimination_by_year.get(yr), 0.0)
+        unalloc = safe_float(spec.unallocated_revenue_by_year.get(yr), 0.0)
         consol_rev = seg_rev_sum - elim + unalloc
         gp_ratio = (seg_gp_sum / seg_rev_sum) if seg_rev_sum > 0.0 else 0.0
         # Apply segment gross profit plus unallocated contribution conservatively at blended GM
         consol_gp = seg_gp_sum + (unalloc - elim) * gp_ratio
         consol_gm = (consol_gp / consol_rev) if consol_rev > 0.0 else None
 
-        opex_ratio = float(spec.opex_ratio_by_year.get(yr, 0.0))
+        opex_ratio = safe_float(spec.opex_ratio_by_year.get(yr), 0.0)
         opex = consol_rev * opex_ratio
         op = consol_gp - opex
         op_margin = (op / consol_rev) if consol_rev > 0.0 else None

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import strip_exchange_suffix
+
 import math
 from typing import Any
 from urllib.parse import urlparse
@@ -211,7 +213,7 @@ def _default_disclosure_urls(symbol: str, ledger: Any) -> list[str]:
     deduped = _dedupe_urls(urls)
     if deduped:
         return deduped
-    code = symbol.split(".")[0].strip() if symbol else ""
+    code = strip_exchange_suffix(symbol) if symbol else ""
     if code:
         return [f"https://www.cninfo.com.cn/new/fulltextSearch?notautosubmit=&keyWord={code}"]
     return []

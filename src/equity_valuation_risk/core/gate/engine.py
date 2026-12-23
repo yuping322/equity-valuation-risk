@@ -244,8 +244,11 @@ def _apply_qualitative_facts(
             or fact_type
         ).strip()
         severity = str(fact.get("severity") or fact.get("severity_level") or "").strip().lower()
+        from equity_valuation_risk.common.numerics import finite_int
+
         raw_corr = fact.get("corroborated_count")
-        corroborated_count = 1 if raw_corr is None else int(raw_corr)
+        parsed_corr = finite_int(raw_corr)
+        corroborated_count = 1 if parsed_corr is None else max(0, parsed_corr)
         severe = _is_severe_fact(fact, fact_type, summary)
 
         if source_tier == "official_filing":
@@ -324,6 +327,18 @@ def evaluate_gate(
 
     outcomes = run_all_quant_rules(ledger, periods, decision_at=effective_decision_at)
     quant_only_gate = _build_quant_gate(outcomes)
+    if not periods and quant_only_gate.action == GateAction.PASS:
+        quant_only_gate = GateResult(
+            action=GateAction.WATCH,
+            max_weight_cap=min(quant_only_gate.max_weight_cap, 0.05),
+            fragility_score=quant_only_gate.fragility_score,
+            band=quant_only_gate.band,
+            veto_reasons=list(quant_only_gate.veto_reasons),
+            warnings=list(quant_only_gate.warnings)
+            + ["DATA_MISSING: 无可用 PIT 财报期（pit_periods 为空），禁止默认 PASS，降级为 WATCH。"],
+            triggered_rules=list(quant_only_gate.triggered_rules) + ["DATA_MISSING_PIT_PERIODS"],
+            combo_triggers=list(quant_only_gate.combo_triggers),
+        )
     if ledger.archetype == AccountingArchetype.FINANCIAL and quant_only_gate.action == GateAction.PASS:
         quant_only_gate = GateResult(
             action=quant_only_gate.action,

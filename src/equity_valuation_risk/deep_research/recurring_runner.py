@@ -8,6 +8,8 @@ Markdown change report ready for scheduled delivery.
 """
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import strip_exchange_suffix, atomic_write_json, safe_float
+
 import argparse
 import concurrent.futures
 import copy
@@ -139,8 +141,8 @@ def _thesis_matches_ledger(record: ThesisRecord, ledger: dict[str, Any]) -> bool
     if led_iid and rec_iid == led_iid:
         return True
     led_sym = _normalize_key(ledger.get("symbol") or "")
-    led_bare = led_sym.split(".")[0] if led_sym else ""
-    rec_bare = rec_iid.split(":")[-1].split(".")[0]
+    led_bare = strip_exchange_suffix(led_sym) if led_sym else ""
+    rec_bare = strip_exchange_suffix(rec_iid.split(":")[-1])
     return bool(led_bare and rec_bare and led_bare == rec_bare)
 
 
@@ -191,7 +193,7 @@ def _evaluate_thesis_monitoring(
     obs_by_id: dict[str, list[IndicatorObservation]] = {}
     for ind in record.indicators:
         ind_obs: list[IndicatorObservation] = []
-        prev_p: dict[str, Any] | None = None
+        seen_by_year_basis: dict[tuple[int, str], dict[str, Any]] = {}
         for p in periods:
             rp = str(p.get("report_period") or "")
             pt_raw = str(p.get("period_type") or "").strip().upper()
@@ -205,7 +207,9 @@ def _evaluate_thesis_monitoring(
                 p_basis = pt_raw or "Q"
             if ind.period_basis.upper() == "FY" and p_basis != "FY":
                 continue
-            val = _extract_period_metric(p, prev_p, ind.metric)
+            yr = int(rp[:4]) if len(rp) >= 4 and rp[:4].isdigit() else None
+            prev_yoy = seen_by_year_basis.get((yr - 1, p_basis)) if yr is not None else None
+            val = _extract_period_metric(p, prev_yoy, ind.metric)
             ind_obs.append(
                 IndicatorObservation(
                     period_end=rp,
@@ -214,7 +218,8 @@ def _evaluate_thesis_monitoring(
                     status="REPORTED" if val is not None else "MISSING",
                 )
             )
-            prev_p = p
+            if yr is not None:
+                seen_by_year_basis[(yr, p_basis)] = p
         obs_by_id[ind.indicator_id] = ind_obs
 
     res = review_thesis_state(
@@ -264,7 +269,7 @@ def _load_valuation_targets(valuation_files: Sequence[str | Path]) -> dict[str, 
                 if val_as_of:
                     entry["valuation_as_of"] = val_as_of
                 targets[sym] = entry
-                bare = sym.split(".")[0]
+                bare = strip_exchange_suffix(sym)
                 if bare not in targets:
                     targets[bare] = entry
     return targets
@@ -343,7 +348,7 @@ def fetch_cn_latest_interims_batch(
     code_to_symbol: dict[str, str] = {}
     shares_map: dict[str, float] = {}
     for sym, led in cn_ledgers.items():
-        code = sym.split(".")[0]
+        code = strip_exchange_suffix(sym)
         if code.isdigit() and len(code) == 6:
             code_to_symbol[code] = sym
             md = led.get("market_data") or {}
@@ -388,7 +393,7 @@ def fetch_cn_latest_interims_batch(
 def _to_yahoo_symbol(symbol: str, market: str) -> str:
     s = symbol.strip().upper()
     if market == "CN":
-        code = s.split(".")[0]
+        code = strip_exchange_suffix(s)
         if s.endswith(".BJ"):
             suffix = "BJ"
         elif s.endswith(".SH") or code.startswith("6"):
@@ -471,9 +476,9 @@ def fetch_cn_live_prices_batch(
                     if norm in px_by_ts:
                         out[norm] = px_by_ts[norm]
                     else:
-                        bare = norm.split(".")[0]
+                        bare = strip_exchange_suffix(norm)
                         for k, v in px_by_ts.items():
-                            if k.split(".")[0] == bare:
+                            if strip_exchange_suffix(k) == bare:
                                 out[norm] = v
                                 break
         except Exception:
@@ -484,7 +489,7 @@ def fetch_cn_live_prices_batch(
         secids: list[str] = []
         secid_to_sym: dict[str, str] = {}
         for sym in missing:
-            bare = sym.split(".")[0]
+            bare = strip_exchange_suffix(sym)
             if not (bare.isdigit() and len(bare) == 6):
                 continue
             mkt_prefix = "1" if (sym.endswith(".SH") or bare.startswith("6")) else "0"
@@ -948,7 +953,7 @@ def run_recurring_snapshot(
             fqe_res = evaluate_fqe(facts)
             vp = fqe_res.get("verdict") or {}
             grade = (vp.get("verdict") or {}).get("grade")
-            score = round(float((vp.get("scores") or {}).get("overall") or 0.0), 3)
+            score = round(safe_float((vp.get("scores") or {}).get("overall"), 0.0), 3)
             ks_res = aggregate_kill_switch(fqe_verdict=vp)
             action = ks_res.get("action")
             rfs = [
@@ -966,7 +971,7 @@ def run_recurring_snapshot(
             grade_counts[grade] += 1
 
         md = working.get("market_data") or {}
-        vt = val_targets.get(sym) or val_targets.get(sym.split(".")[0]) or {}
+        vt = val_targets.get(sym) or val_targets.get(strip_exchange_suffix(sym)) or {}
         target_px = _finite_float(vt.get("target_price"))
         if target_px is None:
             target_px = _finite_float(md.get("target_price"))
@@ -1037,7 +1042,7 @@ def run_recurring_snapshot(
             "thesis_triggers": thesis_eval["thesis_triggers"] if thesis_eval else [],
         }
         records.append(rec)
-        if sym in watchlist_set or sym.split(".")[0] in watchlist_set:
+        if sym in watchlist_set or strip_exchange_suffix(sym) in watchlist_set:
             watchlist_rows.append(rec)
 
     prev_as_of, prev_records = _find_previous_snapshot(snap_path, eff_as_of)
@@ -1090,8 +1095,7 @@ def run_recurring_snapshot(
     snap_file = snap_path / f"snapshot_{eff_as_of}.json"
     latest_file = snap_path / "latest_snapshot.json"
     diff_file = snap_path / f"diff_{eff_as_of}.md"
-    with open(snap_file, "w", encoding="utf-8") as f:
-        json.dump(snapshot_payload, f, ensure_ascii=False, indent=2, allow_nan=False)
+    atomic_write_json(snap_file, snapshot_payload)
     should_update_latest = True
     if latest_file.exists():
         try:
@@ -1103,8 +1107,7 @@ def run_recurring_snapshot(
         except Exception:
             should_update_latest = True
     if should_update_latest:
-        with open(latest_file, "w", encoding="utf-8") as f:
-            json.dump(snapshot_payload, f, ensure_ascii=False, indent=2, allow_nan=False)
+        atomic_write_json(latest_file, snapshot_payload)
     with open(diff_file, "w", encoding="utf-8") as f:
         f.write(diff_md)
 

@@ -107,21 +107,17 @@ def get_pit_name(name_map: dict[str, list[tuple[str, str, str]]], ts_code: str, 
     if recs:
         recs_sorted = sorted(recs, key=lambda x: x[0])
         if dt < recs_sorted[0][0]:
-            return recs_sorted[0][2]
+            return ""
         if recs_sorted[-1][1] >= dt:
             return recs_sorted[-1][2]
     return ""
 
 
 def pick_as_first_reported(df: pd.DataFrame, dt_col: str, cutoff_day: str) -> pd.DataFrame:
-    """Strictly select records announced on or before cutoff_day, preferring update_flag=='0' (original filing)."""
-    sub = df[df[dt_col].notna() & (df[dt_col].astype(str) <= cutoff_day)].copy()
-    if len(sub) == 0:
-        return sub
-    sub["_uf_rank"] = np.where(sub["update_flag"].astype(str) == "0", 0, 1)
-    # Prefer original filing (0), then earliest announcement date
-    sub = sub.sort_values(["ts_code", "_uf_rank", dt_col]).drop_duplicates(subset=["ts_code"], keep="first")
-    return sub.drop(columns=["_uf_rank"])
+    """Delegate strictly to pit_engine.pick_as_first_reported (single source of truth)."""
+    from tools.pit_validation.pit_engine import pick_as_first_reported as _canonical_pick
+
+    return _canonical_pick(df, dt_col, cutoff_day)
 
 
 def build_panel() -> tuple[pd.DataFrame, pd.DataFrame]:
@@ -179,7 +175,8 @@ def build_panel() -> tuple[pd.DataFrame, pd.DataFrame]:
         inc_dt_col = "ann_date" if (len(inc_raw) > 0 and "ann_date" in inc_raw.columns) else "f_ann_date"
         inc_cur = pick_as_first_reported(inc_raw, inc_dt_col, t0_day)
         if len(inc_cur) > 0 and "f_ann_date" in inc_cur.columns:
-            inc_cur = inc_cur[inc_cur["f_ann_date"].isna() | (inc_cur["f_ann_date"].astype(str) <= t0_day)]
+            _f_norm = inc_cur["f_ann_date"].astype(str).str.strip().str.replace("-", "", regex=False).str.slice(0, 8)
+            inc_cur = inc_cur[inc_cur["f_ann_date"].isna() | ((_f_norm.str.len() == 8) & (_f_norm <= t0_day))]
         fi_prev = pick_as_first_reported(fi_by_p.get(prev_p, pd.DataFrame()), "ann_date", t0_day)
 
         m = db.merge(
@@ -248,15 +245,10 @@ def build_panel() -> tuple[pd.DataFrame, pd.DataFrame]:
         )
         l1["kcf_yoy_pct"] = pd.Series(calc_yoy).combine_first(l1["dt_netprofit_yoy"]).values
 
-        # Exact frozen L3 classification
-        conds = [
-            ~l1["is_l2"],
-            l1["kcf_to_ni_pct"].notna() & (l1["kcf_to_ni_pct"] < 70.0),
-            l1["kcf_yoy_pct"].notna() & (l1["kcf_yoy_pct"] < -10.0),
-            l1["kcf_to_ni_pct"].notna() & (l1["kcf_to_ni_pct"] >= 80.0) & (l1["kcf_yoy_pct"].isna() | (l1["kcf_yoy_pct"] >= 0.0)),
-        ]
-        choices = ["L1_ONLY", "WATCH", "HOLD", "BUY-High"]
-        l1["pit_rating"] = np.select(conds, choices, default="BUY-Medium")
+        # Exact frozen L3 classification (single source of truth in pit_engine)
+        from tools.pit_validation.pit_engine import classify_l3_funnel
+
+        l1 = classify_l3_funnel(l1)
 
         l1["nominal_reb"] = nom_reb
         l1["t0_day"] = t0_day
@@ -271,7 +263,7 @@ def build_panel() -> tuple[pd.DataFrame, pd.DataFrame]:
             "st_excluded": n_st_excl,
             "l1_count": len(l1), "l1_future_delisted": int(l1["will_delist_later"].sum()),
             "l2_count": int(l1["is_l2"].sum()), "l2_future_delisted": int((l1["is_l2"] & l1["will_delist_later"]).sum()),
-            "orig_filing_pct": round(float((l1["update_flag"].astype(str) == "0").mean() * 100.0), 1),
+            "orig_filing_pct": round(float((pd.to_numeric(l1["update_flag"], errors="coerce") == 0).mean() * 100.0), 1),
         })
 
     panel = pd.concat(panel_rows, ignore_index=True)
@@ -341,7 +333,7 @@ def fetch_daily_prices_and_limits(panel: pd.DataFrame):
                         m = d1.copy()
                         m["adj_factor"] = 1.0
                     m = m.sort_values("trade_date")
-                    m["adj_factor"] = m["adj_factor"].ffill().bfill().fillna(1.0)
+                    m["adj_factor"] = m["adj_factor"].ffill().fillna(1.0)
                     # Backward-adjusted (HFQ) total-return prices for exact dividend + split reinvestment!
                     m["open_hfq"] = m["open"] * m["adj_factor"]
                     m["close_hfq"] = m["close"] * m["adj_factor"]

@@ -18,6 +18,7 @@ import statistics
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from equity_valuation_risk.common.numerics import atomic_write_json, strict_json_dumps
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -245,10 +246,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         period_basis=args["period"],
     )
 
-    output_json = json.dumps(result, indent=2, ensure_ascii=False)
+    output_json = strict_json_dumps(result, indent=2, ensure_ascii=False)
 
     if args["output"]:
-        Path(args["output"]).write_text(output_json, encoding="utf-8")
+        atomic_write_json(Path(args["output"]), result)
         print(f"Output written to {args['output']}")
     else:
         print(output_json)

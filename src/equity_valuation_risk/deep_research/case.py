@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from equity_valuation_risk.common.paths import default_research_dir
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 MANIFEST_SCHEMA_VERSION = "research_case_manifest/1.0"
 
@@ -277,10 +278,7 @@ def init_case(
         if as_of_date:
             subject["as_of_date"] = as_of_date
     manifest["updated_at"] = now_iso
-    case.manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write_json(case.manifest_path, manifest)
     return case
 
 
@@ -315,8 +313,5 @@ def record_module_status(
         entry["summary"] = dict(summary)
     modules[module_name] = entry
     manifest["updated_at"] = now_iso
-    case.manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write_json(case.manifest_path, manifest)
     return manifest

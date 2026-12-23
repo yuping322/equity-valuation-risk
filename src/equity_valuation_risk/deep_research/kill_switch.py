@@ -135,7 +135,7 @@ def _extract_evr_gate(
         cap_val = gate_dict.get("max_weight_cap")
         if (
             raw_action == "PASS"
-            and isinstance(cap_val, (int, float))
+            and isinstance(cap_val, (int, float)) and not isinstance(cap_val, bool)
             and not isinstance(cap_val, bool)
             and math.isfinite(float(cap_val))
             and 0.0 < float(cap_val) <= 0.05
@@ -173,9 +173,12 @@ def _extract_forensics_gate(
 
     only_cash_debt = (
         cash_pool_whitelisted
+        and forensics_gate.get("is_blacklisted") is not True
         and bool(combos or vetos)
+        and (raw_action != "VETO" or bool(vetos))
         and all(_is_cash_debt_text(c) for c in combos)
         and all(_is_cash_debt_text(v) for v in vetos)
+        and (not drivers or all(_is_cash_debt_text(d) for d in drivers))
     )
     if only_cash_debt:
         whitelisted.append(
@@ -320,7 +323,10 @@ def _extract_fqe_verdict(
     raw_verdict_obj = fqe_verdict.get("verdict")
     verdict_obj: dict[str, Any] = raw_verdict_obj if isinstance(raw_verdict_obj, dict) else {}
     grade = str(verdict_obj.get("grade") or fqe_verdict.get("grade") or "").strip().upper()
-    if grade == "D":
+    if grade == "F":
+        action = _max_action(action, "VETO")
+        veto_reasons.append("[fqe_verdict] FQE financial quality grade=F")
+    elif grade == "D":
         action = _max_action(action, "REDUCE")
         reduce_reasons.append("[fqe_verdict] FQE financial quality grade=D")
     elif grade == "C":

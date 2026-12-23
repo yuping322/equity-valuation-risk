@@ -17,6 +17,7 @@ import statistics
 from typing import Any
 
 from .scoring import band, clamp
+from equity_valuation_risk.common.numerics import safe_float
 
 # (metric_key, source_dict: 'signals'|'point_scores', higher_is_riskier, weight)
 PEER_METRICS: list[tuple[str, str, bool, float]] = [
@@ -295,7 +296,7 @@ def apply_cross_sectional_peer_normalization(
     group_metric_vals: dict[str, dict[str, list[float]]] = {}
     group_abs_scores: dict[str, list[float]] = {}
     for grp, idxs in final_groups.items():
-        group_abs_scores[grp] = [float(records[i].get("fragility_score", 0.0)) for i in idxs]
+        group_abs_scores[grp] = [safe_float(records[i].get("fragility_score"), 0.0) for i in idxs]
         m_dict: dict[str, list[float]] = {}
         for m_key, m_src, _, _ in PEER_METRICS:
             vals = [v for i in idxs if (v := _extract_val(records[i], m_key, m_src)) is not None]
@@ -307,7 +308,7 @@ def apply_cross_sectional_peer_normalization(
         grp, fallback_used = effective_group[idx]
         idxs = final_groups[grp]
         n_peers = len(idxs)
-        abs_score = float(rec.get("fragility_score", 0.0))
+        abs_score = safe_float(rec.get("fragility_score"), 0.0)
         abs_scores_grp = group_abs_scores[grp]
         peer_frag_pct = _midrank_percentile(abs_score, abs_scores_grp, higher_is_riskier=True)
 
@@ -348,10 +349,13 @@ def apply_cross_sectional_peer_normalization(
         # 2. Never let peer relief rescue extreme insolvency (debt >= 90% + net loss) out of REDUCE
         is_hard_veto = bool(rec.get("is_blacklisted")) or rec.get("gate_action") == "VETO"
         sig_d = rec.get("signals") or {}
+        from equity_valuation_risk.common.numerics import finite_float as _ff
+        _debt_v = _ff(sig_d.get("debt_to_assets_pct"))
+        _ni_v = _ff(sig_d.get("net_income_ltm"))
         is_extreme_debt_loss = (
             prof not in ("FINANCIAL", "AIRLINE_LEASE", "DEFENSE_SEASONAL")
-            and sig_d.get("debt_to_assets_pct") is not None and float(sig_d["debt_to_assets_pct"]) >= 90.0
-            and sig_d.get("net_income_ltm") is not None and float(sig_d["net_income_ltm"]) < 0
+            and _debt_v is not None and _debt_v >= 90.0
+            and _ni_v is not None and _ni_v < 0
         )
         if (is_hard_veto or is_extreme_debt_loss) and peer_delta < 0:
             peer_delta = 0.0

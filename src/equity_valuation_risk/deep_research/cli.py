@@ -17,6 +17,7 @@ from equity_valuation_risk.deep_research.case import init_case
 from equity_valuation_risk.deep_research.cpe import scaffold_cpe, seed_cpe_from_ledgers
 from equity_valuation_risk.deep_research.fqe import run_fqe
 from equity_valuation_risk.deep_research.qa import run_qa
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 
 def _load_json(path: str | Path) -> Any:
@@ -316,29 +317,17 @@ def _cmd_fqe_deep(args: list[str]) -> int:
     if ns.case:
         case = ResearchCase(Path(ns.case))
         case.ensure_base_dirs()
-        case.fq_quarterly_drift_path.write_text(
-            json.dumps(qd, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-        case.fq_qoe_bridge_path.write_text(
-            json.dumps(qoe, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-        case.fq_market_forensics_path.write_text(
-            json.dumps(mf, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-        case.kill_switch_path.write_text(
-            json.dumps(ks, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.fq_quarterly_drift_path, qd)
+        atomic_write_json(case.fq_qoe_bridge_path, qoe)
+        atomic_write_json(case.fq_market_forensics_path, mf)
+        atomic_write_json(case.kill_switch_path, ks)
 
     out = {
         "symbol": ledger.symbol,
         "kill_switch_action": ks.get("action"),
         "quarterly_drift_status": qd.get("status"),
         "market_forensics_action": mf.get("action"),
-        "owner_earnings": qoe.get("owner_earnings"),
+        "owner_earnings": qoe.get("true_owner_earnings") if "true_owner_earnings" in qoe else qoe.get("owner_earnings"),
     }
     print(json.dumps(out, ensure_ascii=False, indent=2, allow_nan=False))
     return 0
@@ -367,7 +356,7 @@ def _cmd_red_team(args: list[str]) -> int:
             return 2
         res = adjudicate_red_team(_load_json(case.red_team_memo_path))
         print(json.dumps(res, ensure_ascii=False, indent=2, allow_nan=False))
-        return 0 if res.get("can_award_buy") else 2
+        return 0 if (res.get("gate_passed") or res.get("can_award_buy")) else 2
 
     path = scaffold_red_team_memo(
         case.root,
@@ -560,10 +549,7 @@ def _cmd_deep(args: list[str]) -> int:
     integrated_dir = case_root / "integrated"
     integrated_dir.mkdir(parents=True, exist_ok=True)
     # Persist fetched ledger in case root for repeatable `evr thesis review`
-    (case_root / "ledger.json").write_text(
-        json.dumps(ledger_data, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write_json(case_root / "ledger.json", ledger_data)
 
     snap_dict: dict[str, Any] | None = None
     one_page_path = integrated_dir / "one_page_summary.md"

@@ -18,6 +18,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
+from equity_valuation_risk.common.numerics import atomic_write_json, safe_int, sanitize_json_value
 
 _CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
 
@@ -531,7 +532,7 @@ def run_additional_qc(
     is_financial: bool = False,
 ) -> None:
     peers = raw_comps.get("peers", []) if isinstance(raw_comps, dict) else []
-    min_peer_th = int(raw_comps.get("min_peer_threshold", 5)) if isinstance(raw_comps, dict) else 5
+    min_peer_th = safe_int(raw_comps.get("min_peer_threshold"), 5) if isinstance(raw_comps, dict) else 5
     if isinstance(peers, list) and peers and len(peers) < min_peer_th:
         issues.add_warning(f"Peer set has fewer than {min_peer_th} names; explain comparability limits.")
 
@@ -620,7 +621,7 @@ def build_projections(
     assumptions: Dict[str, Any],
     issues: Issues,
 ) -> Dict[str, List[float]]:
-    projection_years = int(assumptions.get("projection_years", 5))
+    projection_years = safe_int(assumptions.get("projection_years"), 5)
     revenue_base = safe_float(financials.get("revenue"))
     if revenue_base <= 0:
         issues.add_warning("Revenue is missing or non-positive; defaulting revenue to 1.0 for projections.")
@@ -644,6 +645,9 @@ def build_projections(
         issues.add_warning("Missing ebit_margin; defaulted to current EBIT margin.")
 
     tax_rate = safe_float(assumptions.get("tax_rate"), 0.25)
+    if tax_rate < 0.0 or tax_rate >= 1.0:
+        issues.add_error(f"Invalid tax_rate ({tax_rate}); expected decimal in [0, 1).")
+        tax_rate = 0.25
     da_pct = safe_float(assumptions.get("da_pct_revenue"), 0.04)
     capex_pct = safe_float(assumptions.get("capex_pct_revenue"), 0.05)
     nwc_pct = safe_float(assumptions.get("nwc_pct_revenue"), 0.01)
@@ -729,6 +733,17 @@ def calc_dcf(
         issues.add_error(
             f"Terminal growth ({fmt_percent(terminal_growth)}) must be less than WACC ({fmt_percent(wacc)})."
         )
+        return {
+            "wacc": wacc,
+            "terminal_growth": terminal_growth,
+            "projections": projections,
+            "pv_fcf": None,
+            "terminal_value": None,
+            "pv_terminal": None,
+            "terminal_share": None,
+            "enterprise_value": None,
+            "equity_value": None,
+        }
 
     pv_fcf = 0.0
     for idx, fcf in enumerate(projections["fcf"], start=1):
@@ -935,7 +950,7 @@ def calc_financials_model(inputs: Dict[str, Any], issues: Issues) -> Dict[str, A
 
     pb_equity = book_value * p50 if p50 > 0 else None
 
-    projection_years = int(inputs.get("projection_years", 5))
+    projection_years = safe_int(inputs.get("projection_years"), 5)
     roe_input = inputs.get("roe")
     net_income = safe_float(inputs.get("net_income"))
     if roe_input is None:
@@ -1155,20 +1170,23 @@ def compute_market_outputs(
     current_price = safe_float(market.get("current_price"))
     price_date = market.get("price_date")
     fx_to_valuation = market.get("fx_to_valuation")
-    if trading_currency != valuation_currency and fx_to_valuation in (None, 0, 0.0):
-        issues.add_warning("Trading currency differs from valuation currency but fx_to_valuation is missing.")
+    fx_val = safe_float(fx_to_valuation, 0.0)
+    fx_missing = bool(trading_currency and valuation_currency and trading_currency != valuation_currency and fx_val <= 0.0)
+    if fx_missing:
+        issues.add_error(
+            f"Trading currency ({trading_currency}) differs from valuation currency ({valuation_currency}) "
+            "but valid fx_to_valuation (> 0) is missing."
+        )
 
     adjustment = market.get("valuation_adjustment_pct")
     adjustment_pct = safe_float(adjustment) if adjustment is not None else None
 
     diluted_shares = safe_float(shares.get("diluted"))
     target_equity_trading = None
-    if weighted_equity is not None:
+    if weighted_equity is not None and not fx_missing:
         target_equity_trading = weighted_equity
-        if trading_currency != valuation_currency:
-            fx = safe_float(fx_to_valuation)
-            if fx > 0:
-                target_equity_trading = weighted_equity / fx
+        if trading_currency != valuation_currency and fx_val > 0.0:
+            target_equity_trading = weighted_equity / fx_val
         if adjustment_pct is not None:
             target_equity_trading = target_equity_trading * (1 + adjustment_pct)
 
@@ -1600,7 +1618,7 @@ def main() -> int:
     json_path = output_dir / "valuation_summary.json"
     md_path = output_dir / "valuation_report.md"
 
-    json_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    atomic_write_json(json_path, summary)
     md_path.write_text(report, encoding="utf-8")
 
     print(f"Wrote: {json_path}")
@@ -1848,8 +1866,14 @@ def run_valuation(
     fg_raw = assumptions.get("forward_guidance_revenue_growth")
     if fg_raw is not None:
         fg_val = safe_float(fg_raw)
-        rg_list = assumptions.get("revenue_growth")
-        if isinstance(rg_list, list) and rg_list and safe_float(rg_list[0]) > fg_val + 0.05:
+        rg_raw = assumptions.get("revenue_growth")
+        if isinstance(rg_raw, (int, float)) and not isinstance(rg_raw, bool):
+            rg_list: Optional[List[Any]] = [float(rg_raw)] * max(1, safe_int(assumptions.get("projection_years"), 5))
+        elif isinstance(rg_raw, list):
+            rg_list = rg_raw
+        else:
+            rg_list = None
+        if rg_list and safe_float(rg_list[0]) > fg_val + 0.05:
             orig_y1 = safe_float(rg_list[0])
             updated_rg = [safe_float(x) for x in rg_list]
             updated_rg[0] = round(fg_val, 4)
@@ -2102,7 +2126,7 @@ def run_valuation(
             if cons_dcf_eq is not None and float(cons_dcf_eq) > 0.0:
                 cons_weighted_eq = compute_weighted_value(
                     model_weights,
-                    {"dcf": float(cons_dcf_eq), "comps": comps_equity, "industry": industry_equity},
+                    {"dcf": float(cons_dcf_eq), "comps": effective_comps_equity, "industry": industry_equity},
                 )
                 if cons_weighted_eq is not None and cons_weighted_eq > 0.0:
                     cons_mkt = compute_market_outputs(meta, model_shares, market, cons_weighted_eq, Issues())
@@ -2261,9 +2285,16 @@ def run_valuation(
         reverse_dcf = calc_reverse_dcf(
             model_financials, model_balance_sheet, assumptions, diluted_shares, current_price, dcf, calc_dcf, Issues
         )
-    sensitivity = calc_sensitivity_matrices(
-        model_financials, model_balance_sheet, assumptions, diluted_shares, current_price, dcf, calc_dcf, Issues
-    )
+    if is_financials_model:
+        sensitivity = {
+            "status": "NOT_APPLICABLE_FINANCIALS",
+            "wacc_vs_growth": None,
+            "growth_vs_margin": None,
+        }
+    else:
+        sensitivity = calc_sensitivity_matrices(
+            model_financials, model_balance_sheet, assumptions, diluted_shares, current_price, dcf, calc_dcf, Issues
+        )
 
     # Fix v10 (1): Valuation alignment check between blended target upside and Reverse DCF implied growth
     rdcf_status = reverse_dcf.get("status") if isinstance(reverse_dcf, dict) else None
@@ -2471,9 +2502,13 @@ def run_valuation(
         for _hr in _hist_fin_rows:
             if isinstance(_hr, dict):
                 _hr_rev = safe_float(_hr.get("revenue"))
-                _hr_op = safe_float(_hr.get("ebit") or _hr.get("operating_profit") or _hr.get("net_income"))
-                if _hr_rev > 0 and _hr_op > 0:
-                    _hist_margins.append(_hr_op / _hr_rev)
+                _hr_op_opt = _opt_finite_float(_hr.get("ebit"))
+                if _hr_op_opt is None:
+                    _hr_op_opt = _opt_finite_float(_hr.get("operating_profit"))
+                if _hr_op_opt is None:
+                    _hr_op_opt = _opt_finite_float(_hr.get("net_income"))
+                if _hr_rev > 0 and _hr_op_opt is not None:
+                    _hist_margins.append(_hr_op_opt / _hr_rev)
         _cur_rev_mc = safe_float(financials.get("revenue"))
         _cur_op_mc = _opt_finite_float(financials.get("ebit"))
         if _cur_op_mc is None:
@@ -2587,15 +2622,14 @@ def run_valuation(
     full_report = base_report + render_analytics_markdown(summary, ff_name, hm_name)
 
     if outdir is not None:
-        (outdir / "valuation_summary.json").write_text(
-            json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
+        atomic_write_json(outdir / "valuation_summary.json", summary)
         (outdir / "valuation_report.md").write_text(full_report, encoding="utf-8")
 
     if archive_cases_root is not None:
         sym = meta.get("symbol") or meta.get("company") or "UNKNOWN"
         archive_case(sym, data, summary, full_report, Path(archive_cases_root), extra_files=extra_files)
 
+    summary = sanitize_json_value(summary)
     return summary, full_report
 
 

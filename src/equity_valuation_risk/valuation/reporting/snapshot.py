@@ -13,6 +13,7 @@ import shutil
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 
 def _safe_symbol(symbol: str) -> str:
@@ -36,12 +37,8 @@ def archive_case(
     case_dir = cases_root / _safe_symbol(symbol) / str(val_date)
     case_dir.mkdir(parents=True, exist_ok=True)
 
-    (case_dir / "input.json").write_text(
-        json.dumps(input_data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
-    (case_dir / "valuation_summary.json").write_text(
-        json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-    )
+    atomic_write_json(case_dir / "input.json", input_data)
+    atomic_write_json(case_dir / "valuation_summary.json", summary)
     (case_dir / "valuation_report.md").write_text(report_md, encoding="utf-8")
 
     if extra_files:
@@ -80,7 +77,7 @@ def _extract_metrics(case_dir: Path) -> Dict[str, Any]:
     return {
         "date": case_dir.name,
         "current_price": mkt.get("current_price"),
-        "target_price": (mkt.get("target_price_diluted") or mkt.get("target_price_basic") or mkt.get("target_price")),
+        "target_price": next((v for v in (mkt.get("target_price_diluted"), mkt.get("target_price_basic"), mkt.get("target_price")) if v is not None), None),
         "upside": (mkt.get("upside_diluted") if mkt.get("upside_diluted") is not None else mkt.get("upside_downside")),
         "wacc": dcf.get("wacc"),
         "terminal_growth": dcf.get("terminal_growth"),
@@ -106,8 +103,12 @@ def diff_snapshots(
         raise ValueError(f"Need at least 2 archived snapshots for {symbol} in {cases_root}; found {len(snaps)}.")
 
     snap_map = {d.name: d for d in snaps}
-    old_dir = snap_map[old_date] if old_date and old_date in snap_map else snaps[-2]
-    new_dir = snap_map[new_date] if new_date and new_date in snap_map else snaps[-1]
+    if old_date and old_date not in snap_map:
+        raise ValueError(f"Snapshot old_date={old_date!r} not found in {sorted(snap_map)}")
+    if new_date and new_date not in snap_map:
+        raise ValueError(f"Snapshot new_date={new_date!r} not found in {sorted(snap_map)}")
+    old_dir = snap_map[old_date] if old_date else snaps[-2]
+    new_dir = snap_map[new_date] if new_date else snaps[-1]
 
     old_m = _extract_metrics(old_dir)
     new_m = _extract_metrics(new_dir)

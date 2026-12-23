@@ -13,10 +13,12 @@ from typing import Any, Callable, Dict, List, Optional
 
 
 def _extract_upside(market_out: Dict[str, Any]) -> Optional[float]:
+    from equity_valuation_risk.common.numerics import finite_float
+
     for key in ("upside", "upside_diluted", "upside_downside"):
-        val = market_out.get(key)
+        val = finite_float(market_out.get(key))
         if val is not None:
-            return float(val)
+            return val
     return None
 
 
@@ -93,10 +95,12 @@ def run_batch(
             rev_dcf = summary.get("reverse_dcf", {}) or {}
             hist = summary.get("historical_anchor", {}) or {}
             upside = _extract_upside(market_out)
-            target_px = (
-                market_out.get("target_price")
-                if market_out.get("target_price") is not None
-                else (market_out.get("target_price_diluted") or market_out.get("target_price_basic"))
+            from equity_valuation_risk.common.numerics import first_finite
+
+            target_px = first_finite(
+                market_out.get("target_price"),
+                market_out.get("target_price_diluted"),
+                market_out.get("target_price_basic"),
             )
 
             rows.append({
@@ -128,10 +132,12 @@ def run_batch(
             })
 
     qc_rank = {"PASS": 0, "PASS_WITH_ISSUES": 1, "FAIL": 2, "ERROR": 3}
+    from equity_valuation_risk.common.numerics import finite_float as _ff_up
+
     rows.sort(
         key=lambda r: (
             qc_rank.get(r["qc_status"], 9),
-            -(r["upside_pct"] if r["upside_pct"] is not None else -9999.0),
+            -(_ff_up(r["upside_pct"]) if _ff_up(r["upside_pct"]) is not None else -9999.0),  # type: ignore[operator]
         )
     )
 

@@ -121,10 +121,12 @@ def parse_portfolio(raw: str | None) -> dict[str, PortfolioHolding]:
     if isinstance(items, list):
         for item in items:
             sec = normalize_security(str(item["security_id"]))
-            w = float(item.get("weight", 0.0))
-            n = float(item.get("notional_cny", 0.0))
-            if w < 0 or n < 0:
-                raise ValueError(f"组合权重与金额不能为负: {sec.symbol} (weight={w}, notional={n})")
+            from equity_valuation_risk.common.numerics import finite_float
+
+            w = finite_float(item.get("weight", 0.0))
+            n = finite_float(item.get("notional_cny", 0.0))
+            if w is None or n is None or w < 0 or n < 0:
+                raise ValueError(f"组合权重与金额不能为负且必须为有限数: {sec.symbol} (weight={item.get('weight')}, notional={item.get('notional_cny')})")
             holdings[sec.symbol] = PortfolioHolding(
                 security_id=sec.symbol,
                 weight=w,
@@ -133,14 +135,16 @@ def parse_portfolio(raw: str | None) -> dict[str, PortfolioHolding]:
     elif isinstance(items, dict):
         for k, v in items.items():
             sec = normalize_security(str(k))
+            from equity_valuation_risk.common.numerics import finite_float
+
             if isinstance(v, dict):
-                w = float(v.get("weight", 0.0))
-                n = float(v.get("notional_cny", 0.0))
+                w = finite_float(v.get("weight", 0.0))
+                n = finite_float(v.get("notional_cny", 0.0))
             else:
-                w = float(v)
+                w = finite_float(v)
                 n = 0.0
-            if w < 0 or n < 0:
-                raise ValueError(f"组合权重与金额不能为负: {sec.symbol} (weight={w}, notional={n})")
+            if w is None or n is None or w < 0 or n < 0:
+                raise ValueError(f"组合权重与金额不能为负且必须为有限数: {sec.symbol} (weight={w}, notional={n})")
             holdings[sec.symbol] = PortfolioHolding(
                 security_id=sec.symbol,
                 weight=w,

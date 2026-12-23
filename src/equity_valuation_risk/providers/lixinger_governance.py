@@ -132,7 +132,7 @@ class LixingerGovernanceClient:
         for row in rows:
             top5 = row.get(top5_key) or {}
             if isinstance(top5, list):
-                top5 = top5[0] if top5 else {}
+                top5 = top5[0] if (isinstance(top5, list) and top5 and isinstance(top5[0], dict)) else (top5 if isinstance(top5, dict) else {})
             ratio, ratio_status = parse_optional_float(top5.get("ratio"))
             amount, amount_status = parse_optional_float(top5.get("tradeAmount"))
             decl = row.get("declarationDate")

@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from jsonschema import Draft202012Validator
 from jsonschema import ValidationError as JsonSchemaValidationError
+from equity_valuation_risk.common.numerics import safe_int
 
 SCHEMA_VERSION = "qualitative_fact_bundle/1.0"
 
@@ -427,7 +428,7 @@ def validate_fact_bundle(
             if raw_exposure is None
             else _validate_finite_number(raw_exposure, "revenue_exposure_pct", ctx)
         )
-        corroborated_count = int(item.get("corroborated_count", 1))
+        corroborated_count = safe_int(item.get("corroborated_count"), 1)
 
         validated_events.append(
             EventFact(

@@ -13,6 +13,7 @@ from typing import Any
 
 from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
 from equity_valuation_risk.deep_research.case import ResearchCase, record_module_status
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 CPE_SCHEMA_VERSION = "0.1.0"
 
@@ -34,9 +35,9 @@ def _latest_pit_period(ledger: CanonicalFinancialLedger, as_of: str | None) -> F
 
 
 def _safe_ratio(num: float | None, denom: float | None) -> float | None:
-    if num is None or denom is None or denom == 0:
-        return None
-    return num / denom
+    from equity_valuation_risk.common.numerics import safe_div
+
+    return safe_div(num, denom)
 
 
 def _extract_peer_metrics(ledger: CanonicalFinancialLedger, as_of: str | None) -> dict[str, Any]:
@@ -154,11 +155,15 @@ def build_red_team_premortem(
         exp = evr_verdict.get("expectations") or {}
         implied_g = exp.get("implied_5y_fcf_cagr")
         mos = exp.get("margin_of_safety_pct")
-        if mos is not None and float(mos) < -0.15:
-            failure_modes.append(f"估值安全边际为负（EPV 空间 {float(mos):.1%}），若增速不及隐含预期将面临戴维斯双杀")
+        from equity_valuation_risk.common.numerics import finite_float
+
+        mos_f = finite_float(mos)
+        implied_g_f = finite_float(implied_g)
+        if mos_f is not None and mos_f < -0.15:
+            failure_modes.append(f"估值安全边际为负（EPV 空间 {mos_f:.1%}），若增速不及隐含预期将面临戴维斯双杀")
             kill_criteria.append("未来 2 个季度营收/扣非净利增速低于隐含预期 5pct 以上")
-        if implied_g is not None and float(implied_g) >= 0.15:
-            failure_modes.append(f"Reverse DCF 市场隐含 5 年 FCF 复合增速高达 {float(implied_g):.1%}，预期偏满")
+        if implied_g_f is not None and implied_g_f >= 0.15:
+            failure_modes.append(f"Reverse DCF 市场隐含 5 年 FCF 复合增速高达 {implied_g_f:.1%}，预期偏满")
 
     if isinstance(fq_verdict, dict):
         qp = fq_verdict.get("quarterly_pulse") or {}
@@ -236,7 +241,7 @@ def scaffold_cpe(
     written: dict[str, Path] = {}
     for key, (path, payload) in templates.items():
         if overwrite or not path.exists():
-            path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            atomic_write_json(path, payload)
         written[key] = path
 
     record_module_status(
@@ -359,10 +364,7 @@ def seed_cpe_from_ledgers(
                 ],
             }
         ]
-        case.cpe_peer_clusters_path.write_text(
-            json.dumps(clusters_doc, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        atomic_write_json(case.cpe_peer_clusters_path, clusters_doc)
 
     # Build quantitative draft claims
     seeded_claims: list[dict[str, Any]] = []
@@ -401,10 +403,7 @@ def seed_cpe_from_ledgers(
     ]
     claims_doc["claims"] = existing_claims + seeded_claims
     claims_doc["as_of_date"] = eff_as_of
-    case.cpe_claims_path.write_text(
-        json.dumps(claims_doc, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write_json(case.cpe_claims_path, claims_doc)
 
     if case.cpe_verdict_path.exists():
         cpe_v = json.loads(case.cpe_verdict_path.read_text(encoding="utf-8"))
@@ -416,10 +415,7 @@ def seed_cpe_from_ledgers(
                 forensics_gate=forensics_gate,
                 risk_monitor=risk_monitor,
             )
-            case.cpe_verdict_path.write_text(
-                json.dumps(cpe_v, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            atomic_write_json(case.cpe_verdict_path, cpe_v)
 
     record_module_status(
         case.root,

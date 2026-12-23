@@ -310,8 +310,13 @@ def render_research_memo(
             up_str = f"{up_num*100:+.1f}%" if up_num is not None else "N/A"
             raw_bear = mo.get("bear_price")
             raw_bull = mo.get("bull_price")
-            bear_px = raw_bear if raw_bear is not None else (round(tgt_num * 0.80, 2) if tgt_num is not None else None)
-            bull_px = raw_bull if raw_bull is not None else (round(tgt_num * 1.20, 2) if tgt_num is not None else None)
+            if raw_bear is not None and raw_bull is not None:
+                bear_px, bull_px = raw_bear, raw_bull
+            elif tgt_num is not None and tgt_num > 0:
+                bear_px = raw_bear if raw_bear is not None else round(tgt_num * 0.80, 2)
+                bull_px = raw_bull if raw_bull is not None else round(tgt_num * 1.20, 2)
+            else:
+                bear_px, bull_px = raw_bear, raw_bull
             lines.append(
                 f"- **现价 / 模型基准估测**：`{_fmt_num(px, 2)}` / `{_fmt_num(tgt, 2)}` {_esc(ccy)}（隐含空间 `{up_str}`）"
             )
@@ -389,13 +394,11 @@ def render_research_memo(
             )
             if conc.get("cr3_pct") is not None or conc.get("cr5_pct") is not None:
                 def _fmt_cr(v):
-                    if v is None:
+                    from equity_valuation_risk.common.numerics import finite_float as _ff
+                    fv = _ff(v)
+                    if fv is None:
                         return "N/A"
-                    try:
-                        fv = float(v)
-                        return f"{fv * 100:.1f}%" if 0 < fv <= 1.0 else f"{fv:.1f}%"
-                    except Exception:
-                        return f"{_esc(v)}%"
+                    return f"{fv * 100:.1f}%" if 0 < fv <= 1.0 else f"{fv:.1f}%"
                 lines.append(
                     f"- **行业集中度**：CR3={_fmt_cr(conc.get('cr3_pct'))}，CR5={_fmt_cr(conc.get('cr5_pct'))}（{_esc(conc.get('notes'))}）"
                 )

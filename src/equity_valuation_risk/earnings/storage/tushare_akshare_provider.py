@@ -9,6 +9,7 @@ import pandas as pd
 
 from equity_valuation_risk.earnings.domain.models import EarningsEventSnapshot
 from equity_valuation_risk.earnings.storage.providers import MarketDataProvider
+from equity_valuation_risk.common.numerics import safe_int
 
 
 def resolve_candidate_periods(trade_date: date) -> list[str]:
@@ -136,7 +137,7 @@ class TushareAkshareProvider(MarketDataProvider):
             )
             latest_rev_yoy: float | None = None
             if fi is not None and not fi.empty:
-                fi = fi[fi["ann_date"] < ann_date_str].drop_duplicates(subset=["end_date"]).sort_values("end_date", ascending=False)
+                fi = fi[fi["ann_date"] < ann_date_str].sort_values(["end_date", "ann_date"], ascending=[False, False]).drop_duplicates(subset=["end_date"], keep="first")
                 if not fi.empty:
                     latest = fi.iloc[0]
                     if pd.notna(latest.get("ocfps")) and pd.notna(latest.get("eps")) and abs(float(latest["eps"])) > 1e-4:
@@ -158,7 +159,7 @@ class TushareAkshareProvider(MarketDataProvider):
                 fields="ann_date,end_date,goodwill,total_hldr_eqy_exc_min_int,accounts_receiv",
             )
             if bs is not None and not bs.empty:
-                bs = bs[bs["ann_date"] < ann_date_str].drop_duplicates(subset=["end_date"]).sort_values("end_date", ascending=False)
+                bs = bs[bs["ann_date"] < ann_date_str].sort_values(["end_date", "ann_date"], ascending=[False, False]).drop_duplicates(subset=["end_date"], keep="first")
                 if not bs.empty:
                     latest_bs = bs.iloc[0]
                     gw = float(latest_bs["goodwill"]) if pd.notna(latest_bs.get("goodwill")) else 0.0
@@ -222,7 +223,7 @@ class TushareAkshareProvider(MarketDataProvider):
                         val = float(row.iloc[0].get("均值", np.nan))
                         if not np.isnan(val):
                             np_wan = val * 1e4
-                            cnt = int(row.iloc[0].get("预测机构数", 1))
+                            cnt = safe_int(row.iloc[0].get("预测机构数"), 1)
                             days = 30
             except Exception:
                 pass
@@ -333,7 +334,7 @@ class TushareAkshareProvider(MarketDataProvider):
         events: list[EarningsEventSnapshot] = []
         seen: set[tuple[str, str]] = set()
         for period in resolve_candidate_periods(trade_date):
-            for ev in self.fetch_forecast_batch(period=period, limit=500):
+            for ev in self.fetch_forecast_batch(period=period, limit=500, target_date=trade_date):
                 key = (ev.stock_code, ev.report_period)
                 if ev.t0_trade_date == trade_date and key not in seen:
                     seen.add(key)

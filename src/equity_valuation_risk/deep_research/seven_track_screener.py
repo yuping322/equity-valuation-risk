@@ -26,6 +26,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+from equity_valuation_risk.common.numerics import safe_int
 
 TRACK_A_DEEP_VALUE = "A_DEEP_VALUE_DIVIDEND"
 TRACK_G_CASH_COW = "G_HIGH_OCF_YIELD"
@@ -851,7 +852,7 @@ def screen_seven_tracks(
     # to avoid overweighting correlated tracks within the same fundamental family.
     matched_rows.sort(
         key=lambda r: (
-            -int(r.get("n_families") or r["n_tracks"]),
+            -safe_int(r.get("n_families"), safe_int(r.get("n_tracks"), 0)),
             -int(r["n_tracks"]),
             -float(r["avg_score"]),
             str(r["ticker"]),

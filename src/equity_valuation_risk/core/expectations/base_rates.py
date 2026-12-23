@@ -54,6 +54,8 @@ class BaseRateDistribution:
 
     def cdf(self, cagr: float) -> float:
         """Return empirical CDF P(g <= cagr) via piecewise-linear interpolation."""
+        if isinstance(cagr, bool) or not math.isfinite(cagr):
+            return float("nan")
         pts = self.cdf_points
         if cagr <= pts[0][0]:
             return pts[0][1]

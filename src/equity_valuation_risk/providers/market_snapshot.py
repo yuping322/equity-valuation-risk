@@ -41,7 +41,8 @@ from equity_valuation_risk.forensics.adapters.financial_fetcher import (
 )
 from equity_valuation_risk.forensics.engine.gate import build_forensics_gate
 from equity_valuation_risk.forensics.engine.scoring import compute_fragility_score
-from equity_valuation_risk.providers.tushare_provider import TushareProvider
+from equity_valuation_risk.common.numerics import atomic_write_json, parse_update_flag, safe_int
+from equity_valuation_risk.providers.tushare_provider import TushareProvider, _CN_ST_NAME_RE
 from equity_valuation_risk.risk_monitor.engine.evaluator import RuleEvaluator
 from equity_valuation_risk.risk_monitor.engine.registry import (
     FeatureRegistry,
@@ -207,7 +208,7 @@ def _load_or_update_daily_52w_qfq(
         try:
             raw = json.loads(cache_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("stocks"), dict):
-                return raw["stocks"], int(raw.get("days_loaded") or 0)
+                return raw["stocks"], safe_int(raw.get("days_loaded"), 0)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             pass
 
@@ -300,14 +301,9 @@ def _load_or_update_daily_52w_qfq(
 
     days_loaded = len(day_results)
     if cache_path and stocks_out:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(
-            json.dumps(
-                {"as_of": as_of_iso[:10], "days_loaded": days_loaded, "stocks": stocks_out},
-                ensure_ascii=False,
-                allow_nan=False,
-            ),
-            encoding="utf-8",
+        atomic_write_json(
+            cache_path,
+            {"as_of": as_of_iso[:10], "days_loaded": days_loaded, "stocks": stocks_out},
         )
     return stocks_out, days_loaded
 _SNAPSHOT_CACHE_VERSION = 3
@@ -393,11 +389,7 @@ def _percentile_rank(
 
 def _update_flag_rank(row: dict[str, Any]) -> int:
     """Unified restatement preference matching TushareProvider (1 restated > 0 original)."""
-    raw = str(row.get("update_flag") or "0").strip()
-    try:
-        return int(raw)
-    except ValueError:
-        return 0
+    return parse_update_flag(row.get("update_flag"), default=0)
 
 
 def _index_pit_by_stock_end(
@@ -473,10 +465,10 @@ def _count_consecutive_negative_fy(
     if not fy_ends:
         return None
     neg_years = 0
-    for end in fy_ends:
+    for idx, end in enumerate(fy_ends):
         ni = _finite_float(inc_by_se[(ts_code, end)].get("n_income_attr_p"))
         if ni is None:
-            break
+            return None if idx == 0 else neg_years
         if ni < 0:
             neg_years += 1
         else:
@@ -609,7 +601,12 @@ def _evaluate_stock_evr_gate(
 
     # 2. Run fundamental risk_monitor rules on aligned PIT features (+ optional external features)
     code6 = ts_code.split(".")[0]
-    rev_threshold = 1e8 if code6.startswith(("30", "68", "8", "4", "92")) else 3e8
+    if code6.startswith(("8", "4", "92")):
+        rev_threshold = 5e7
+    elif code6.startswith(("30", "68")):
+        rev_threshold = 1e8
+    else:
+        rev_threshold = 3e8
     neg_fy_years = _count_consecutive_negative_fy(inc_by_se, ts_code, cur_end)
     raw_rm_feats: dict[str, Any] = {
         "st_flag": FeatureValue(value=bool(is_st), as_of=eff_as_of, source="tushare_stock_basic"),
@@ -696,7 +693,18 @@ def _load_or_update_val_history(
     existing_dates = set(history.get("_dates") or [])
     missing_dates = [d for d in sample_dates if d not in existing_dates]
     to_fetch = missing_dates[-max(0, max_monthly_fetches) :] if max_monthly_fetches > 0 else []
-    by_stock: dict[str, dict[str, list[float]]] = history.get("stocks") or {}
+    by_stock: dict[str, dict[str, Any]] = history.get("stocks") or {}
+    prior_sorted_dates = sorted(existing_dates)
+    # Upgrade legacy list-only entries to date-keyed maps when dates align
+    for _sym, _entry in by_stock.items():
+        if not isinstance(_entry, dict):
+            continue
+        for _metric in ("pe", "pb"):
+            _map_key = f"{_metric}_by_date"
+            if _map_key not in _entry and isinstance(_entry.get(_metric), list):
+                _vals = _entry[_metric]
+                if len(_vals) == len(prior_sorted_dates):
+                    _entry[_map_key] = {d: v for d, v in zip(prior_sorted_dates, _vals, strict=False)}
 
     fetched_any = False
     for td in to_fetch:
@@ -718,17 +726,38 @@ def _load_or_update_val_history(
             sym = str(r.get("ts_code") or "").strip().upper()
             if not sym:
                 continue
-            entry = by_stock.setdefault(sym, {"pe": [], "pb": []})
+            entry = by_stock.setdefault(sym, {"pe": [], "pb": [], "pe_by_date": {}, "pb_by_date": {}})
             pe = _finite_float(r.get("pe_ttm"))
             pb = _finite_float(r.get("pb"))
             if pe is not None and pe > 0:
-                entry.setdefault("pe", []).append(round(pe, 3))
-                entry["pe"] = entry["pe"][-60:]
+                pe_map = entry.setdefault("pe_by_date", {})
+                if isinstance(pe_map, dict):
+                    pe_map[td] = round(pe, 3)
+                else:
+                    entry.setdefault("pe", []).append(round(pe, 3))
             if pb is not None and pb > 0:
-                entry.setdefault("pb", []).append(round(pb, 3))
-                entry["pb"] = entry["pb"][-60:]
+                pb_map = entry.setdefault("pb_by_date", {})
+                if isinstance(pb_map, dict):
+                    pb_map[td] = round(pb, 3)
+                else:
+                    entry.setdefault("pb", []).append(round(pb, 3))
 
-    months_available = len(sorted(existing_dates)[-60:])
+    cutoff_td = max(open_days)
+    kept_dates = sorted(d for d in existing_dates if d <= cutoff_td)[-60:]
+    kept_set = set(kept_dates)
+    for _sym, _entry in by_stock.items():
+        if not isinstance(_entry, dict):
+            continue
+        for _metric in ("pe", "pb"):
+            _map_key = f"{_metric}_by_date"
+            if isinstance(_entry.get(_map_key), dict) and _entry[_map_key]:
+                _pruned = {d: _entry[_map_key][d] for d in sorted(_entry[_map_key]) if d in kept_set}
+                _entry[_map_key] = _pruned
+                _entry[_metric] = [_pruned[d] for d in sorted(_pruned)][-60:]
+            elif isinstance(_entry.get(_metric), list):
+                _entry[_metric] = _entry[_metric][-60:]
+
+    months_available = len(kept_dates)
     if months_available < _MIN_PE_PB_5Y_SAMPLES:
         warnings.append(
             f"5Y 估值历史仅 {months_available} 个月（不足 {_MIN_PE_PB_5Y_SAMPLES} 个月门槛），"
@@ -741,11 +770,7 @@ def _load_or_update_val_history(
 
     history = {"_dates": sorted(existing_dates)[-60:], "stocks": by_stock}
     if fetched_any and cache_path:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(
-            json.dumps(history, ensure_ascii=False, allow_nan=False),
-            encoding="utf-8",
-        )
+        atomic_write_json(cache_path, history, indent=None, trailing_newline=False)
     return history
 
 
@@ -823,10 +848,7 @@ def _load_or_update_daily_adj_52w(
     day_cache = {td: rows for td, rows in day_cache.items() if td in target_set}
     if fetched_any and cache_path:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_path.write_text(
-            json.dumps({"days": day_cache}, ensure_ascii=False, allow_nan=False),
-            encoding="utf-8",
-        )
+        atomic_write_json(cache_path, {"days": day_cache}, indent=None, trailing_newline=False)
 
     valid_days = sorted(day_cache.keys())
     if len(valid_days) < _MIN_52W_DAILY_SESSIONS:
@@ -836,11 +858,11 @@ def _load_or_update_daily_adj_52w(
         )
         return {}, len(valid_days)
 
-    latest_factors = {
-        sym: vals[3]
-        for sym, vals in (day_cache.get(valid_days[-1]) or {}).items()
-        if len(vals) == 4 and vals[3] > 0
-    }
+    latest_factors: dict[str, float] = {}
+    for td in valid_days:
+        for sym, vals in (day_cache.get(td) or {}).items():
+            if len(vals) == 4 and vals[3] > 0:
+                latest_factors[sym] = vals[3]
     stats: dict[str, dict[str, Any]] = {}
     for td in valid_days:
         for sym, vals in day_cache[td].items():
@@ -966,6 +988,10 @@ def build_ashare_market_snapshot(
                     meta_cached.get("cache_version") == _SNAPSHOT_CACHE_VERSION
                     and bool(meta_cached.get("evaluate_evr_gates", True)) == bool(evaluate_evr_gates)
                     and str(meta_cached.get("forensics_preset", "standard")) == str(forensics_preset)
+                    and bool(meta_cached.get("exclude_financial", True)) == bool(exclude_financial)
+                    and bool(meta_cached.get("fetch_val_history", True)) == bool(fetch_val_history)
+                    and bool(meta_cached.get("fetch_daily_52w", True)) == bool(fetch_daily_52w)
+                    and safe_int(meta_cached.get("max_monthly_fetches"), 60) == int(max_monthly_fetches)
                 ):
                     cands = [_candidate_from_dict(row) for row in (cached.get("candidates") or [])]
                     return cands, meta_cached
@@ -1222,7 +1248,7 @@ def build_ashare_market_snapshot(
 
         name = str(basic.get("name") or ts_code)
         industry = str(basic.get("industry") or "")
-        is_st = "ST" in name.upper() or "退" in name
+        is_st = bool(_CN_ST_NAME_RE.search(name)) or "退" in name
         price = _finite_float(db.get("close"))
         mv_wan = _finite_float(db.get("total_mv"))
         mv_yuan = mv_wan * 1e4 if mv_wan is not None else None
@@ -1299,10 +1325,10 @@ def build_ashare_market_snapshot(
         total_assets = _finite_float(bs.get("total_assets"))
         total_liab = _finite_float(bs.get("total_liab"))
         debt_ratio_raw = _finite_float(fi.get("debt_to_assets"))
-        if debt_ratio_raw is not None:
-            debt_ratio = debt_ratio_raw / 100.0 if debt_ratio_raw > 1.0 else debt_ratio_raw
-        elif total_liab is not None and total_assets is not None and total_assets > 0:
+        if total_liab is not None and total_assets is not None and total_assets > 0:
             debt_ratio = total_liab / total_assets
+        elif debt_ratio_raw is not None:
+            debt_ratio = debt_ratio_raw / 100.0
         else:
             debt_ratio = None
 
@@ -1446,6 +1472,10 @@ def build_ashare_market_snapshot(
         "cache_version": _SNAPSHOT_CACHE_VERSION,
         "evaluate_evr_gates": evaluate_evr_gates,
         "forensics_preset": forensics_preset,
+        "exclude_financial": bool(exclude_financial),
+        "fetch_val_history": bool(fetch_val_history),
+        "fetch_daily_52w": bool(fetch_daily_52w),
+        "max_monthly_fetches": int(max_monthly_fetches),
         "as_of": eff_as_of,
         "trade_date": latest_td,
         "periods_queried": periods[:8],
@@ -1466,13 +1496,11 @@ def build_ashare_market_snapshot(
         from dataclasses import asdict
 
         snap_cache = cdir / f"ashare_candidates_{eff_as_of}.json"
-        snap_cache.write_text(
-            json.dumps(
-                {"meta": meta, "candidates": [asdict(c) for c in candidates]},
-                ensure_ascii=False,
-                allow_nan=False,
-            ),
-            encoding="utf-8",
+        atomic_write_json(
+            snap_cache,
+            {"meta": meta, "candidates": [asdict(c) for c in candidates]},
+            indent=None,
+            trailing_newline=False,
         )
     return candidates, meta
 

@@ -15,6 +15,8 @@ Legacy domain subcommands (preserved for backward compatibility):
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import strip_exchange_suffix
+
 import argparse
 import inspect
 import json
@@ -542,7 +544,7 @@ def _dispatch_thesis(args: list[str]) -> int:
         indicators = tuple(
             _parse_indicator_spec(spec, i + 1) for i, spec in enumerate(ns.indicator)
         )
-        tid = ns.thesis_id or f"THESIS_{sym.split('.')[0]}"
+        tid = ns.thesis_id or f"THESIS_{strip_exchange_suffix(sym)}"
         record = ThesisRecord(
             thesis_id=tid,
             instrument_id=f"CN:{sym}",

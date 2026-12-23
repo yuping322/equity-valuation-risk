@@ -213,8 +213,9 @@ def _apply_shock(base: ScenarioForecastInput, shock: StressShock) -> ScenarioFor
                 if drv.volume is None
                 else drv.revenue_growth_fallback
             )
+            _base_gm = drv.gross_margin_fallback if drv.gross_margin_fallback is not None else seg.base_gross_margin
             new_gm_fb = (
-                max(-1.0, (drv.gross_margin_fallback if drv.gross_margin_fallback is not None else seg.base_gross_margin) - shock.unit_cost_shock_pct)
+                max(-1.0, _base_gm - (1.0 - _base_gm) * shock.unit_cost_shock_pct)
                 if drv.unit_cost is None
                 else drv.gross_margin_fallback
             )
@@ -279,9 +280,14 @@ def run_stress_tests(
             if (s_val is not None and base_val is not None and abs(base_val) > 1e-9)
             else None
         )
+        from equity_valuation_risk.common.numerics import finite_float
+
         y1_fcff = out.years[0].fcff if out.years else None
-        avail_liquidity = unrestricted_cash + (y1_fcff or 0.0)
-        debt_due = short_term_debt if shock.refinancing_blocked else (short_term_debt * 0.25)
+        y1_fcff_safe = finite_float(y1_fcff, default=0.0) or 0.0
+        uc_safe = finite_float(unrestricted_cash, default=0.0) or 0.0
+        st_safe = finite_float(short_term_debt, default=0.0) or 0.0
+        avail_liquidity = uc_safe + y1_fcff_safe
+        debt_due = st_safe if shock.refinancing_blocked else (st_safe * 0.25)
         cash_gap = max(0.0, debt_due - avail_liquidity)
         dsc = (avail_liquidity / debt_due) if debt_due > 0.0 else None
 

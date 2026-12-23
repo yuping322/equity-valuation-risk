@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from collections.abc import Sequence
 from datetime import date, datetime
@@ -37,7 +36,8 @@ def grade_from_score(score: float, status: str) -> str:
 
 
 def _emit_json(payload: Any, out_path: str | None) -> None:
-    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    from equity_valuation_risk.common.numerics import strict_json_dumps
+    text = strict_json_dumps(payload, ensure_ascii=False, indent=2) + "\n"
     if out_path:
         dest = Path(out_path)
         dest.parent.mkdir(parents=True, exist_ok=True)

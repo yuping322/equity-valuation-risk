@@ -150,9 +150,21 @@ def generate_football_field_chart(summary: Dict[str, Any], out_path: Path) -> Op
     plt = _configure_matplotlib()
     meta = summary.get("meta", {})
     market_out = summary.get("market_outputs") or {}
-    current_price = market_out.get("current_price") or (summary.get("market") or {}).get("current_price")
-    target_price = market_out.get("target_price") if market_out.get("target_price") is not None else (
-        market_out.get("target_price_diluted") or market_out.get("target_price_basic")
+    current_price = next(
+        (v for v in (market_out.get("current_price"), (summary.get("market") or {}).get("current_price")) if v is not None),
+        None,
+    )
+    target_price = next(
+        (
+            v
+            for v in (
+                market_out.get("target_price"),
+                market_out.get("target_price_diluted"),
+                market_out.get("target_price_basic"),
+            )
+            if v is not None
+        ),
+        None,
     )
     currency = meta.get("currency", "")
     company = meta.get("company", "Target Company")

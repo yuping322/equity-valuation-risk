@@ -6,7 +6,6 @@ OOS+IS+8Y Parameter Sensitivity Plateau, and Auditable CSV Exports."""
 
 from __future__ import annotations
 
-import json
 import math
 from pathlib import Path
 from typing import Any
@@ -28,7 +27,8 @@ TIER_SLIP_COMM_1SIDE = {
 
 
 def stamp_duty_sell(ymd: str) -> float:
-    return 0.0010 if ymd < STAMP_CUTOFF else 0.0005
+    norm = str(ymd).strip().replace("-", "")[:8]
+    return 0.0010 if norm < STAMP_CUTOFF else 0.0005
 
 
 def select_v3_topk(df_p: pd.DataFrame, kcf_min: float = 70.0, pe_max: float | None = None, top_k: int = 10) -> pd.DataFrame:
@@ -321,8 +321,6 @@ def main():
     all_dates = sorted(close_hfq.index.tolist())
     all_t0 = sorted(panel["t0_day"].unique().tolist())
     oos_t0 = sorted(panel[panel["segment"] == "OOS"]["t0_day"].unique().tolist())
-    is_t0 = sorted(panel[panel["segment"] == "IS"]["t0_day"].unique().tolist())
-    split_day = is_t0[0]  # 20221101 -> T+1 is 20221102
     label_map = panel.groupby("t0_day")["period_label"].first().to_dict()
     seg_map = panel.groupby("t0_day")["segment"].first().to_dict()
 
@@ -465,7 +463,7 @@ def main():
 
     # 5. Period-by-period 25-period table & Calendar year table (V3.1 & V3.2 vs HS300)
     per_rows = []
-    for p1, p2 in zip(runs[0]["plogs8"], runs[4]["plogs8"]):
+    for p1, p2 in zip(runs[0]["plogs8"], runs[4]["plogs8"], strict=False):
         sd, ed = p1["actual_entry_date"], p1["actual_exit_date"]
         b_sub = hs300.loc[sd:ed]
         bret = round((float(b_sub.iloc[-1]) / float(b_sub.iloc[0]) - 1.0) * 100.0, 2) if len(b_sub) >= 2 else np.nan

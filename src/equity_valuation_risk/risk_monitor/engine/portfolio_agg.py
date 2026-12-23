@@ -67,17 +67,22 @@ class PortfolioAggregator:
             norm_w = h.weight / total_w
             fmap = per_security_features.get(sym, {})
 
+            from equity_valuation_risk.common.numerics import finite_float, finite_int
+
             margin_fv = fmap.get("margin_balance_to_float_mktcap")
-            if margin_fv and margin_fv.value is not None and float(margin_fv.value) > 0.08:
+            _m_val = finite_float(margin_fv.value) if margin_fv else None
+            if _m_val is not None and _m_val > 0.08:
                 high_margin_weight += norm_w
 
             ld_fv = fmap.get("consecutive_limit_down_days") or fmap.get("down_limit_streak")
-            if ld_fv and ld_fv.value is not None and int(ld_fv.value) >= 1:
+            _ld_val = finite_int(ld_fv.value) if ld_fv else None
+            if _ld_val is not None and _ld_val >= 1:
                 limit_down_weight += norm_w
 
             adv_fv = fmap.get("adv20") or fmap.get("avg_turnover_value_20d")
-            if adv_fv and adv_fv.value is not None and float(adv_fv.value) > 0:
-                days_to_exit = h.notional_cny / (float(adv_fv.value) * participation_rate)
+            _adv_val = finite_float(adv_fv.value) if adv_fv else None
+            if _adv_val is not None and _adv_val > 0:
+                days_to_exit = h.notional_cny / (_adv_val * participation_rate)
                 weighted_exit_days += norm_w * days_to_exit
                 covered_exit_w += norm_w
 

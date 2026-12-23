@@ -18,6 +18,8 @@ import statistics
 from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
+from equity_valuation_risk.common.numerics import finite_float, first_finite, safe_float
+
 from .akshare_adapter import AkShareAdapter
 from .eastmoney_global_adapter import EastMoneyGlobalAdapter
 from .lixinger_adapter import LixingerAdapter
@@ -27,23 +29,17 @@ SCALE = 1e6  # Convert raw CNY/HKD/USD to millions (unit_scale = "millions")
 
 def _nested_get(d: Dict[str, Any], dotted_key: str) -> Optional[float]:
     """Read either flat key or nested dotted key (e.g. 'q.ps.oi.t' -> d['q']['ps']['oi']['t'])."""
+    from equity_valuation_risk.common.numerics import finite_float
+
     if dotted_key in d and d[dotted_key] is not None:
-        try:
-            return float(d[dotted_key])
-        except (TypeError, ValueError):
-            return None
+        return finite_float(d[dotted_key])
     cur: Any = d
     for part in dotted_key.split("."):
         if isinstance(cur, dict) and part in cur:
             cur = cur[part]
         else:
             return None
-    if cur is None:
-        return None
-    try:
-        return float(cur)
-    except (TypeError, ValueError):
-        return None
+    return finite_float(cur)
 
 
 def _normalize_fs_row(row: Dict[str, Any], provider: str) -> Dict[str, Any]:
@@ -81,24 +77,27 @@ def _normalize_fs_row(row: Dict[str, Any], provider: str) -> Dict[str, Any]:
         }
 
     # Lixinger canonical mapping
-    st_b = _nested_get(row, "q.bs.st_b.t") or 0.0
-    ncl_1y = _nested_get(row, "q.bs.ncl_w1y.t") or 0.0
-    lt_b = _nested_get(row, "q.bs.lt_b.t") or 0.0
-    bp = _nested_get(row, "q.bs.bp.t") or 0.0
-    debt_total = st_b + ncl_1y + lt_b + bp
+    _debt_parts = [
+        _nested_get(row, "q.bs.st_b.t"),
+        _nested_get(row, "q.bs.ncl_w1y.t"),
+        _nested_get(row, "q.bs.lt_b.t"),
+        _nested_get(row, "q.bs.bp.t"),
+    ]
+    _present_debt = [x for x in _debt_parts if x is not None]
+    debt_total: Optional[float] = sum(_present_debt) if _present_debt else None
     capex_raw = _nested_get(row, "q.cfs.cpfa_ia_and_ol_ta.t")
     return {
         "date": dt,
         "revenue": _nested_get(row, "q.ps.oi.t"),
         "cost_of_revenue": _nested_get(row, "q.ps.oc.t"),
         "ebit": _nested_get(row, "q.ps.op.t"),
-        "net_income": _nested_get(row, "q.ps.npatoshopc.t") or _nested_get(row, "q.ps.np.t"),
-        "income_tax": _nested_get(row, "q.ps.it.t"),
+        "net_income": first_finite(_nested_get(row, "q.ps.npatoshopc.t"), _nested_get(row, "q.ps.np.t")),
+        "income_tax": first_finite(_nested_get(row, "q.ps.ite.t"), _nested_get(row, "q.ps.it.t")),
         "cash": _nested_get(row, "q.bs.c_and_ce.t"),
-        "debt": debt_total if debt_total > 0 else 0.0,
+        "debt": debt_total if debt_total is not None else None,
         "lease_liabilities": _nested_get(row, "q.bs.ll.t") or 0.0,
         "minority_interest": _nested_get(row, "q.bs.mi.t") or 0.0,
-        "book_value": _nested_get(row, "q.bs.teatoshopc.t") or _nested_get(row, "q.bs.te.t"),
+        "book_value": first_finite(_nested_get(row, "q.bs.teatoshopc.t"), _nested_get(row, "q.bs.te.t")),
         "receivables": _nested_get(row, "q.bs.ar.t"),
         "inventory": _nested_get(row, "q.bs.inv.t"),
         "payables": _nested_get(row, "q.bs.ap.t"),
@@ -141,10 +140,10 @@ def compute_ltm_flow(rows: List[Dict[str, Any]], field: str) -> Tuple[Optional[f
 
 
 def _percentile_stats(series: List[float]) -> Optional[Dict[str, Optional[float]]]:
-    clean = sorted(x for x in series if x is not None and x > 0)
+    clean = sorted(fx for x in series if (fx := finite_float(x)) is not None and fx > 0)
     if len(clean) < 10:
         return None
-    current = series[-1]
+    current = finite_float(series[-1]) if series else None
     n = len(clean)
 
     def _q(p: float) -> float:
@@ -318,7 +317,8 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
     rev_m = _to_m(rev_raw)
     ebit_m = _to_m(ebit_raw)
     ni_m = _to_m(ni_raw)
-    da_m = _to_m(da_raw) or (round(rev_m * 0.04, 2) if rev_m else 0.0)
+    _da_m_opt = _to_m(da_raw)
+    da_m = _da_m_opt if _da_m_opt is not None else (round(rev_m * 0.04, 2) if rev_m else 0.0)
     ebitda_m = round(ebit_m + da_m, 2) if ebit_m is not None else None
 
     # 3. Latest Balance Sheet (in millions)
@@ -528,7 +528,9 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             st = _percentile_stats(vals)
             if st:
                 hist_val[dst_k] = st
-        dy_vals = [r.get("dyr") for r in fund_hist if r.get("dyr") is not None]
+        from equity_valuation_risk.common.numerics import finite_float as _ff_dy
+
+        dy_vals = [v for v in (_ff_dy(r.get("dyr")) for r in fund_hist) if v is not None]
         if dy_vals:
             hist_val["dividend_yield"] = {"current": round(dy_vals[-1], 4)}
 
@@ -549,8 +551,13 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
         if any(k in p_entry for k in ("pe", "pb", "ps")):
             peers_list.append(p_entry)
 
-    is_fin_sector = any(
-        k in (industry_name or "").lower()
+    _ind_l = (industry_name or "").lower()
+    _non_bank_fin_guard = any(
+        k in _ind_l
+        for k in ("exchange", "rating", "data", "payment", "reit", "real estate", "房地产", "物业", "交易所", "支付", "金融信息")
+    )
+    is_fin_sector = (not _non_bank_fin_guard) and any(
+        k in _ind_l
         for k in ("银行", "保险", "证券", "券商", "金融", "租赁", "信托", "bank", "insurance", "broker", "financial")
     )
 
@@ -585,7 +592,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
 
     # 7. Industry routing, WACC (`cost_of_capital`), and Industry Model assembly
     industry_model_type, model_weights, routing_notes = infer_industry_routing(industry_name, company_name=company_name, symbol=symbol)
-    rf_spot = float(bundle.get("risk_free_rate", 0.022))
+    rf_spot = safe_float(bundle.get("risk_free_rate"), 0.022)
     # Use a long-term normalized risk-free floor (2.2% for CN) in perpetual DCF discounting to avoid spot deflation distortion
     rf = max(rf_spot, 0.022) if market == "CN" else max(rf_spot, 0.030)
     erp = 0.060 if market == "CN" else 0.050

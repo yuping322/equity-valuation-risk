@@ -7,13 +7,13 @@ actionable catalyst within an 18-month window to mitigate value-trap risk.
 
 from __future__ import annotations
 
-import json
 import math
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 from equity_valuation_risk.deep_research.case import record_module_status
+from equity_valuation_risk.common.numerics import atomic_write_json
 
 VARIANT_PERCEPTION_SCHEMA_VERSION = "variant_perception/1.0"
 _AVG_DAYS_PER_MONTH = 30.4375
@@ -168,10 +168,7 @@ def build_variant_perception(
         integrated_dir.mkdir(parents=True, exist_ok=True)
         vp_path = integrated_dir / "variant_perception.json"
         if overwrite or not vp_path.exists():
-            vp_path.write_text(
-                json.dumps(doc, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8",
-            )
+            atomic_write_json(vp_path, doc)
         evaluation = evaluate_catalyst_clock(doc)
         record_module_status(
             case_root,

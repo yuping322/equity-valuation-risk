@@ -90,7 +90,7 @@ def get_pit_name(name_map: dict[str, list[tuple[str, str, str]]], ts_code: str, 
     if recs:
         recs_sorted = sorted(recs, key=lambda x: x[0])
         if dt < recs_sorted[0][0]:
-            return recs_sorted[0][2]
+            return ""
         if recs_sorted[-1][1] >= dt:
             return recs_sorted[-1][2]
     return ""
@@ -116,7 +116,8 @@ def pick_as_first_reported(df: pd.DataFrame, dt_col: str, cutoff_day: str) -> pd
     if len(sub) == 0:
         return sub
     sub["_dt_norm"] = _norm_ymd(sub[dt_col])
-    sub["_uf_rank"] = np.where(sub["update_flag"].astype(str) == "0", 0, 1)
+    _uf_num = pd.to_numeric(sub["update_flag"], errors="coerce") if "update_flag" in sub.columns else pd.Series(0, index=sub.index)
+    sub["_uf_rank"] = np.where(_uf_num == 0, 0, 1)
     sub = sub.sort_values(["ts_code", "_uf_rank", "_dt_norm"]).drop_duplicates(subset=["ts_code"], keep="first")
     return sub.drop(columns=["_uf_rank", "_dt_norm"])
 
@@ -127,13 +128,14 @@ def classify_l3_funnel(df: pd.DataFrame) -> pd.DataFrame:
     out["is_l2"] = (out["pe_ttm"] > 0) & (out["pe_ttm"] <= 30.0) & (out["pb"] > 0) & (out["pb"] <= 5.0)
     conds = [
         ~out["is_l2"],
+        out["kcf_to_ni_pct"].isna(),
         out["kcf_to_ni_pct"].notna() & (out["kcf_to_ni_pct"] < 70.0),
         out["kcf_yoy_pct"].notna() & (out["kcf_yoy_pct"] < -10.0),
         out["kcf_to_ni_pct"].notna()
         & (out["kcf_to_ni_pct"] >= 80.0)
         & (out["kcf_yoy_pct"].isna() | (out["kcf_yoy_pct"] >= 0.0)),
     ]
-    choices = ["L1_ONLY", "WATCH", "HOLD", "BUY-High"]
+    choices = ["L1_ONLY", "WATCH", "WATCH", "HOLD", "BUY-High"]
     out["pit_rating"] = np.select(conds, choices, default="BUY-Medium")
     return out
 
@@ -162,7 +164,7 @@ def apply_v3_dual_guardrails(
         else:
             out["pass_2y_stable"] = True
     else:
-        out["pass_2y_stable"] = out["pass_2y_stable"].fillna(False).astype(bool)
+        out["pass_2y_stable"] = out["pass_2y_stable"].map(lambda v: bool(v) if pd.notna(v) else False).astype(bool)
 
     if "industry" in out.columns:
         is_cyc = out["industry"].astype(str).str.strip().isin(DEEP_CYCLICAL_INDUSTRIES)

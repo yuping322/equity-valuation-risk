@@ -62,7 +62,7 @@ def _get_attr(obj: Any, key: str, default: Any = None) -> Any:
 def _get_nested_optional_float(ledger: Any, *keys: str) -> float | None:
     """Defensively read an optional numeric field from ledger or common nested containers."""
     containers: list[Any] = [ledger]
-    for container_name in ("forward_guidance", "guidance", "meta", "metadata", "extra", "extensions"):
+    for container_name in ("market_data", "forward_guidance", "guidance", "meta", "metadata", "extra", "extensions"):
         sub = _get_attr(ledger, container_name)
         if sub is not None:
             containers.append(sub)
@@ -273,8 +273,10 @@ def _evaluate_commodity_scenarios(
         tax_rate = _safe_float(p.get("tax_rate"))
         if tax_rate is None:
             tax_rate = 0.25
-        da = _safe_float(p.get("da")) or 0.0
-        capex = abs(_safe_float(p.get("capex")) or _safe_float(p.get("sustaining_capex")) or 0.0)
+        from equity_valuation_risk.common.numerics import first_finite
+
+        da = first_finite(p.get("da"), default=0.0) or 0.0
+        capex = abs(first_finite(p.get("capex"), p.get("sustaining_capex"), default=0.0) or 0.0)
 
         fcf = _safe_float(p.get("fcf"))
         ebit_est: float | None = None
