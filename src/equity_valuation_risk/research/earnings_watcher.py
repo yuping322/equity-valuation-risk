@@ -23,6 +23,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from equity_valuation_risk.deep_research.bridge import ledger_to_fqe_facts
 from equity_valuation_risk.deep_research.fqe import evaluate_fqe
@@ -41,6 +42,8 @@ from equity_valuation_risk.research.monitoring import (
 )
 from equity_valuation_risk.research.review import render_one_page_summary_zh
 from equity_valuation_risk.common.numerics import atomic_write_json
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 TIER1_CORE = "TIER1_CORE"
 TIER2_POOL = "TIER2_POOL"
@@ -280,7 +283,7 @@ def _assign_tier(symbol: str, tier1: set[str], tier2: set[str]) -> str:
 
 def _latest_open_dates(tp: TushareProvider, as_of: str, lookback_days: int) -> tuple[str, str, str]:
     end_d = dt.date.fromisoformat(as_of[:10])
-    start_d = end_d - dt.timedelta(days=max(10, lookback_days + 10))
+    start_d = end_d - dt.timedelta(days=max(20, lookback_days + 15))
     rows = tp.query_table(
         "trade_cal",
         {
@@ -341,7 +344,14 @@ def _fetch_tushare_disclosures(
 ) -> list[DisclosedEarningsEvent]:
     """Fetch recent forecasts, express reports, and periodic reports from Tushare Pro."""
     events: list[DisclosedEarningsEvent] = []
-    start_c, end_c, latest_td = _latest_open_dates(tp, as_of, lookback_days)
+    try:
+        start_c, end_c, latest_td = _latest_open_dates(tp, as_of, lookback_days)
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(f"trade_cal unavailable: {exc}")
+        end_d = dt.date.fromisoformat(as_of[:10])
+        end_c = end_d.strftime("%Y%m%d")
+        start_c = (end_d - dt.timedelta(days=max(0, lookback_days - 1))).strftime("%Y%m%d")
+        latest_td = end_c
 
     name_map: dict[str, str] = {}
     try:
@@ -473,8 +483,8 @@ def _fetch_tushare_disclosures(
                 "fina_indicator_vip",
                 fields="ts_code,ann_date,end_date,eps,roe,grossprofit_margin,profit_dedt,tr_yoy,dt_netprofit_yoy,ocfps",
             )
-        except Exception as exc:
-            warnings.append(f"tushare:fina_indicator_vip unavailable, limited fallback: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"fallback:fina_indicator_vip unavailable, switched to fina_indicator: {exc}")
             _fb_start = (dt.date.fromisoformat(as_of) - dt.timedelta(days=400)).strftime("%Y%m%d")
             for sym in focus_syms[:40]:
                 fi_rows.extend(
@@ -862,11 +872,13 @@ def run_earnings_watch(
     offline_events_path: str | Path | None = None,
     offline_ledgers_dir: str | Path | None = None,
     use_eastmoney_fallback: bool = True,
+    max_full_recompute: int = 25,
+    max_waiting_age_days: int = 30,
 ) -> dict[str, Any]:
     """Execute the two-stage earnings time-window watcher."""
     if stage not in ("fast", "full", "both"):
         raise ValueError(f"Unsupported stage {stage!r}. Use 'fast', 'full', or 'both'.")
-    eff_as_of = (as_of or dt.date.today().isoformat())[:10]
+    eff_as_of = (as_of or dt.datetime.now(_SHANGHAI_TZ).date().isoformat())[:10]
     state_path = Path(state_dir)
     out_path = Path(out_dir)
     state_path.mkdir(parents=True, exist_ok=True)
@@ -952,19 +964,43 @@ def run_earnings_watch(
     if stage in ("full", "both"):
         # Reprocess any newly discovered OR previously waiting_data periodic reports in Tier 1/2
         all_stored = store.list_events()
-        pending_periodic = [
-            row
-            for row in all_stored
-            if row["event_type"] in (EVENT_PERIODIC, "periodic_report", "restatement")
-            and row["status"] in ("discovered", "waiting_data", "failed")
-        ]
-        official_dir = out_path / "official"
-        official_dir.mkdir(parents=True, exist_ok=True)
-        for row in pending_periodic:
+        eff_as_of_date = dt.date.fromisoformat(eff_as_of)
+        pending_candidates: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
+        for row in all_stored:
+            if row["event_type"] not in (EVENT_PERIODIC, "periodic_report", "restatement"):
+                continue
+            if row["status"] not in ("discovered", "waiting_data", "failed"):
+                continue
             payload = json.loads(row["payload_json"])
             tier = str(payload.get("tier") or TIER3_MARKET)
             if tier not in (TIER1_CORE, TIER2_POOL):
                 continue
+            ref_raw = str(row.get("ingested_at") or row.get("published_at") or "")[:10]
+            try:
+                ref_date = dt.date.fromisoformat(ref_raw)
+                if (eff_as_of_date - ref_date).days > max_waiting_age_days:
+                    continue
+            except ValueError:
+                pass
+            pub_ts = str(row.get("published_at") or row.get("ingested_at") or "")
+            pending_candidates.append((_TIER_ORDER.get(tier, 9), pub_ts, row, payload))
+
+        def _pending_sort_key(item: tuple[int, str, dict[str, Any], dict[str, Any]]) -> tuple[int, int]:
+            digits = item[1].replace("-", "")[:8]
+            return (item[0], -int(digits) if digits.isdigit() else 0)
+
+        pending_candidates.sort(key=_pending_sort_key)
+        cap = max(1, int(max_full_recompute))
+        if len(pending_candidates) > cap:
+            deferred = len(pending_candidates) - cap
+            warnings.append(
+                f"本轮正式重算已达单次上限 ({cap})，剩余 {deferred} 条顺延至下次窗口处理。"
+            )
+            pending_candidates = pending_candidates[:cap]
+
+        official_dir = out_path / "official"
+        official_dir.mkdir(parents=True, exist_ok=True)
+        for _tier_rank, _pub_ts, row, payload in pending_candidates:
             sym = _norm_symbol(str(payload.get("symbol") or row["instrument_id"].replace("CN:", "")))
             rp = str(row["report_period"])
             ledger_dict: dict[str, Any] | None = None

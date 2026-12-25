@@ -317,43 +317,48 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--strict", action="store_true", help="Exit non-zero if delivery fails.")
     ns = parser.parse_args(list(argv) if argv is not None else None)
 
-    url, wtype, secret = resolve_webhook_config(
-        webhook_url=ns.webhook_url,
-        webhook_type=ns.webhook_type,
-        webhook_secret=ns.webhook_secret,
-    )
-    title, body = format_report_notification(
-        title=ns.title,
-        markdown_file=ns.markdown_file,
-        json_file=ns.json_file,
-        summary_text=ns.text,
-        run_url=ns.run_url or os.getenv("EVR_RUN_URL", ""),
-        max_chars=ns.max_chars,
-    )
-    if not url and not ns.dry_run:
-        print(json.dumps({"sent": False, "skipped": True, "reason": "no_webhook_configured"}, ensure_ascii=False))
-        return 0
+    try:
+        url, wtype, secret = resolve_webhook_config(
+            webhook_url=ns.webhook_url,
+            webhook_type=ns.webhook_type,
+            webhook_secret=ns.webhook_secret,
+        )
+        title, body = format_report_notification(
+            title=ns.title,
+            markdown_file=ns.markdown_file,
+            json_file=ns.json_file,
+            summary_text=ns.text,
+            run_url=ns.run_url or os.getenv("EVR_RUN_URL", ""),
+            max_chars=ns.max_chars,
+        )
+        if not url and not ns.dry_run:
+            print(json.dumps({"sent": False, "skipped": True, "reason": "no_webhook_configured"}, ensure_ascii=False))
+            return 0
 
-    if ns.dry_run:
-        preview_type = wtype or "generic_json"
-        payload = build_webhook_payload(
-            webhook_type=preview_type,
+        if ns.dry_run:
+            preview_type = wtype or "generic_json"
+            payload = build_webhook_payload(
+                webhook_type=preview_type,
+                title=title,
+                text=body,
+                level=ns.level,
+                secret=secret,
+            )
+            print(json.dumps({"dry_run": True, "webhook_type": preview_type, "payload": payload}, ensure_ascii=False, indent=2, allow_nan=False))
+            return 0
+
+        result = send_webhook(
+            webhook_url=url,
+            webhook_type=wtype,
+            secret=secret,
             title=title,
             text=body,
             level=ns.level,
-            secret=secret,
         )
-        print(json.dumps({"dry_run": True, "webhook_type": preview_type, "payload": payload}, ensure_ascii=False, indent=2, allow_nan=False))
-        return 0
+    except ValueError as exc:
+        print(json.dumps({"sent": False, "error": redact_secrets(str(exc))}, ensure_ascii=False))
+        return 1 if ns.strict else 0
 
-    result = send_webhook(
-        webhook_url=url,
-        webhook_type=wtype,
-        secret=secret,
-        title=title,
-        text=body,
-        level=ns.level,
-    )
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     if ns.strict and not result.get("sent"):
         return 1

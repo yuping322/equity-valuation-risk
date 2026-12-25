@@ -36,12 +36,13 @@ concurrency:
 
 env:
   STATE_BRANCH: evr-state
+  TZ: Asia/Shanghai
 
 jobs:
   earnings-watch:
     name: Watch A-Share Earnings Disclosures
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     env:
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
@@ -57,9 +58,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install package
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e .
+        run: pip install -e .
 
       - name: Prepare isolated state branch (${{ env.STATE_BRANCH }})
         env:
@@ -78,11 +77,17 @@ jobs:
           else
             STAGE="fast"
           fi
+          TARGET_DATE="${{ github.event.inputs.as_of }}"
+          if [ -z "$TARGET_DATE" ]; then
+            TARGET_DATE="$(TZ=Asia/Shanghai date +%F)"
+          fi
           echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
+          echo "target_date=$TARGET_DATE" >> "$GITHUB_OUTPUT"
 
           ARGS=(
             watch earnings
             --stage "$STAGE"
+            --as-of "$TARGET_DATE"
             --state-dir evr_state/earnings
             --out-dir evr_state/earnings/reports
             --watchlist config/core_watchlist.json
@@ -91,37 +96,46 @@ jobs:
           if [ -f evr_state/weekly/latest_snapshot.json ]; then
             ARGS+=(--pool-file evr_state/weekly/latest_snapshot.json)
           fi
-          if [ -n "${{ github.event.inputs.as_of }}" ]; then
-            ARGS+=(--as-of "${{ github.event.inputs.as_of }}")
+          if [ -d evr_state/cases ]; then
+            ARGS+=(--case-dir evr_state/cases)
           fi
-          evr "${ARGS[@]}" > /tmp/earnings_flash.md
-          LATEST_FLASH_JSON="$(ls -1 evr_state/earnings/reports/earnings_flash_*.json 2>/dev/null | sort | tail -n 1 || true)"
-          if [ -n "$LATEST_FLASH_JSON" ]; then
+          if ! evr "${ARGS[@]}" > /tmp/earnings_flash.md 2> /tmp/earnings_stderr.log; then
+            cat /tmp/earnings_stderr.log >&2
+            exit 1
+          fi
+          cat /tmp/earnings_stderr.log >&2
+          TARGET_FLASH_JSON="evr_state/earnings/reports/earnings_flash_${TARGET_DATE}.json"
+          if [ ! -f "$TARGET_FLASH_JSON" ]; then
+            TARGET_FLASH_JSON="$(ls -1 evr_state/earnings/reports/earnings_flash_*.json 2>/dev/null | sort | tail -n 1 || true)"
+          fi
+          if [ -n "$TARGET_FLASH_JSON" ] && [ -f "$TARGET_FLASH_JSON" ]; then
             SNAP_ARG=()
             if [ -f evr_state/weekly/latest_snapshot.json ]; then
               SNAP_ARG=(--snapshot-json evr_state/weekly/latest_snapshot.json)
             fi
             python -m equity_valuation_risk.presentation.gha_summary earnings \
-              --flash-json "$LATEST_FLASH_JSON" \
+              --flash-json "$TARGET_FLASH_JSON" \
               --flash-md /tmp/earnings_flash.md \
               "${SNAP_ARG[@]}" \
               --earnings-reports-dir evr_state/earnings/reports \
+              --event-store-db evr_state/earnings/index.sqlite \
               --state-dir evr_state \
               --out-summary "$GITHUB_STEP_SUMMARY" \
               --repo-url "${{ github.server_url }}/${{ github.repository }}" \
               --state-branch "$STATE_BRANCH"
-          else
-            cat /tmp/earnings_flash.md >> "$GITHUB_STEP_SUMMARY"
-          fi
-          python - <<'PYTHON'
+            TARGET_FLASH_JSON="$TARGET_FLASH_JSON" python - <<'PYTHON'
           import json
+          import os
           from pathlib import Path
-          reports = sorted(Path("evr_state/earnings/reports").glob("earnings_flash_*.json"))
-          if reports:
-              warnings = json.loads(reports[-1].read_text(encoding="utf-8")).get("warnings") or []
+          p = Path(os.environ["TARGET_FLASH_JSON"])
+          if p.is_file():
+              warnings = json.loads(p.read_text(encoding="utf-8")).get("warnings") or []
               if any(str(w).startswith(("tushare:", "TUSHARE_TOKEN")) for w in warnings):
                   raise SystemExit("Incomplete Tushare coverage. Check the earnings report.")
           PYTHON
+          else
+            cat /tmp/earnings_flash.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Persist earnings event store & reports to ${{ env.STATE_BRANCH }}
         if: always() && steps.watch.outcome == 'success'
@@ -131,8 +145,25 @@ jobs:
         run: |
           bash scripts/evr_state_sync.sh commit evr_state "$STATE_BRANCH" "earnings(${WATCH_STAGE}): $(TZ=Asia/Shanghai date +%F) [run ${{ github.run_id }}]"
 
+      - name: Write failure diagnostic summary
+        if: failure()
+        run: |
+          {
+            echo "## ❌ 财报时间窗监控执行失败（$(TZ=Asia/Shanghai date '+%F %T %Z')）"
+            echo ""
+            echo "- 运行链接：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            if [ -s /tmp/earnings_stderr.log ]; then
+              echo ""
+              echo "### 最近 50 行错误日志"
+              echo '```text'
+              tail -n 50 /tmp/earnings_stderr.log
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Send webhook notification (if configured)
         if: always()
+        continue-on-error: true
         env:
           EVR_WEBHOOK_URL: ${{ secrets.EVR_WEBHOOK_URL }}
           EVR_WEBHOOK_TYPE: ${{ secrets.EVR_WEBHOOK_TYPE }}

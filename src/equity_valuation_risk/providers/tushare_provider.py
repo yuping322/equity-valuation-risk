@@ -61,6 +61,33 @@ class TushareAPIError(RuntimeError):
         super().__init__(f"Tushare API {api_name} failed (code={code}): {message}")
 
 
+_PERMANENT_ERROR_KEYWORDS = ("权限", "积分", "permission", "token", "invalid")
+_RETRYABLE_ERROR_CODES = frozenset({"429", "-2001", "500", "502", "503", "504"})
+_RETRYABLE_ERROR_KEYWORDS = (
+    "每分钟最多访问",
+    "每小时最多访问",
+    "访问频率",
+    "频率限制",
+    "请求频繁",
+    "too many",
+    "rate limit",
+    "系统繁忙",
+    "service unavailable",
+    "timeout",
+    "timed out",
+)
+
+
+def _is_retryable_tushare_error(code: int | str, message: str) -> bool:
+    """Return True only for transient/rate-limit errors; permanent auth/points errors fail fast."""
+    msg_lower = str(message or "").lower()
+    if any(kw in msg_lower for kw in _PERMANENT_ERROR_KEYWORDS):
+        return False
+    if str(code) in _RETRYABLE_ERROR_CODES:
+        return True
+    return any(kw in msg_lower for kw in _RETRYABLE_ERROR_KEYWORDS)
+
+
 def _fmt_ymd_compact(iso_date: str) -> str:
     return str(iso_date or "")[:10].replace("-", "")
 
@@ -182,8 +209,11 @@ class TushareProvider:
         rate_limiter: RateLimiter | None = None,
         post_json_fn: PostJsonFn | None = None,
         strict_next_day_pit: bool = False,
-        timeout: float = 15.0,
+        timeout: float = 25.0,
         retries: int = 3,
+        rate_limit_retries: int = 3,
+        rate_limit_backoff: float = 15.0,
+        sleep_fn: Callable[[float], None] | None = None,
         default_rf_10y: float = 0.022,
         user_agent: str = DEFAULT_USER_AGENT,
     ) -> None:
@@ -194,6 +224,9 @@ class TushareProvider:
         self.strict_next_day_pit = strict_next_day_pit
         self.timeout = timeout
         self.retries = max(1, int(retries))
+        self.rate_limit_retries = max(1, int(rate_limit_retries))
+        self.rate_limit_backoff = max(0.0, float(rate_limit_backoff))
+        self._sleep = sleep_fn or time.sleep
         self.default_rf_10y = default_rf_10y
         self.user_agent = user_agent
 
@@ -219,7 +252,7 @@ class TushareProvider:
                 except Exception as exc:  # noqa: BLE001
                     last_err = exc
                     if attempt < self.retries - 1:
-                        time.sleep(0.5 * (attempt + 1))
+                        self._sleep(1.0 * (attempt + 1))
         raise RuntimeError(f"Tushare POST failed after {self.retries} retries: {last_err}")
 
     def query_table(
@@ -246,7 +279,6 @@ class TushareProvider:
         truncated = False
         max_pages = 20
         for page_idx in range(max_pages):
-            self.rate_limiter.wait()
             req_params = dict(clean_params)
             if page_idx > 0:
                 req_params["offset"] = page_offset
@@ -257,12 +289,21 @@ class TushareProvider:
             }
             if fields:
                 body["fields"] = fields
-            resp = self._http_post(body)
-            if not isinstance(resp, dict):
-                raise TushareAPIError(api_name, -1, f"Unexpected response type: {type(resp).__name__}")
-            code = resp.get("code")
-            if code not in (0, "0", None):
-                raise TushareAPIError(api_name, code, str(resp.get("msg") or "unknown error"))
+
+            resp: dict[str, Any] = {}
+            for rl_attempt in range(self.rate_limit_retries):
+                self.rate_limiter.wait()
+                resp = self._http_post(body)
+                if not isinstance(resp, dict):
+                    raise TushareAPIError(api_name, -1, f"Unexpected response type: {type(resp).__name__}")
+                code = resp.get("code")
+                if code in (0, "0", None):
+                    break
+                msg = str(resp.get("msg") or "unknown error")
+                if _is_retryable_tushare_error(code, msg) and rl_attempt < self.rate_limit_retries - 1:
+                    self._sleep(self.rate_limit_backoff * (rl_attempt + 1))
+                    continue
+                raise TushareAPIError(api_name, code, msg)
 
             data = resp.get("data") or {}
             col_names = data.get("fields") or []

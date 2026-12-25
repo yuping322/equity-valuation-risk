@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sqlite3
 from collections import Counter
 from collections.abc import Sequence
 from datetime import datetime
@@ -371,12 +372,110 @@ def render_weekly_gha_summary(
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _load_same_day_store_events(
+    event_store_db: str | Path | None,
+    as_of: str,
+) -> list[dict[str, Any]]:
+    """Read all disclosures ingested or published on ``as_of`` from ResearchEventStore SQLite."""
+    if not event_store_db:
+        return []
+    p = Path(event_store_db)
+    if not p.is_file():
+        return []
+    day = str(as_of or "")[:10]
+    if not day:
+        return []
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(p))
+        conn.execute("PRAGMA busy_timeout = 5000")
+        rows = conn.execute(
+            "SELECT event_key, status, payload_json FROM events "
+            "WHERE ingested_at = ? OR published_at = ? "
+            "ORDER BY ingested_at DESC, event_key ASC",
+            (day, day),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+    out: list[dict[str, Any]] = []
+    for ek, status, payload_json in rows:
+        try:
+            payload = json.loads(payload_json) if payload_json else {}
+        except (ValueError, TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        item = dict(payload)
+        item.setdefault("event_key", str(ek))
+        item["_store_status"] = str(status or "")
+        out.append(item)
+    return out
+
+
+def _render_earnings_events_table(
+    events: Sequence[dict[str, Any]],
+    snap_by_sym: dict[str, dict[str, Any]],
+) -> list[str]:
+    lines = [
+        "| 层级 | 代码 | 名称 | 类型 | 报告期 | 行业 | 市值(亿) | 现价 | PE/PB | 门禁 | 核心业绩指标 | 摘要 |",
+        "|:---|:---|:---|:---|:---|:---|---:|---:|:---|:---|:---|:---|",
+    ]
+    for ev in events:
+        sym = _norm_sym(ev.get("symbol"))
+        s_row = snap_by_sym.get(sym, {})
+        raw_pc = ev.get("price_context")
+        pc: dict[str, Any] = raw_pc if isinstance(raw_pc, dict) else {}
+        raw_m = ev.get("metrics")
+        m: dict[str, Any] = raw_m if isinstance(raw_m, dict) else {}
+
+        ind = _esc_cell(s_row.get("industry"), 10)
+        mv = _fmt_num(s_row.get("mv_yi"), 0)
+        px = _fmt_num(pc.get("price") if pc.get("price") is not None else s_row.get("price"), 2)
+        pe_v = pc.get("pe_ttm") if pc.get("pe_ttm") is not None else s_row.get("pe_ttm")
+        pb_v = pc.get("pb") if pc.get("pb") is not None else s_row.get("pb")
+        pe_pb = f"{_fmt_num(pe_v, 1)} / {_fmt_num(pb_v, 2)}"
+        gate = _esc_cell(s_row.get("evr_gate") or "未在池中", 10)
+
+        metric_bits: list[str] = []
+        if m.get("forecast_type"):
+            metric_bits.append(str(m["forecast_type"]))
+        np_yoy = finite_float(m.get("net_profit_yoy_pct"))
+        if np_yoy is not None:
+            metric_bits.append(f"归母YoY {np_yoy:+.1f}%")
+        rev_yoy = finite_float(m.get("revenue_yoy_pct"))
+        if rev_yoy is not None:
+            metric_bits.append(f"营收YoY {rev_yoy:+.1f}%")
+        dedt_yoy = finite_float(m.get("dedt_yoy_pct"))
+        if dedt_yoy is not None:
+            metric_bits.append(f"扣非YoY {dedt_yoy:+.1f}%")
+        roe_v = finite_float(m.get("roe_pct"))
+        if roe_v is not None:
+            metric_bits.append(f"ROE {roe_v:.1f}%")
+        gap_v = finite_float(m.get("expectation_gap_score"))
+        if gap_v is not None:
+            metric_bits.append(f"预期差 {gap_v:.1f}")
+        metrics_str = "；".join(metric_bits) or "-"
+
+        lines.append(
+            f"| {_esc_cell(ev.get('tier'), 12)} | `{sym}` | {_esc_cell(ev.get('name'), 12)} | "
+            f"{_esc_cell(ev.get('event_type'), 14)} | {_esc_cell(ev.get('report_period'), 10)} | "
+            f"{ind} | {mv} | {px} | {pe_pb} | {gate} | {_esc_cell(metrics_str, 46)} | "
+            f"{_esc_cell(ev.get('headline'), 44)} |"
+        )
+    return lines
+
+
 def render_earnings_gha_summary(
     flash_json_path: str | Path,
     flash_md_path: str | Path | None = None,
     *,
     snapshot_json_path: str | Path | None = None,
     earnings_reports_dir: str | Path | None = None,
+    event_store_db: str | Path | None = None,
     repo_url: str = "",
     state_branch: str = "evr-state",
 ) -> str:
@@ -388,8 +487,18 @@ def render_earnings_gha_summary(
         e for e in (flash.get("new_events") or []) if isinstance(e, dict)
     ]
     skipped = safe_int(flash.get("skipped_duplicates"), 0)
-    official_cnt = safe_int(flash.get("official_summaries_count"), 0)
-    waiting_cnt = safe_int(flash.get("waiting_data_count"), 0)
+    official_summaries: list[dict[str, Any]] = [
+        o for o in (flash.get("official_summaries") or []) if isinstance(o, dict)
+    ]
+    official_cnt = safe_int(flash.get("official_summaries_count"), len(official_summaries))
+    waiting_list: list[str] = [str(w) for w in (flash.get("waiting_data") or []) if str(w).strip()]
+    waiting_cnt = safe_int(flash.get("waiting_data_count"), len(waiting_list))
+
+    same_day_events = _load_same_day_store_events(event_store_db, as_of)
+    new_keys = {str(e.get("event_key") or "") for e in new_events if e.get("event_key")}
+    has_prior_same_day = bool(same_day_events) and any(
+        str(e.get("event_key") or "") not in new_keys for e in same_day_events
+    )
 
     snap = _load_json_dict(snapshot_json_path)
     snap_by_sym: dict[str, dict[str, Any]] = {
@@ -409,67 +518,64 @@ def render_earnings_gha_summary(
         ]
     )
 
+    same_day_note = f"（当日累计 **{len(same_day_events)}** 条）" if same_day_events else ""
     lines: list[str] = [
         f"# 📰 EVR 财报时间窗监控看板（{as_of} · `{stage}`）",
         "",
         f"- **持久化直达**：{links}",
         (
-            f"- **执行概况**：新增披露 **{len(new_events)}** 条 ｜ 已去重跳过 `{skipped}` ｜ "
+            f"- **执行概况**：本窗口新增 **{len(new_events)}** 条{same_day_note} ｜ 已去重跳过 `{skipped}` ｜ "
             f"正式重算 `{official_cnt}` ｜ 等待三表 `{waiting_cnt}` ｜ "
             f"关联周度池 `{snap_as_of or '未加载'}`（{len(snap_by_sym)} 支）"
         ),
         "",
     ]
 
-    # Enriched today's disclosures table
-    lines.extend(["## 1. 今日新增披露明细（已交叉匹配周度观察池）", ""])
+    # Enriched current-window disclosures table
+    lines.extend(["## 1. 今日新增披露明细（本窗口）", ""])
     if new_events:
-        lines.extend(
-            [
-                "| 层级 | 代码 | 名称 | 类型 | 报告期 | 行业 | 市值(亿) | 现价 | PE/PB | 门禁 | 核心业绩指标 | 摘要 |",
-                "|:---|:---|:---|:---|:---|:---|---:|---:|:---|:---|:---|:---|",
-            ]
-        )
-        for ev in new_events:
-            sym = _norm_sym(ev.get("symbol"))
-            s_row = snap_by_sym.get(sym, {})
-            raw_pc = ev.get("price_context")
-            pc: dict[str, Any] = raw_pc if isinstance(raw_pc, dict) else {}
-            raw_m = ev.get("metrics")
-            m: dict[str, Any] = raw_m if isinstance(raw_m, dict) else {}
-
-            ind = _esc_cell(s_row.get("industry"), 10)
-            mv = _fmt_num(s_row.get("mv_yi"), 0)
-            px = _fmt_num(pc.get("price") if pc.get("price") is not None else s_row.get("price"), 2)
-            pe_v = pc.get("pe_ttm") if pc.get("pe_ttm") is not None else s_row.get("pe_ttm")
-            pb_v = pc.get("pb") if pc.get("pb") is not None else s_row.get("pb")
-            pe_pb = f"{_fmt_num(pe_v, 1)} / {_fmt_num(pb_v, 2)}"
-            gate = _esc_cell(s_row.get("evr_gate") or "未在池中", 10)
-
-            metric_bits: list[str] = []
-            if m.get("forecast_type"):
-                metric_bits.append(str(m["forecast_type"]))
-            if finite_float(m.get("net_profit_yoy_pct")) is not None:
-                metric_bits.append(f"归母YoY {finite_float(m['net_profit_yoy_pct']):+.1f}%")
-            if finite_float(m.get("revenue_yoy_pct")) is not None:
-                metric_bits.append(f"营收YoY {finite_float(m['revenue_yoy_pct']):+.1f}%")
-            if finite_float(m.get("dedt_yoy_pct")) is not None:
-                metric_bits.append(f"扣非YoY {finite_float(m['dedt_yoy_pct']):+.1f}%")
-            if finite_float(m.get("roe_pct")) is not None:
-                metric_bits.append(f"ROE {finite_float(m['roe_pct']):.1f}%")
-            if finite_float(m.get("expectation_gap_score")) is not None:
-                metric_bits.append(f"预期差 {finite_float(m['expectation_gap_score']):.1f}")
-            metrics_str = "；".join(metric_bits) or "-"
-
-            lines.append(
-                f"| {_esc_cell(ev.get('tier'), 12)} | `{sym}` | {_esc_cell(ev.get('name'), 12)} | "
-                f"{_esc_cell(ev.get('event_type'), 14)} | {_esc_cell(ev.get('report_period'), 10)} | "
-                f"{ind} | {mv} | {px} | {pe_pb} | {gate} | {_esc_cell(metrics_str, 46)} | "
-                f"{_esc_cell(ev.get('headline'), 44)} |"
-            )
+        lines.extend(_render_earnings_events_table(new_events, snap_by_sym))
     else:
         lines.append("- 本窗口无新增披露。")
     lines.append("")
+
+    # Retain earlier same-day disclosures captured in previous windows (avoid wiping summary on quiet reruns)
+    if has_prior_same_day:
+        lines.extend([f"## 1b. 今日累计已捕获全部披露（共 {len(same_day_events)} 条，含此前窗口）", ""])
+        lines.extend(_render_earnings_events_table(same_day_events, snap_by_sym))
+        lines.append("")
+
+    # Official 3-statement recomputation results
+    if official_summaries:
+        lines.extend(["## 1c. 正式三表重算结果（Official）", ""])
+        lines.extend(
+            [
+                "| 代码 | 报告期 | 门禁结果 | FQE 评级 | 一页摘要链接 |",
+                "|:---|:---|:---:|:---:|:---|",
+            ]
+        )
+        for item in official_summaries:
+            o_sym = _norm_sym(item.get("symbol"))
+            o_rp = _esc_cell(item.get("report_period"), 12)
+            o_gate = _esc_cell(item.get("gate_action") or "-", 12)
+            o_fqe = _esc_cell(item.get("fqe_grade") or "-", 10)
+            sp = str(item.get("summary_path") or "")
+            s_fname = Path(sp).name if sp else ""
+            o_link = (
+                _blob_link(repo_url, state_branch, f"earnings/reports/official/{s_fname}", s_fname)
+                if s_fname
+                else "-"
+            )
+            lines.append(f"| `{o_sym}` | `{o_rp}` | `{o_gate}` | `{o_fqe}` | {o_link} |")
+        lines.append("")
+
+    if waiting_list:
+        lines.extend([f"### 等待三表就绪（{len(waiting_list)} 支）", ""])
+        for w in waiting_list[:30]:
+            lines.append(f"- `{_esc_cell(w, 40)}`")
+        if len(waiting_list) > 30:
+            lines.append(f"- ...（另有 {len(waiting_list) - 30} 支）")
+        lines.append("")
 
     # Full flash Markdown report
     flash_md = _load_text(flash_md_path)
@@ -835,6 +941,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     p_earn.add_argument("--flash-md", default=None)
     p_earn.add_argument("--snapshot-json", default=None)
     p_earn.add_argument("--earnings-reports-dir", default=None)
+    p_earn.add_argument("--event-store-db", default=None)
     p_earn.add_argument("--state-dir", default=None)
     p_earn.add_argument("--out-summary", default=None)
     p_earn.add_argument("--repo-url", default="")
@@ -867,6 +974,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ns.flash_md,
             snapshot_json_path=ns.snapshot_json,
             earnings_reports_dir=ns.earnings_reports_dir,
+            event_store_db=ns.event_store_db,
             repo_url=ns.repo_url,
             state_branch=ns.state_branch,
         )

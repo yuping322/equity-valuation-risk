@@ -246,3 +246,70 @@ def test_announcement_window_includes_previous_day_and_filters_response(tmp_path
     assert not result["warnings"]
     assert result["new_events_count"] == 2
     assert result["skipped_duplicates"] == 0
+
+
+def test_earnings_watcher_caps_recompute_skips_stale_and_handles_trade_cal_error(tmp_path: Path) -> None:
+    from equity_valuation_risk.providers.tushare_provider import TushareAPIError, TushareProvider
+    from equity_valuation_risk.research.event_store import ResearchEventStore
+
+    # 1. Stale waiting_data skipped & max_full_recompute caps active backlog
+    st_dir = tmp_path / "state_cap"
+    store = ResearchEventStore(st_dir)
+    watch = tmp_path / "watch.json"
+    watch.write_text(json.dumps({"symbols": ["600519.SH", "000858.SZ", "600036.SH", "000001.SZ"]}), encoding="utf-8")
+
+    for sym, ing in [
+        ("600519.SH", "2026-12-24"),
+        ("000858.SZ", "2026-12-23"),
+        ("600036.SH", "2026-12-22"),
+        ("000001.SZ", "2026-10-01"),  # stale (>30d)
+    ]:
+        store.ingest_event(
+            instrument_id=f"CN:{sym}",
+            source="test",
+            announcement_id=f"p:{sym}:2026-09-30",
+            event_type="periodic_report",
+            report_period="2026-09-30",
+            published_at=ing,
+            ingested_at=ing,
+            payload={"symbol": sym, "tier": "TIER1_CORE", "report_period": "2026-09-30", "event_type": "periodic_report"},
+        )
+
+    ev_file = tmp_path / "empty.json"
+    ev_file.write_text("[]", encoding="utf-8")
+    res_cap = run_earnings_watch(
+        stage="full",
+        as_of="2026-12-25",
+        state_dir=st_dir,
+        out_dir=tmp_path / "out_cap",
+        watchlist_path=watch,
+        offline_events_path=ev_file,
+        max_full_recompute=2,
+        max_waiting_age_days=30,
+    )
+    assert res_cap["waiting_data_count"] == 2
+    assert any("单次上限 (2)" in w for w in res_cap["warnings"])
+    assert any("剩余 1 条" in w for w in res_cap["warnings"])
+
+    # 2. trade_cal failure falls back cleanly to calendar dates
+    def _post_no_cal(_url: str, payload: dict[str, object]) -> dict[str, object]:
+        api = payload["api_name"]
+        if api == "trade_cal":
+            raise TushareAPIError("trade_cal", -1, "temporary glitch")
+        if api == "forecast":
+            return {"code": 0, "data": {"fields": ["ts_code", "ann_date", "end_date"], "items": [["600519.SH", "20261225", "20261231"]]}}
+        return {"code": 0, "data": {"fields": ["ts_code", "ann_date", "end_date"], "items": []}}
+
+    res_fb = run_earnings_watch(
+        stage="fast",
+        as_of="2026-12-25",
+        lookback_days=2,
+        state_dir=tmp_path / "state_fb",
+        out_dir=tmp_path / "out_fb",
+        watchlist_path=watch,
+        use_eastmoney_fallback=False,
+        tushare_provider=TushareProvider(token="dummy", post_json_fn=_post_no_cal),
+    )
+    assert res_fb["new_events_count"] == 1
+    assert any("trade_cal unavailable" in w for w in res_fb["warnings"])
+

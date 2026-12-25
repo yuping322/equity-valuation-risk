@@ -143,3 +143,21 @@ def test_notify_cli_no_op_when_unset_and_mocked_send(
     assert res["sent"] is True
     assert captured["timeout"] == 10.0
     assert captured["body"]["msgtype"] == "markdown"
+
+
+def test_notify_cli_isolates_invalid_webhook_url_unless_strict(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("EVR_WEBHOOK_URL", "not-a-valid-url")
+    rc_soft = notify_main(["--title", "T", "--text", "B"])
+    assert rc_soft == 0
+    payload_soft = json.loads(capsys.readouterr().out)
+    assert payload_soft["sent"] is False
+    assert "error" in payload_soft
+
+    rc_strict = notify_main(["--title", "T", "--text", "B", "--strict"])
+    assert rc_strict == 1
+    payload_strict = json.loads(capsys.readouterr().out)
+    assert payload_strict["sent"] is False
+

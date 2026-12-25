@@ -133,3 +133,47 @@ def test_doctor_recognizes_tushare_as_primary_without_lixinger(monkeypatch: pyte
     by_name = {p.name: p for p in report.providers}
     assert by_name["tushare"].configured is True
     assert by_name["lixinger"].configured is False
+
+
+def test_tushare_rate_limit_retries_and_permission_fails_fast() -> None:
+    from equity_valuation_risk.providers.tushare_provider import TushareAPIError
+
+    sleeps: list[float] = []
+    attempts = {"rl": 0, "perm": 0}
+
+    def _post_rate_limit(_url: str, _payload: dict[str, object]) -> dict[str, object]:
+        attempts["rl"] += 1
+        if attempts["rl"] < 3:
+            return {"code": 40203, "msg": "抱歉，您每分钟最多访问该接口20次"}
+        return _ts_table(["ts_code"], [["600519.SH"]])
+
+    tp_rl = TushareProvider(
+        token="dummy",
+        post_json_fn=_post_rate_limit,
+        rate_limit_retries=3,
+        rate_limit_backoff=2.0,
+        sleep_fn=sleeps.append,
+    )
+    rows = tp_rl.query_table("daily_basic", {"trade_date": "20261224"})
+    assert len(rows) == 1
+    assert attempts["rl"] == 3
+    assert sleeps == [2.0, 4.0]
+
+    perm_sleeps: list[float] = []
+
+    def _post_perm(_url: str, _payload: dict[str, object]) -> dict[str, object]:
+        attempts["perm"] += 1
+        return {"code": 40203, "msg": "抱歉，您没有访问该接口的权限，请升级积分"}
+
+    tp_perm = TushareProvider(
+        token="dummy",
+        post_json_fn=_post_perm,
+        rate_limit_retries=3,
+        rate_limit_backoff=15.0,
+        sleep_fn=perm_sleeps.append,
+    )
+    with pytest.raises(TushareAPIError, match="权限"):
+        tp_perm.query_table("income_vip", {"period": "20260930"})
+    assert attempts["perm"] == 1
+    assert perm_sleeps == []
+

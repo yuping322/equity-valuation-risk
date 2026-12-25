@@ -303,3 +303,100 @@ def test_render_deep_research_and_daily_index_idempotent(tmp_path: Path) -> None
     assert "daily/2026-12-25.md" in readme
     assert "已建档单股深度研究" in readme
     assert "cases/600519.SH/integrated/one_page_summary.md" in readme
+
+
+def test_render_earnings_retains_same_day_sqlite_events_and_official_section(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "index.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE events (
+                event_key TEXT PRIMARY KEY,
+                instrument_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                announcement_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                report_period TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                published_at TEXT NOT NULL,
+                ingested_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "ek_morning",
+                "CN:600519.SH",
+                "tushare:forecast",
+                "ann_1",
+                "earnings_forecast",
+                "2026-12-31",
+                1,
+                "2026-12-25",
+                "2026-12-25",
+                "discovered",
+                json.dumps(
+                    {
+                        "event_key": "ek_morning",
+                        "symbol": "600519.SH",
+                        "name": "贵州茅台",
+                        "event_type": "earnings_preannouncement",
+                        "report_period": "2026-12-31",
+                        "tier": "TIER1_CORE",
+                        "headline": "早间已捕获预增",
+                        "metrics": {"forecast_type": "预增", "net_profit_yoy_pct": 18.0},
+                        "price_context": {"price": 1500.0},
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    flash_json = tmp_path / "earnings_flash_2026-12-25.json"
+    flash_json.write_text(
+        json.dumps(
+            {
+                "as_of": "2026-12-25",
+                "stage": "fast",
+                "new_events_count": 0,
+                "skipped_duplicates": 1,
+                "new_events": [],
+                "official_summaries_count": 1,
+                "official_summaries": [
+                    {
+                        "symbol": "600519.SH",
+                        "report_period": "2026-09-30",
+                        "gate_action": "PASS",
+                        "fqe_grade": "A",
+                        "summary_path": "/tmp/official/600519_2026-09-30_summary.md",
+                    }
+                ],
+                "waiting_data_count": 1,
+                "waiting_data": ["000858.SZ (2026-09-30)"],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    out = render_earnings_gha_summary(
+        flash_json,
+        event_store_db=db_path,
+        repo_url="https://github.com/yuping322/equity-valuation-risk",
+    )
+    assert "今日累计已捕获全部披露（共 1 条，含此前窗口）" in out
+    assert "早间已捕获预增" in out
+    assert "正式三表重算结果（Official）" in out
+    assert "600519_2026-09-30_summary.md" in out
+    assert "等待三表就绪（1 支）" in out
+    assert "000858.SZ (2026-09-30)" in out
+

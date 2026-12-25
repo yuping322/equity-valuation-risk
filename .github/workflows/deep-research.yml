@@ -32,6 +32,7 @@ concurrency:
 
 env:
   STATE_BRANCH: evr-state
+  TZ: Asia/Shanghai
 
 jobs:
   deep-research:
@@ -53,9 +54,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install package
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e .
+        run: pip install -e .
 
       - name: Prepare isolated state branch (${{ env.STATE_BRANCH }})
         if: ${{ github.event.inputs.persist_state != 'false' }}
@@ -89,7 +88,11 @@ jobs:
           if [ "$INPUT_WITH_CPE" = "true" ]; then
             ARGS+=(--with-cpe)
           fi
-          evr "${ARGS[@]}" > /tmp/deep_research_summary.json
+          if ! evr "${ARGS[@]}" > /tmp/deep_research_summary.json 2> /tmp/deep_stderr.log; then
+            cat /tmp/deep_stderr.log >&2
+            exit 1
+          fi
+          cat /tmp/deep_stderr.log >&2
           cat /tmp/deep_research_summary.json
 
           if [ "$INPUT_PERSIST" = "false" ]; then
@@ -115,8 +118,26 @@ jobs:
         run: |
           bash scripts/evr_state_sync.sh commit evr_state "$STATE_BRANCH" "research(${SAFE_SYM}): $(TZ=Asia/Shanghai date +%F) [run ${{ github.run_id }}]"
 
+      - name: Write failure diagnostic summary
+        if: failure()
+        run: |
+          {
+            echo "## ❌ 单股深度研究执行失败（$(TZ=Asia/Shanghai date '+%F %T %Z')）"
+            echo ""
+            echo "- 目标标的：\`${{ github.event.inputs.symbol }}\`"
+            echo "- 运行链接：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            if [ -s /tmp/deep_stderr.log ]; then
+              echo ""
+              echo "### 最近 50 行错误日志"
+              echo '```text'
+              tail -n 50 /tmp/deep_stderr.log
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Send webhook notification (if configured)
         if: always()
+        continue-on-error: true
         env:
           EVR_WEBHOOK_URL: ${{ secrets.EVR_WEBHOOK_URL }}
           EVR_WEBHOOK_TYPE: ${{ secrets.EVR_WEBHOOK_TYPE }}
