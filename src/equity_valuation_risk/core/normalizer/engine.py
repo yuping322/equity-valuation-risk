@@ -322,6 +322,7 @@ def _select_normalization_windows(
     interim_periods: list[FinancialPeriod] = []
     unknown_periods: list[FinancialPeriod] = []
     op_observations: list[PeriodObservation] = []
+    fcf_observations: list[PeriodObservation] = []
 
     for idx, p in enumerate(ordered_periods):
         period_end, basis = _infer_period_end_and_basis(p.report_period)
@@ -338,6 +339,24 @@ def _select_normalization_windows(
                     period_end=period_end,
                     basis=basis,
                     value=float(p.operating_profit),
+                    unit="CNY",
+                    status="reported",
+                    published_at=known_iso,
+                    known_at=known_iso,
+                    source_ref="canonical_ledger",
+                    revision=idx + 1,
+                )
+            )
+            fcf_observations.append(
+                PeriodObservation(
+                    observation_id=f"ledger:{instrument_id}:fcf:{p.report_period}:{idx}",
+                    instrument_id=instrument_id or "UNKNOWN",
+                    metric="fcf",
+                    scope="consolidated",
+                    period_start=f"{year}-01-01",
+                    period_end=period_end,
+                    basis=basis,
+                    value=float(p.ocf) - float(p.capex),
                     unit="CNY",
                     status="reported",
                     published_at=known_iso,
@@ -403,7 +422,20 @@ def _select_normalization_windows(
         window_warnings.append(msg)
         notes.append(msg)
 
+    fcf_summary: dict[str, Any] = {}
+    if fcf_observations:
+        try:
+            fcf_summary = build_fy_normalization_window(
+                fcf_observations,
+                decision_at=decision_iso,
+                max_years=5,
+                scope="consolidated",
+            )
+        except ValueError:
+            fcf_summary = {}
+
     latest_ttm = periods_summary.get("latest_ttm")
+    latest_ttm_fcf = fcf_summary.get("latest_ttm")
     window_meta: dict[str, Any] = {
         "balance_sheet_period": latest.report_period,
         "fy_periods": [p.report_period for p in flow_window],
@@ -414,6 +446,12 @@ def _select_normalization_windows(
         ),
         "latest_ttm_period_end": (
             latest_ttm.get("period_end") if isinstance(latest_ttm, dict) else None
+        ),
+        "latest_ttm_fcf": (
+            latest_ttm_fcf.get("value") if isinstance(latest_ttm_fcf, dict) else None
+        ),
+        "latest_ttm_fcf_period_end": (
+            latest_ttm_fcf.get("period_end") if isinstance(latest_ttm_fcf, dict) else None
         ),
         "blocked_metrics": blocked_metrics,
         "warnings": window_warnings,

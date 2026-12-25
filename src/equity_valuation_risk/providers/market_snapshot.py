@@ -28,6 +28,7 @@ import datetime as dt
 import json
 import math
 import os
+import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -804,7 +805,15 @@ def _load_or_update_daily_adj_52w(
 
     missing_days = [td for td in target_days if td not in day_cache]
     fetched_any = False
-    for td in missing_days:
+    fetched_since_flush = 0
+    total_missing = len(missing_days)
+    if total_missing >= 20:
+        print(
+            f"[evr] 52W qfq daily cache: fetching {total_missing} missing trading sessions...",
+            file=sys.stderr,
+            flush=True,
+        )
+    for idx, td in enumerate(missing_days, 1):
         try:
             bars = tp.query_table(
                 "daily",
@@ -843,6 +852,17 @@ def _load_or_update_daily_adj_52w(
         if packed:
             day_cache[td] = packed
             fetched_any = True
+            fetched_since_flush += 1
+            if cache_path and fetched_since_flush >= 25:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_json(cache_path, {"days": day_cache}, indent=None, trailing_newline=False)
+                fetched_since_flush = 0
+        if total_missing >= 20 and (idx % 25 == 0 or idx == total_missing):
+            print(
+                f"[evr] 52W qfq daily cache: {idx}/{total_missing} sessions fetched (latest={td})",
+                file=sys.stderr,
+                flush=True,
+            )
 
     target_set = set(target_days)
     day_cache = {td: rows for td, rows in day_cache.items() if td in target_set}

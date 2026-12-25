@@ -140,7 +140,19 @@ def evaluate_cash_debt_paradox(
     else:
         avg_monetary_funds = monetary_funds
 
-    implied_yield = float(latest.interest_income) / avg_monetary_funds if avg_monetary_funds > 0.0 else 0.0
+    pt_upper = str(getattr(latest, "period_type", "FY") or "FY").strip().upper()
+    rp_str = str(getattr(latest, "report_period", "") or "").strip().upper()
+    if pt_upper == "Q1" or rp_str.endswith(("Q1", "-03-31", "0331")):
+        ytd_annualize = 4.0
+    elif pt_upper in {"H1", "Q2"} or rp_str.endswith(("H1", "Q2", "-06-30", "0630")):
+        ytd_annualize = 2.0
+    elif pt_upper == "Q3" or rp_str.endswith(("Q3", "-09-30", "0930")):
+        ytd_annualize = 4.0 / 3.0
+    else:
+        ytd_annualize = 1.0
+
+    annualized_interest = float(latest.interest_income) * ytd_annualize
+    implied_yield = annualized_interest / avg_monetary_funds if avg_monetary_funds > 0.0 else 0.0
     cash_eq_end = float(latest.cash_and_equivalents_end)
     if cash_eq_end > 0.0:
         non_cash_gap = max(0.0, (monetary_funds - cash_eq_end) / monetary_funds)

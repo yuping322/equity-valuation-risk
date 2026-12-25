@@ -29,7 +29,9 @@ DEFAULT_USER_AGENT = (
 
 DATACENTER_URL = "https://datacenter-web.eastmoney.com/api/data/v1/get"
 EMWEB_SURVEY_URL = "https://emweb.securities.eastmoney.com/PC_HSF10/CompanySurvey/PageAjax"
+EMWEB_CAPITAL_URL = "https://emweb.securities.eastmoney.com/PC_HSF10/CapitalStockStructure/PageAjax"
 EMWEB_FINANCE_BASE = "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis"
+GTIMG_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 PUSH2_QUOTE_URL = "https://push2.eastmoney.com/api/qt/stock/get"
 
 # EastMoney emweb companyType codes -> canonical fs_type
@@ -197,6 +199,83 @@ class EastMoneyProvider:
             "pb": pb,
             "name": quote_name,
         }
+
+    def _fetch_total_shares_fallback(
+        self,
+        em_code: str,
+        as_of_date: str,
+        pit_merged_rows: list[dict[str, Any]],
+        warnings: list[str],
+    ) -> float:
+        """Fallback PIT total shares via emweb CapitalStockStructure or BS SHARE_CAPITAL."""
+        try:
+            res = self._get_cached_json(
+                EMWEB_CAPITAL_URL,
+                {"code": em_code},
+                ttl_seconds=43200,
+            )
+            rows = res.get("gbgc") if isinstance(res, dict) else None
+            if isinstance(rows, list):
+                best_dt = ""
+                best_shares = 0.0
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    end_dt = str(row.get("END_DATE") or "")[:10]
+                    if end_dt and end_dt > as_of_date:
+                        continue
+                    sh = _to_float(row.get("TOTAL_SHARES"))
+                    if sh is not None and sh > 0.0 and end_dt >= best_dt:
+                        best_dt = end_dt
+                        best_shares = sh
+                if best_shares > 0.0:
+                    return best_shares
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"eastmoney:CapitalStockStructure failed: {exc}")
+
+        for row in reversed(pit_merged_rows):
+            sh = _to_float(row.get("SHARE_CAPITAL"))
+            if sh is not None and sh > 0.0:
+                return sh
+        return 0.0
+
+    def _fetch_pit_close_price_fallback(
+        self,
+        secucode: str,
+        as_of_date: str,
+        warnings: list[str],
+    ) -> float:
+        """Fallback PIT close price on or before ``as_of_date`` via Tencent daily kline."""
+        code, _, exch = secucode.partition(".")
+        prefix = "sh" if exch.upper() == "SH" else ("bj" if exch.upper() == "BJ" else "sz")
+        try:
+            start_dt = (date.fromisoformat(as_of_date) - timedelta(days=20)).isoformat()
+            res = self._get_cached_json(
+                GTIMG_KLINE_URL,
+                {"param": f"{prefix}{code},day,{start_dt},{as_of_date},15,"},
+                ttl_seconds=3600,
+            )
+            data_root = res.get("data") if isinstance(res, dict) else None
+            sym_node = data_root.get(f"{prefix}{code}") if isinstance(data_root, dict) else None
+            bars = sym_node.get("day") if isinstance(sym_node, dict) else None
+            if isinstance(bars, list):
+                best_dt = ""
+                best_px = 0.0
+                for bar in bars:
+                    if not isinstance(bar, list) or len(bar) < 3:
+                        continue
+                    b_dt = str(bar[0] or "")[:10]
+                    if not b_dt or b_dt > as_of_date:
+                        continue
+                    px = _to_float(bar[2])
+                    if px is not None and px > 0.0 and b_dt >= best_dt:
+                        best_dt = b_dt
+                        best_px = px
+                if best_px > 0.0:
+                    return best_px
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"eastmoney:gtimg_kline failed: {exc}")
+        return 0.0
 
     def _fetch_datacenter_report(
         self,
@@ -486,11 +565,13 @@ class EastMoneyProvider:
 
         # Strict PIT filtering prioritizing NOTICE_DATE over REPORT_DATE
         periods: list[dict[str, Any]] = []
+        pit_merged_rows: list[dict[str, Any]] = []
         for dt in sorted(by_dt.keys()):
             merged = by_dt[dt]
             notice_date = str(merged.get("NOTICE_DATE") or "")[:10]
             if not self._keep_pit(notice_date, dt, str(as_of).strip()):
                 continue
+            pit_merged_rows.append(merged)
             periods.append(self._parse_merged_row(merged))
 
         # 3. Restricted releases & ST status
@@ -528,11 +609,23 @@ class EastMoneyProvider:
                 "eastmoney:push2 quote reflects latest market snapshot rather than historical as_of price"
             )
 
+        price = float(quote.get("price") or 0.0)
+        shares_outstanding = float(quote.get("shares_outstanding") or 0.0)
+        market_cap = float(quote.get("market_cap") or 0.0)
+        if shares_outstanding <= 0.0:
+            shares_outstanding = self._fetch_total_shares_fallback(
+                em_code, as_of_date, pit_merged_rows, warnings
+            )
+        if price <= 0.0:
+            price = self._fetch_pit_close_price_fallback(secucode, as_of_date, warnings)
+        if market_cap <= 0.0 and price > 0.0 and shares_outstanding > 0.0:
+            market_cap = round(price * shares_outstanding, 2)
+
         market_data = {
             "as_of": as_of_date,
-            "price": quote.get("price", 0.0),
-            "shares_outstanding": quote.get("shares_outstanding", 0.0),
-            "market_cap": quote.get("market_cap", 0.0),
+            "price": price,
+            "shares_outstanding": shares_outstanding,
+            "market_cap": market_cap,
             "float_market_cap": quote.get("float_market_cap", 0.0),
             "pe_ttm": quote.get("pe_ttm"),
             "pb": quote.get("pb"),

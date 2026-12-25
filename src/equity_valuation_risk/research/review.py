@@ -205,8 +205,17 @@ def render_one_page_summary_zh(
         and norm.get("clean_roic_status") == "negative_or_near_zero_invested_capital"
         else _fmt_val(norm.get("clean_roic"), pct=True)
     )
+    norm_win = norm.get("normalization_window") or {}
+    latest_ttm_fcf = norm_win.get("latest_ttm_fcf")
+    if latest_ttm_fcf is None:
+        latest_ttm_fcf = latest_q.get("fcf")
+    ttm_fcf_suffix = (
+        f"，最新 TTM FCF = {_fmt_val(latest_ttm_fcf)}"
+        if latest_ttm_fcf is not None
+        else ""
+    )
     lines.append(
-        f"- **正常化盈利**：Clean NOPAT = {_fmt_val(norm.get('clean_nopat'))}，Clean FCF = {_fmt_val(norm.get('clean_fcf'))}，Clean ROIC = {clean_roic_disp}"
+        f"- **正常化盈利**：Clean NOPAT = {_fmt_val(norm.get('clean_nopat'))}，Clean FCF = {_fmt_val(norm.get('clean_fcf'))}{ttm_fcf_suffix}，Clean ROIC = {clean_roic_disp}"
     )
     lines.append(
         f"- **现金转换**：OCF / 归母净利 = {_fmt_val(ocf_np)}（状态：{latest_q.get('cash_conversion_status', '未计算')}）"
