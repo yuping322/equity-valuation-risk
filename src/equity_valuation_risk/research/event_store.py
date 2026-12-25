@@ -35,6 +35,9 @@ def _canonical_hash(payload: Any) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+_VOLATILE_EVENT_KEY_FIELDS = frozenset({"price_context", "tier"})
+
+
 def make_event_key(
     instrument_id: str,
     source: str,
@@ -43,12 +46,16 @@ def make_event_key(
     payload: dict[str, Any] | None = None,
 ) -> str:
     """Build deterministic deduplication key for a disclosure event (§6.1)."""
+    stable_payload = {
+        k: v for k, v in (payload or {}).items()
+        if k not in _VOLATILE_EVENT_KEY_FIELDS
+    }
     material = {
         "instrument_id": str(instrument_id).strip(),
         "source": str(source).strip().lower(),
         "announcement_id": str(announcement_id).strip(),
         "revision": int(revision),
-        "content_hash": _canonical_hash(payload or {})[:16],
+        "content_hash": _canonical_hash(stable_payload)[:16],
     }
     return f"evt_{_canonical_hash(material)[:24]}"
 

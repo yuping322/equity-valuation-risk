@@ -208,9 +208,27 @@ def render_weekly_gha_summary(
     all_matched: list[dict[str, Any]] = [
         r for r in (snap.get("all_matched") or []) if isinstance(r, dict)
     ]
-    total_eval = safe_int(summary.get("total_evaluated"), 0)
-    total_matched = safe_int(summary.get("total_matched"), len(all_matched))
-    strong_res = sum(1 for r in all_matched if safe_int(r.get("n_tracks"), 0) >= 3)
+    total_eval = safe_int(
+        summary.get("evaluated_candidates")
+        if summary.get("evaluated_candidates") is not None
+        else (
+            summary.get("total_evaluated")
+            if summary.get("total_evaluated") is not None
+            else summary.get("total_input_candidates")
+        ),
+        0,
+    )
+    total_matched = safe_int(
+        summary.get("unique_matched_count")
+        if summary.get("unique_matched_count") is not None
+        else summary.get("total_matched"),
+        len(all_matched),
+    )
+    strong_res = (
+        safe_int(summary.get("strong_resonance_count"), 0)
+        if summary.get("strong_resonance_count") is not None
+        else sum(1 for r in all_matched if safe_int(r.get("n_tracks"), 0) >= 3)
+    )
     v3_blocked = [
         r
         for r in all_matched
@@ -221,7 +239,15 @@ def render_weekly_gha_summary(
         r for r in (snap.get("high_price_cautions") or []) if isinstance(r, dict)
     ]
     gate_counts = Counter(str(r.get("evr_gate") or "UNKNOWN").upper() for r in all_matched)
-    gate_str = " ｜ ".join(f"`{k}`: {v}" for k, v in sorted(gate_counts.items())) or "-"
+    matched_gate_str = " ｜ ".join(f"`{k}`: {v}" for k, v in sorted(gate_counts.items())) or "-"
+    raw_market_gates = summary.get("evr_gate_counts")
+    if isinstance(raw_market_gates, dict) and raw_market_gates:
+        market_gate_str = " ｜ ".join(
+            f"`{str(k).upper()}`: {safe_int(v, 0)}" for k, v in sorted(raw_market_gates.items())
+        )
+        gate_line = f"- **门禁分布**：全市场门禁：{market_gate_str} ｜ 命中池门禁：{matched_gate_str}"
+    else:
+        gate_line = f"- **门禁分布**：{matched_gate_str}"
 
     links = " ｜ ".join(
         [
@@ -241,7 +267,7 @@ def render_weekly_gha_summary(
             f"- **核心统计**：评估 `{total_eval}` 支 → 命中 **{total_matched}** 支 ｜ "
             f"3轨+强共振 **{strong_res}** 支 ｜ V3双重护栏通过 **{v3_passed}** / 拦截 **{len(v3_blocked)}**"
         ),
-        f"- **门禁分布**：{gate_str}",
+        gate_line,
         "",
     ]
 
@@ -401,7 +427,7 @@ def _load_same_day_store_events(
         if conn is not None:
             conn.close()
 
-    out: list[dict[str, Any]] = []
+    dedup: dict[tuple[str, str, str, str], tuple[tuple[int, int, int, int], dict[str, Any]]] = {}
     for ek, status, payload_json in rows:
         try:
             payload = json.loads(payload_json) if payload_json else {}
@@ -411,9 +437,34 @@ def _load_same_day_store_events(
             continue
         item = dict(payload)
         item.setdefault("event_key", str(ek))
-        item["_store_status"] = str(status or "")
-        out.append(item)
-    return out
+        st_str = str(status or "")
+        item["_store_status"] = st_str
+
+        sym = _norm_sym(item.get("symbol"))
+        logical_key = (
+            (
+                sym,
+                str(item.get("event_type") or ""),
+                str(item.get("report_period") or ""),
+                str(item.get("ann_date") or ""),
+            )
+            if sym
+            else (str(ek), "", "", "")
+        )
+        raw_pc = item.get("price_context")
+        pc: dict[str, Any] = raw_pc if isinstance(raw_pc, dict) else {}
+        raw_m = item.get("metrics")
+        m: dict[str, Any] = raw_m if isinstance(raw_m, dict) else {}
+        rank = (
+            1 if finite_float(pc.get("price")) is not None else 0,
+            1 if finite_float(pc.get("mv_yi")) is not None else 0,
+            len(m),
+            2 if st_str == "official_done" else (1 if st_str == "preliminary_done" else 0),
+        )
+        prev = dedup.get(logical_key)
+        if prev is None or rank > prev[0]:
+            dedup[logical_key] = (rank, item)
+    return [entry[1] for entry in dedup.values()]
 
 
 def _render_earnings_events_table(
@@ -433,7 +484,7 @@ def _render_earnings_events_table(
         m: dict[str, Any] = raw_m if isinstance(raw_m, dict) else {}
 
         ind = _esc_cell(s_row.get("industry"), 10)
-        mv = _fmt_num(s_row.get("mv_yi"), 0)
+        mv = _fmt_num(pc.get("mv_yi") if pc.get("mv_yi") is not None else s_row.get("mv_yi"), 0)
         px = _fmt_num(pc.get("price") if pc.get("price") is not None else s_row.get("price"), 2)
         pe_v = pc.get("pe_ttm") if pc.get("pe_ttm") is not None else s_row.get("pe_ttm")
         pb_v = pc.get("pb") if pc.get("pb") is not None else s_row.get("pb")

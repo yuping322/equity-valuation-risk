@@ -240,3 +240,30 @@ def test_offline_event_replay_dedup_waiting_official_restatement_and_backfill(tm
     assert res_old.is_latest_official is False
     assert store.get_latest_official_snapshot_row("CN:600519")["snapshot_id"] == res_r2.snapshot_id  # type: ignore[index]
     assert len(store.list_notifications("CN:600519")) == 3  # 2024FY, 2025FY, 2025FY-r2
+
+
+def test_make_event_key_ignores_volatile_market_fields() -> None:
+    from equity_valuation_risk.research.event_store import make_event_key
+
+    base_payload: dict[str, Any] = {
+        "symbol": "688815.SH",
+        "headline": "2026-12-31 预增",
+        "metrics": {"net_profit_yoy_pct": 300.0},
+        "tier": "TIER3_MARKET",
+        "price_context": {"price": 263.5, "mv_yi": 100.0},
+    }
+    changed_volatile = {
+        **base_payload,
+        "tier": "TIER2_POOL",
+        "price_context": {"price": 270.0, "mv_yi": 102.5},
+    }
+    changed_content = {
+        **base_payload,
+        "metrics": {"net_profit_yoy_pct": 320.0},
+    }
+    k_base = make_event_key("CN:688815.SH", "tushare:forecast", "ann1", payload=base_payload)
+    k_vol = make_event_key("CN:688815.SH", "tushare:forecast", "ann1", payload=changed_volatile)
+    k_cnt = make_event_key("CN:688815.SH", "tushare:forecast", "ann1", payload=changed_content)
+    assert k_base == k_vol
+    assert k_base != k_cnt
+

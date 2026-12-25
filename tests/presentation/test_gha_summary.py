@@ -400,3 +400,104 @@ def test_render_earnings_retains_same_day_sqlite_events_and_official_section(tmp
     assert "等待三表就绪（1 支）" in out
     assert "000858.SZ (2026-09-30)" in out
 
+
+def test_weekly_summary_reads_real_screener_keys_and_sqlite_dedups_richer_row(tmp_path: Path) -> None:
+    import sqlite3
+
+    # 1. Real weekly_screener.py summary schema
+    snap_path = tmp_path / "latest_snapshot.json"
+    snap_path.write_text(
+        json.dumps(
+            {
+                "as_of": "2026-12-24",
+                "summary": {
+                    "total_input_candidates": 5455,
+                    "evaluated_candidates": 5455,
+                    "unique_matched_count": 627,
+                    "strong_resonance_count": 32,
+                    "evr_gate_counts": {"PASS": 2343, "WATCH": 2040, "REDUCE": 681, "VETO": 391},
+                },
+                "all_matched": [
+                    {
+                        "ticker": "600519.SH",
+                        "name": "贵州茅台",
+                        "industry": "白酒",
+                        "evr_gate": "PASS",
+                        "n_tracks": 3,
+                        "tracks_hit": ["A_DEEP_VALUE_DIVIDEND", "G_HIGH_OCF_YIELD", "J_NET_CASH_FORTRESS_COMPOUNDER"],
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    w_md = render_weekly_gha_summary(snap_path)
+    assert "评估 `5455` 支 → 命中 **627** 支" in w_md
+    assert "3轨+强共振 **32** 支" in w_md
+    assert "全市场门禁：" in w_md
+    assert "`PASS`: 2343" in w_md
+    assert "命中池门禁：" in w_md
+
+    # 2. Same-day SQLite deduplication keeps richer record (price + mv_yi) and displays mv_yi
+    db_path = tmp_path / "dedup.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE events (
+                event_key TEXT PRIMARY KEY,
+                instrument_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                announcement_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                report_period TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                published_at TEXT NOT NULL,
+                ingested_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            )
+            """
+        )
+        sparse = {
+            "event_key": "ek_sparse",
+            "symbol": "688815.SH",
+            "name": "羲禾科技",
+            "event_type": "earnings_preannouncement",
+            "report_period": "2026-12-31",
+            "ann_date": "2026-12-25",
+            "tier": "TIER3_MARKET",
+            "headline": "预增",
+            "metrics": {"forecast_type": "预增", "net_profit_yoy_pct": 300.0},
+            "price_context": {},
+        }
+        rich = {
+            **sparse,
+            "event_key": "ek_rich",
+            "price_context": {"price": 263.5, "mv_yi": 185.4, "pe_ttm": 72.5, "pb": 23.58},
+        }
+        conn.execute(
+            "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ek_sparse", "CN:688815.SH", "tushare:forecast", "a1", "earnings_forecast", "2026-12-31", 1, "2026-12-25", "2026-12-25", "discovered", json.dumps(sparse, ensure_ascii=False)),
+        )
+        conn.execute(
+            "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("ek_rich", "CN:688815.SH", "tushare:forecast", "a1", "earnings_forecast", "2026-12-31", 1, "2026-12-25", "2026-12-25", "discovered", json.dumps(rich, ensure_ascii=False)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    flash_json = tmp_path / "flash.json"
+    flash_json.write_text(
+        json.dumps({"as_of": "2026-12-25", "stage": "fast", "new_events": []}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    e_md = render_earnings_gha_summary(flash_json, event_store_db=db_path)
+    assert "今日累计已捕获全部披露（共 1 条，含此前窗口）" in e_md
+    assert "263.50" in e_md
+    assert "| 185 |" in e_md
+    assert e_md.count("`688815.SH`") == 1
+
+
