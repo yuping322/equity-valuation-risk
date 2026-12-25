@@ -46,10 +46,15 @@
     ]
   },
   "constraint_coverage": {
-    "evaluated": 0,
-    "passed": 0,
+    "evaluated": 1,
+    "passed": 1,
     "coverage_rate": 1.0,
-    "by_rule": {}
+    "by_rule": {
+      "DR_V3_FORMAT_PRECISION_AND_PCT": {
+        "evaluated": 1,
+        "passed": 1
+      }
+    }
   },
   "issues": []
 }
