@@ -1,0 +1,5 @@
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.tmp
+.DS_Store
