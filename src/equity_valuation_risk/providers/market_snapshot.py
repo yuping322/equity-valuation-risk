@@ -1003,6 +1003,8 @@ def build_ashare_market_snapshot(
         if snap_cache.exists():
             try:
                 cached = json.loads(snap_cache.read_text(encoding="utf-8"))
+                if not isinstance(cached, dict):
+                    raise ValueError("invalid snapshot cache payload")
                 meta_cached = dict(cached.get("meta") or {})
                 if (
                     meta_cached.get("cache_version") == _SNAPSHOT_CACHE_VERSION

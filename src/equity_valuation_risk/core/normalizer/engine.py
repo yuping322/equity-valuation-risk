@@ -5,6 +5,7 @@ import re
 import statistics
 from typing import Any
 
+from equity_valuation_risk.common.numerics import finite_float, safe_float
 from equity_valuation_risk.core.ledger import (
     AccountingArchetype,
     CanonicalFinancialLedger,
@@ -966,8 +967,12 @@ def normalize_ledger(
     clean_nopat = clean_operating_profit * (1.0 - tax_rate)
 
     # Maintenance Capex
-    da_norm = statistics.median([max(0.0, p.da) for p in window])
-    capex_values = [abs(p.capex) for p in window if p.capex != 0.0]
+    da_norm = statistics.median([max(0.0, safe_float(p.da, 0.0)) for p in window])
+    capex_values = [
+        abs(v)
+        for p in window
+        if (v := finite_float(p.capex)) is not None and v != 0.0
+    ]
     if capex_values:
         median_capex = statistics.median(capex_values)
         maintenance_capex = min(median_capex, max(da_norm, median_capex * 0.7))
@@ -1006,7 +1011,10 @@ def normalize_ledger(
     # Normalized Working Capital Drain (conservative: only positive expansion drains FCF)
     if len(window) >= 2:
         wc_levels = [
-            p.accounts_receivable + p.contract_assets + p.inventory + p.prepayments
+            safe_float(p.accounts_receivable, 0.0)
+            + safe_float(p.contract_assets, 0.0)
+            + safe_float(p.inventory, 0.0)
+            + safe_float(p.prepayments, 0.0)
             for p in window
         ]
         wc_deltas = [

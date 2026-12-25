@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from equity_valuation_risk.common.numerics import finite_float, safe_float
+
 from .forensics_adapter import ForensicsAdapter
 from .gates import FailureModeGates, GateConfig
 from .models import (
@@ -41,10 +43,11 @@ class ExpectationGapScorer:
 
     @staticmethod
     def _calc_gap_uncapped(ev: EarningsEventSnapshot) -> float:
-        anchor = ev.consensus_np if ev.consensus_np is not None else ev.implied_anchor_np
-        if anchor is None or np.isnan(anchor) or abs(anchor) < 1e-6:
+        anchor = finite_float(ev.consensus_np if ev.consensus_np is not None else ev.implied_anchor_np)
+        mid = finite_float(ev.forecast_np_mid)
+        if anchor is None or mid is None or abs(anchor) < 1e-6:
             return 0.0
-        gap = (ev.forecast_np_mid - anchor) / abs(anchor)
+        gap = (mid - anchor) / abs(anchor)
         if not np.isfinite(gap):
             return 0.0
         return float(gap)
@@ -55,17 +58,19 @@ class ExpectationGapScorer:
 
     @staticmethod
     def _calc_under_traded_score(ev: EarningsEventSnapshot) -> float:
-        ret = ev.t0_close_return
-        vol = ev.t0_vol_ratio_20d
-        ret_score = max(0.0, 1.0 - abs(ret - 0.045) / 0.075)
-        vol_score = max(0.0, 1.0 - abs(vol - 1.7) / 1.5)
+        ret = finite_float(ev.t0_close_return)
+        vol = finite_float(ev.t0_vol_ratio_20d)
+        ret_score = 0.0 if ret is None else max(0.0, 1.0 - abs(ret - 0.045) / 0.075)
+        vol_score = 0.0 if vol is None else max(0.0, 1.0 - abs(vol - 1.7) / 1.5)
         return 0.6 * ret_score + 0.4 * vol_score
 
     @staticmethod
     def _calc_valuation_margin_score(ev: EarningsEventSnapshot) -> float:
         """基本面模式下使用估值分位与上修扩散度刻画安全边际，缺失时返回中性值 0.5。"""
-        val_score = 0.5 if ev.valuation_percentile is None else float(np.clip(1.0 - ev.valuation_percentile, 0.0, 1.0))
-        rev_score = 0.5 if ev.revision_up_diffusion is None else float(np.clip(ev.revision_up_diffusion, 0.0, 1.0))
+        val_pct = finite_float(ev.valuation_percentile)
+        rev_diff = finite_float(ev.revision_up_diffusion)
+        val_score = 0.5 if val_pct is None else float(np.clip(1.0 - val_pct, 0.0, 1.0))
+        rev_score = 0.5 if rev_diff is None else float(np.clip(rev_diff, 0.0, 1.0))
         return 0.65 * val_score + 0.35 * rev_score
 
     @staticmethod
@@ -81,9 +86,9 @@ class ExpectationGapScorer:
         - f_score: [0, 100] -> [0, 1]
         - aux_raw: [0, 1]（full 模式为 under_traded，fundamental 模式为估值/上修边际）
         """
-        gap_norm = float(np.clip(gap_raw / 0.60, 0.0, 1.0))
-        for_norm = float(np.clip(f_score / 100.0, 0.0, 1.0))
-        aux_norm = float(np.clip(aux_raw, 0.0, 1.0))
+        gap_norm = float(np.clip(safe_float(gap_raw, 0.0) / 0.60, 0.0, 1.0))
+        for_norm = float(np.clip(safe_float(f_score, 0.0) / 100.0, 0.0, 1.0))
+        aux_norm = float(np.clip(safe_float(aux_raw, 0.0), 0.0, 1.0))
 
         if mode == "fundamental":
             composite = 0.50 * gap_norm + 0.30 * for_norm + 0.20 * aux_norm
@@ -95,9 +100,17 @@ class ExpectationGapScorer:
     @staticmethod
     def _zscore(values: list[float]) -> list[float]:
         arr = np.array(values, dtype=float)
-        if len(arr) <= 1 or np.std(arr) < 1e-8:
+        finite_mask = np.isfinite(arr)
+        finite_vals = arr[finite_mask]
+        if len(finite_vals) <= 1:
             return [0.0] * len(arr)
-        return ((arr - np.mean(arr)) / np.std(arr)).tolist()
+        std = float(np.std(finite_vals))
+        if not np.isfinite(std) or std < 1e-8:
+            return [0.0] * len(arr)
+        mean = float(np.mean(finite_vals))
+        out = np.zeros(len(arr), dtype=float)
+        out[finite_mask] = (finite_vals - mean) / std
+        return out.tolist()
 
     def evaluate_all(self, events: list[EarningsEventSnapshot]) -> EvaluationOutcome:
         """全量评估：保留通过榜、被门禁拦截清单、以及未达超预期阈值清单。"""

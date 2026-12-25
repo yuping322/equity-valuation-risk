@@ -6,7 +6,13 @@ LLM-free Python engine module.
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import finite_float as _common_finite_float, atomic_write_json, safe_float, safe_int
+from equity_valuation_risk.common.numerics import (
+    atomic_write_json,
+    finite_float as _common_finite_float,
+    safe_float,
+    safe_int,
+    strict_json_dumps,
+)
 
 from collections.abc import Sequence
 
@@ -102,7 +108,7 @@ def _clamp(x: float, lo: float, hi: float) -> float:
 
 def _score_from_ratio(r: Optional[float], good: Tuple[float, float], bad: Tuple[float, float]) -> float:
     """Map a ratio to [0,1]. Supports both higher-is-better (good[1] > bad[0]) and lower-is-better (good[1] <= bad[0])."""
-    if r is None or math.isnan(r):
+    if r is None or isinstance(r, bool) or not math.isfinite(r):
         return 0.5
     # Lower-is-better (e.g., goodwill/equity: good=(0.0, 0.05), bad=(0.35, 0.6))
     if good[1] <= bad[0]:
@@ -155,7 +161,7 @@ class EvidenceItem:
     payload: Dict[str, Any]
 
     def to_jsonl(self) -> str:
-        return json.dumps(
+        return strict_json_dumps(
             {
                 "id": self.id,
                 "source": self.source,

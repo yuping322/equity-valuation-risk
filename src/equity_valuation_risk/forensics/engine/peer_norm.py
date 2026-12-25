@@ -12,12 +12,11 @@ peer-relative outlier flags that:
 
 from __future__ import annotations
 
-import math
 import statistics
 from typing import Any
 
 from .scoring import band, clamp
-from equity_valuation_risk.common.numerics import safe_float
+from equity_valuation_risk.common.numerics import safe_float, finite_float
 
 # (metric_key, source_dict: 'signals'|'point_scores', higher_is_riskier, weight)
 PEER_METRICS: list[tuple[str, str, bool, float]] = [
@@ -140,20 +139,24 @@ def _midrank_percentile(value: float, values: list[float], higher_is_riskier: bo
 
 def _robust_zscore(value: float, values: list[float], higher_is_riskier: bool = True) -> float:
     """Compute MAD-based robust z-score clipped to [-3, +3] (positive = riskier than peer median)."""
-    if len(values) < 3:
+    val_f = finite_float(value)
+    if val_f is None:
         return 0.0
-    med = statistics.median(values)
-    abs_devs = [abs(v - med) for v in values]
+    clean_vals = [v for raw in values if (v := finite_float(raw)) is not None]
+    if len(clean_vals) < 3:
+        return 0.0
+    med = statistics.median(clean_vals)
+    abs_devs = [abs(v - med) for v in clean_vals]
     mad = statistics.median(abs_devs)
     scale = 1.4826 * mad
     if scale < 1e-6:
         try:
-            scale = statistics.pstdev(values)
+            scale = statistics.pstdev(clean_vals)
         except statistics.StatisticsError:
             scale = 0.0
     if scale < 1e-6:
         return 0.0
-    z = (value - med) / scale
+    z = (val_f - med) / scale
     if not higher_is_riskier:
         z = -z
     return round(max(-3.0, min(3.0, z)), 2)
@@ -176,13 +179,8 @@ def evaluate_peer_percentile_flags(
     flags: list[dict[str, Any]] = []
 
     for metric, raw_val in subject_metrics.items():
-        if raw_val is None:
-            continue
-        try:
-            val = float(raw_val)
-        except (TypeError, ValueError):
-            continue
-        if math.isnan(val):
+        val = finite_float(raw_val)
+        if val is None:
             continue
 
         raw_dist = peer_distributions.get(metric)
@@ -190,13 +188,8 @@ def evaluate_peer_percentile_flags(
             continue
         dist: list[float] = []
         for item in raw_dist:
-            if item is None:
-                continue
-            try:
-                f = float(item)
-            except (TypeError, ValueError):
-                continue
-            if not math.isnan(f):
+            f = finite_float(item)
+            if f is not None:
                 dist.append(f)
         if len(dist) < 3:
             continue
@@ -237,14 +230,7 @@ def evaluate_peer_percentile_flags(
 
 def _extract_val(rec: dict[str, Any], key: str, source: str) -> float | None:
     container = rec.get(source) or {}
-    v = container.get(key)
-    if v is None:
-        return None
-    try:
-        f = float(v)
-        return None if math.isnan(f) else f
-    except (TypeError, ValueError):
-        return None
+    return finite_float(container.get(key))
 
 
 def apply_cross_sectional_peer_normalization(

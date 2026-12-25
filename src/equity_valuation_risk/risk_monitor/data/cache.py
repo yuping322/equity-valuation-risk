@@ -9,6 +9,8 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+
+from equity_valuation_risk.common.numerics import strict_json_dumps
 from typing import Any
 
 
@@ -90,7 +92,7 @@ class TTLCache:
                 ON CONFLICT(cache_key)
                 DO UPDATE SET payload_json = excluded.payload_json, expires_at = excluded.expires_at
                 """,
-                (key, json.dumps(value, ensure_ascii=False, default=str), expires_at),
+                (key, strict_json_dumps(value, ensure_ascii=False, default=str), expires_at),
             )
             self.conn.commit()
 

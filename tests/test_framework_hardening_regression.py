@@ -840,12 +840,17 @@ def test_round5_framework_architecture_invariants():
     unsafe_cast_dict_get_hits: list[str] = []
     unsafe_cast_or_chain_hits: list[str] = []
     http_no_timeout_hits: list[str] = []
+    standalone_isnan_hits: list[str] = []
+    sqlite_no_busy_timeout_hits: list[str] = []
 
     st_re = re.compile(r"""["']ST["']\s+in\s+[^\n]*\.upper\(\)""")
 
-    for py_file in sorted(src_root.rglob("*.py")):
-        rel = str(py_file.relative_to(src_root))
-        if rel == "common/numerics.py":
+    tools_root = Path(__file__).resolve().parents[1] / "tools"
+    scan_files = sorted(src_root.rglob("*.py")) + (sorted(tools_root.rglob("*.py")) if tools_root.is_dir() else [])
+    repo_root = Path(__file__).resolve().parents[1]
+    for py_file in scan_files:
+        rel = str(py_file.relative_to(repo_root))
+        if rel.endswith("common/numerics.py"):
             continue
         code = py_file.read_text(encoding="utf-8")
         lines = code.splitlines()
@@ -966,6 +971,33 @@ def test_round5_framework_architecture_invariants():
                 if is_http and not any(kw.arg == "timeout" for kw in node.keywords):
                     http_no_timeout_hits.append(f"{rel}:{node.lineno}")
 
+            # 11. Standalone math.isnan / np.isnan in src/ without paired isinf or np.all(...) (leaks Inf; use isfinite/finite_float)
+            if (
+                rel.startswith("src/")
+                and isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "isnan"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in ("math", "np")
+            ):
+                line_src = lines[node.lineno - 1]
+                if "isinf" not in line_src and "np.all(" not in line_src:
+                    standalone_isnan_hits.append(f"{rel}:{node.lineno}")
+
+            # 12. Every sqlite3.connect() in src/ must configure PRAGMA busy_timeout
+            if (
+                rel.startswith("src/")
+                and isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "connect"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "sqlite3"
+            ):
+                lo = max(0, node.lineno - 1)
+                hi = min(len(lines), node.lineno + 10)
+                if "busy_timeout" not in "\n".join(lines[lo:hi]):
+                    sqlite_no_busy_timeout_hits.append(f"{rel}:{node.lineno}")
+
     assert not bare_except_hits, f"Bare except found: {bare_except_hits}"
     assert not naive_now_hits, f"Naive datetime.now() found: {naive_now_hits}"
     assert not st_substr_hits, f"Substring ST check found: {st_substr_hits}"
@@ -976,6 +1008,8 @@ def test_round5_framework_architecture_invariants():
     assert not unsafe_cast_dict_get_hits, f"Unsafe float/int(d.get(k, num)) found: {unsafe_cast_dict_get_hits}"
     assert not unsafe_cast_or_chain_hits, f"Unsafe float/int(x or ...) found: {unsafe_cast_or_chain_hits}"
     assert not http_no_timeout_hits, f"HTTP call without timeout= found: {http_no_timeout_hits}"
+    assert not standalone_isnan_hits, f"Standalone math/np.isnan without isinf found: {standalone_isnan_hits}"
+    assert not sqlite_no_busy_timeout_hits, f"sqlite3.connect() without PRAGMA busy_timeout found: {sqlite_no_busy_timeout_hits}"
 
 
 def test_round8_adversarial_nan_inf_fuzz_across_core_engines():
@@ -1111,3 +1145,166 @@ def test_round8_adversarial_nan_inf_fuzz_across_core_engines():
         "assumptions": {"wacc": float("nan"), "terminal_growth": float("nan"), "tax_rate": float("nan"), "projection_years": 5},
     })
     _assert_all_finite(v_summary, "valuation_engine")
+
+
+def test_round9_financial_fetcher_corrupted_cache_recovers(tmp_path: Path, monkeypatch):
+    """Corrupted/truncated disk cache JSON must not crash ForensicsFinancialFetcher; it should fall back to fetch."""
+    from equity_valuation_risk.forensics.adapters.financial_fetcher import ForensicsFinancialFetcher
+
+    bad_cache = tmp_path / "600519.json"
+    bad_cache.write_text("{truncated_json", encoding="utf-8")
+
+    fetcher = ForensicsFinancialFetcher(cache_dir=tmp_path)
+    monkeypatch.setattr(
+        fetcher,
+        "_fetch_lixinger_statements",
+        lambda code: {"name": "Kweichow Moutai", "industry_name": "Baijiu", "fs_rows": [{"date": "2024-12-31"}]},
+    )
+    bundle = fetcher.fetch_bundle("600519.SH", use_cache=True)
+    assert bundle["from_cache"] is False
+    assert bundle["name"] == "Kweichow Moutai"
+
+
+def test_round9_quarterly_drift_and_dividend_quality_hostile_nan_inf():
+    """quarterly_drift and dividend_quality must not crash or emit NaN/Inf on hostile inputs."""
+    import math
+    from dataclasses import asdict, is_dataclass
+
+    from equity_valuation_risk.core.capital_allocation.dividend_quality import (
+        AnnualCapitalFlowPoint,
+        evaluate_dividend_quality,
+    )
+    from equity_valuation_risk.deep_research.quarterly_drift import QuarterlyPoint, detect_quarterly_drift
+
+    def _assert_finite(obj: object, label: str) -> None:
+        if is_dataclass(obj) and not isinstance(obj, type):
+            obj = asdict(obj)
+        if isinstance(obj, float):
+            assert math.isfinite(obj), f"{label} emitted non-finite float: {obj}"
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                _assert_finite(v, f"{label}.{k}")
+        elif isinstance(obj, (list, tuple)):
+            for idx, v in enumerate(obj):
+                _assert_finite(v, f"{label}[{idx}]")
+
+    q_res = detect_quarterly_drift([
+        QuarterlyPoint(period_end="2024-03-31", revenue=100.0, gross_profit=30.0, net_income=8.0, gross_margin=0.30),
+        QuarterlyPoint(period_end="2024-06-30", revenue=0.0, gross_profit=0.0, net_income=0.0, gross_margin=0.0),
+        QuarterlyPoint(period_end="2025-03-31", revenue=float("nan"), gross_profit=float("inf"), net_income=float("-inf"), gross_margin=float("nan")),
+    ])
+    _assert_finite(q_res, "quarterly_drift")
+
+    d_res = evaluate_dividend_quality([
+        AnnualCapitalFlowPoint(fiscal_year=2022, operating_cash_flow=float("nan"), capex=1.0, cash_dividends_paid=10.0, net_profit_parent=20.0, total_debt=float("nan"), short_term_debt=0.0, cash_and_equivalents=5.0, shares_outstanding=100.0),
+        AnnualCapitalFlowPoint(fiscal_year=2023, operating_cash_flow=float("inf"), capex=float("nan"), cash_dividends_paid=float("nan"), net_profit_parent=float("-inf"), total_debt=10.0, short_term_debt=float("inf"), cash_and_equivalents=float("nan"), shares_outstanding=0.0),
+        AnnualCapitalFlowPoint(fiscal_year=2024, operating_cash_flow=0.0, capex=0.0, cash_dividends_paid=0.0, net_profit_parent=0.0, total_debt=0.0, short_term_debt=0.0, cash_and_equivalents=0.0, shares_outstanding=0.0),
+    ])
+    _assert_finite(d_res, "dividend_quality")
+
+
+def test_round10_peer_norm_robust_zscore_nan_safe():
+    """_robust_zscore must return 0.0 on NaN value and filter NaN/Inf from peer distribution."""
+    from equity_valuation_risk.forensics.engine.peer_norm import _robust_zscore
+
+    assert _robust_zscore(float("nan"), [1.0, 2.0, 3.0, 4.0]) == 0.0
+    z = _robust_zscore(10.0, [1.0, 2.0, float("nan"), 3.0, float("inf"), 4.0])
+    assert z > 0.0 and z <= 3.0
+
+
+def test_round11_earnings_scorer_and_peer_norm_hostile_nan_inf():
+    """ExpectationGapScorer and peer_norm must never emit NaN/Inf on hostile inputs."""
+    import math
+    from datetime import date, datetime
+
+    from equity_valuation_risk.earnings.domain.models import EarningsEventSnapshot
+    from equity_valuation_risk.earnings.domain.scorer import ExpectationGapScorer
+    from equity_valuation_risk.forensics.engine.peer_norm import evaluate_peer_percentile_flags
+
+    # Engine 17: ExpectationGapScorer with NaN/Inf in valuation_percentile, revision_up_diffusion, consensus_np
+    events = [
+        EarningsEventSnapshot(
+            stock_code="600001.SH",
+            stock_name="AlphaCo",
+            notice_datetime=datetime(2026, 4, 15, 18, 0),
+            t0_trade_date=date(2026, 4, 16),
+            report_period="2026Q1",
+            forecast_np_mid=5000.0,
+            forecast_np_yoy=0.50,
+            forecast_deducted_np_mid=4800.0,
+            consensus_np=3000.0,
+            valuation_percentile=float("nan"),
+            revision_up_diffusion=float("inf"),
+            t0_close_return=float("nan"),
+            t0_vol_ratio_20d=float("inf"),
+        ),
+        EarningsEventSnapshot(
+            stock_code="600002.SH",
+            stock_name="BetaCo",
+            notice_datetime=datetime(2026, 4, 15, 18, 0),
+            t0_trade_date=date(2026, 4, 16),
+            report_period="2026Q1",
+            forecast_np_mid=8000.0,
+            forecast_np_yoy=0.60,
+            forecast_deducted_np_mid=7600.0,
+            consensus_np=4000.0,
+            valuation_percentile=0.35,
+            revision_up_diffusion=0.70,
+        ),
+        EarningsEventSnapshot(
+            stock_code="600003.SH",
+            stock_name="GammaCo",
+            notice_datetime=datetime(2026, 4, 15, 18, 0),
+            t0_trade_date=date(2026, 4, 16),
+            report_period="2026Q1",
+            forecast_np_mid=12000.0,
+            forecast_np_yoy=0.75,
+            forecast_deducted_np_mid=11500.0,
+            consensus_np=5000.0,
+            valuation_percentile=0.25,
+            revision_up_diffusion=0.80,
+        ),
+    ]
+    for mode in ("fundamental", "full"):
+        scorer = ExpectationGapScorer(mode=mode)
+        out = scorer.evaluate_all(events)
+        assert len(out.passed) == 3
+        for cand in out.passed:
+            assert math.isfinite(cand.final_score)
+            assert math.isfinite(cand.gap_magnitude_raw)
+            assert math.isfinite(cand.under_traded_raw)
+            for v in cand.details.values():
+                if isinstance(v, float):
+                    assert math.isfinite(v)
+
+    # Engine 18: evaluate_peer_percentile_flags rejects Inf in subject and peer distribution
+    flags = evaluate_peer_percentile_flags(
+        subject_metrics={"ar_days": float("inf"), "ocf_to_ni": float("-inf"), "goodwill_pct": 0.6},
+        peer_distributions={
+            "ar_days": [10.0, 12.0, 15.0, float("inf")],
+            "ocf_to_ni": [0.8, 0.9, 1.0, float("nan")],
+            "goodwill_pct": [0.05, 0.06, 0.07, 0.08, float("inf")],
+        },
+        peer_group="TestGroup",
+    )
+    for fl in flags:
+        assert math.isfinite(fl["value"])
+        assert math.isfinite(fl["percentile"])
+        assert math.isfinite(fl["robust_zscore"])
+        assert math.isfinite(fl["peer_median"])
+
+
+def test_round11_event_store_busy_timeout_and_cache_strict_json(tmp_path: Path):
+    """ResearchEventStore must set PRAGMA busy_timeout and TTLCache must sanitize NaN to null."""
+    from equity_valuation_risk.research.event_store import ResearchEventStore
+    from equity_valuation_risk.risk_monitor.data.cache import TTLCache
+
+    store = ResearchEventStore(tmp_path / "research")
+    with store._connect() as conn:
+        timeout_ms = conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+        assert timeout_ms >= 5000
+
+    with TTLCache(tmp_path / "rm_cache.db") as cache:
+        cache.set("k1", {"val": float("nan"), "inf": float("inf"), "ok": 1.5}, ttl_seconds=60)
+        got = cache.get("k1")
+        assert got == {"val": None, "inf": None, "ok": 1.5}

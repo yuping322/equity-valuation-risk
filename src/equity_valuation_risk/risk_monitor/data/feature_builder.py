@@ -225,17 +225,18 @@ class FeatureBuilder:
             rets = [
                 (closes[i] / closes[i - 1] - 1.0)
                 for i in range(max(1, len(closes) - 20), len(closes))
-                if closes[i - 1] > 0
+                if math.isfinite(closes[i]) and math.isfinite(closes[i - 1]) and closes[i - 1] > 0
             ]
             if len(rets) >= 2:
                 mean_r = sum(rets) / len(rets)
                 var = sum((r - mean_r) ** 2 for r in rets) / (len(rets) - 1)
-                bundle.features["volatility_20d"] = FeatureValue(
-                    value=round(math.sqrt(var) * math.sqrt(252), 6),
-                    as_of=bundle.as_of_date,
-                    source="lixinger:candlestick",
-                    quality="ok",
-                )
+                if math.isfinite(var) and var >= 0.0:
+                    bundle.features["volatility_20d"] = FeatureValue(
+                        value=round(math.sqrt(var) * math.sqrt(252), 6),
+                        as_of=bundle.as_of_date,
+                        source="lixinger:candlestick",
+                        quality="ok",
+                    )
 
         # Board-aware limit-down streak, limit-up open board count, upper shadow, open gap, intraday drawdown
         limit_pct = bundle.security.limit_pct

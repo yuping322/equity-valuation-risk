@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from equity_valuation_risk.common.numerics import finite_float, is_cn_st_name
+
 from .models import EarningsEventSnapshot, GateAction, GateResult
 
 
@@ -51,19 +53,10 @@ class FailureModeGates:
         hard_vetoed = False
 
         # 0. ST / 退市风险股拦截 (Hard Veto)
-        if self.cfg.enable_st_gate:
-            import re
-
-            raw_name = (ev.stock_name or "").strip()
-            name_upper = raw_name.upper().replace(" ", "")
-            if (
-                re.search(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", raw_name, re.IGNORECASE)
-                or "*ST" in name_upper
-                or "退" in name_upper
-            ):
-                hard_vetoed = True
-                reasons.append(f"ST/退市风险股拦截({ev.stock_name})")
-                risk_tags.append("st_delist_risk")
+        if self.cfg.enable_st_gate and is_cn_st_name(ev.stock_name):
+            hard_vetoed = True
+            reasons.append(f"ST/退市风险股拦截({ev.stock_name})")
+            risk_tags.append("st_delist_risk")
 
         # 1. 涨幅透支保护 (Hard Veto)
         if self.cfg.enable_overbought_gate:
@@ -120,32 +113,35 @@ class FailureModeGates:
                 risk_tags.append("stale_consensus")
 
         # 5. 估值天花板 (Soft Downgrade，来自 failure_patterns.json)
+        val_pct = finite_float(ev.valuation_percentile)
         if (
             self.cfg.enable_valuation_ceiling_gate
-            and ev.valuation_percentile is not None
-            and ev.valuation_percentile > self.cfg.max_valuation_percentile
+            and val_pct is not None
+            and val_pct > self.cfg.max_valuation_percentile
         ):
             if not hard_vetoed:
                 action = GateAction.SOFT_DOWNGRADE
                 multiplier *= 0.75
-            reasons.append(f"估值天花板(历史分位={ev.valuation_percentile:.0%})")
+            reasons.append(f"估值天花板(历史分位={val_pct:.0%})")
             risk_tags.append("valuation_ceiling")
 
         # 6. 微利低基数噪音降权 (Soft Downgrade)
+        mid_np = finite_float(ev.forecast_np_mid)
         if (
             self.cfg.enable_tiny_profit_gate
-            and 0 < ev.forecast_np_mid < self.cfg.min_forecast_np_wan
+            and mid_np is not None
+            and 0 < mid_np < self.cfg.min_forecast_np_wan
         ):
             if not hard_vetoed:
                 action = GateAction.SOFT_DOWNGRADE
                 multiplier *= 0.70
             reasons.append(
-                f"微利低基数噪音(预告归母仅{ev.forecast_np_mid:.1f}万 < {self.cfg.min_forecast_np_wan:.0f}万)"
+                f"微利低基数噪音(预告归母仅{mid_np:.1f}万 < {self.cfg.min_forecast_np_wan:.0f}万)"
             )
             risk_tags.append("tiny_profit_base")
 
         # 7. 上年同期极低基数提示（仅标红提示，不否决不降权，便于主观复核）
-        anchor = ev.consensus_np if ev.consensus_np is not None else ev.implied_anchor_np
+        anchor = finite_float(ev.consensus_np if ev.consensus_np is not None else ev.implied_anchor_np)
         if anchor is not None and abs(anchor) < 500.0:
             risk_tags.append(f"low_prior_base(锚={anchor:.1f}万)")
 

@@ -529,7 +529,17 @@ class ForensicsFinancialFetcher:
         code, secucode, _ = normalize_cn_symbol(symbol)
         cache_file = (self.cache_dir / f"{code}.json") if self.cache_dir else None
         if use_cache and cache_file and cache_file.exists():
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            try:
+                raw_cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError):
+                raw_cached = None
+            if isinstance(raw_cached, dict):
+                cached = raw_cached
+            else:
+                cached = None
+        else:
+            cached = None
+        if cached is not None and cache_file is not None:
             if name_hint and not cached.get("name"):
                 cached["name"] = name_hint
             if industry_hint and not cached.get("industry_name"):

@@ -26,7 +26,7 @@ from typing import Any, ClassVar, Dict, List, Optional, Tuple
 import requests
 
 from equity_valuation_risk.common.paths import valuation_peers_cache_dir
-from equity_valuation_risk.common.numerics import atomic_write_json, safe_float
+from equity_valuation_risk.common.numerics import finite_float, atomic_write_json, safe_float
 
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (compatible; Google-Agent; "
@@ -477,10 +477,16 @@ class AkShareAdapter:
             return []
 
         if target_mv_yi is not None and math.isfinite(target_mv_yi) and target_mv_yi > 0:
-            with_mv = [c for c in cleaned if (c.get("_mv_yi") or 0.0) > 0]
+            with_mv = [
+                c for c in cleaned
+                if (mv_val := finite_float(c.get("_mv_yi"))) is not None and mv_val > 0
+            ]
             if with_mv:
                 def _dist(item: Dict[str, Any]) -> float:
-                    return abs(math.log(max(float(item["_mv_yi"]), 1e-3) / target_mv_yi))
+                    mv_val = finite_float(item.get("_mv_yi"))
+                    if mv_val is None or mv_val <= 0:
+                        return float("inf")
+                    return abs(math.log(max(mv_val, 1e-3) / target_mv_yi))
 
                 band_tight = [c for c in with_mv if 0.2 * target_mv_yi <= float(c["_mv_yi"]) <= 5.0 * target_mv_yi]
                 if len(band_tight) >= min_peers:

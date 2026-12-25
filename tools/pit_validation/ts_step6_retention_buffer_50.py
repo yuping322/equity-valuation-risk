@@ -166,7 +166,7 @@ def style_sheet(ws, df: pd.DataFrame, header_color: str = "0F172A"):
             c.font, c.border = body_font, border
             if ri % 2 == 1:
                 c.fill = zebra
-            c.alignment = Alignment(horizontal="right" if isinstance(v, (int, float)) else "left", vertical="center")
+            c.alignment = Alignment(horizontal="right" if (isinstance(v, (int, float)) and not isinstance(v, bool)) else "left", vertical="center")
     ws.freeze_panes = "A2"
     ws.auto_filter.ref = f"A1:{get_column_letter(len(cols))}{len(df) + 1}"
     for ci, col in enumerate(cols, 1):

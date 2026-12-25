@@ -16,17 +16,11 @@ from equity_valuation_risk.earnings.storage.providers import MarketDataProvider
 from equity_valuation_risk.earnings.storage.tushare_akshare_provider import (
     resolve_candidate_periods,
 )
-from equity_valuation_risk.common.numerics import safe_int
+from equity_valuation_risk.common.numerics import finite_float, safe_int
 
 
 def _to_float(val: Any) -> float | None:
-    if val is None or isinstance(val, bool) or val == "" or (isinstance(val, float) and np.isnan(val)):
-        return None
-    try:
-        num = float(val)
-        return num if np.isfinite(num) else None
-    except (TypeError, ValueError):
-        return None
+    return finite_float(val)
 
 
 def _normalize_code(raw_code: str) -> tuple[str, str]:

@@ -5,7 +5,7 @@ Retention-Buffered Rebalance Diff Generator (KEEP / SELL / BUY), and Mark-to-Mar
 from __future__ import annotations
 
 import argparse
-import json
+from equity_valuation_risk.common.numerics import atomic_write_json
 from pathlib import Path
 from typing import Any
 
@@ -230,9 +230,7 @@ def main():
             use_v3_guard=use_v3,
         )
         mtm = mark_to_market(ledger, asof_px_map, asof_d)
-        (args.out_dir / f"paper_ledger_{pid}_{latest_t0}.json").write_text(
-            json.dumps(ledger, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
-        )
+        atomic_write_json(args.out_dir / f"paper_ledger_{pid}_{latest_t0}.json", ledger)
         mtm.to_csv(args.out_dir / f"paper_mtm_{pid}_{asof_d}.csv", index=False, encoding="utf-8-sig")
         print(
             f"[OK] {pid}: {len(mtm)} stocks (retained {ledger['retained_count']}) | "

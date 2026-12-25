@@ -60,7 +60,7 @@ class OOSBacktester:
                 for p in picks:
                     fwd = self.provider.fetch_forward_returns(p.snapshot.stock_code, d, horizons)
                     for h in horizons:
-                        if h in fwd and not np.isnan(fwd[h]):
+                        if h in fwd and np.isfinite(fwd[h]):
                             returns_by_h[h].append(fwd[h])
 
             row = {"Experiment": exp_name, "Total_Trades": len(returns_by_h[horizons[0]])}

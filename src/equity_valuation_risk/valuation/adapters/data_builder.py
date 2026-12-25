@@ -332,22 +332,31 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
 
     # 4. Derive 3-5Y Historical Baseline Assumptions with Turnaround & Cyclical Mean-Reversion Guards
     annuals = [r for r in fs_rows if r.get("date", "").endswith("12-31")]
-    hist_revs = [r["revenue"] for r in annuals if r.get("revenue") and r["revenue"] > 0]
+    hist_revs = [
+        rev
+        for r in annuals
+        if (rev := finite_float(r.get("revenue"))) is not None and rev > 0
+    ]
     hist_cagr = 0.06
     if len(hist_revs) >= 2:
         years_span = len(hist_revs) - 1
         raw_cagr = (hist_revs[-1] / hist_revs[0]) ** (1.0 / years_span) - 1.0
-        hist_cagr = max(-0.05, min(0.22, raw_cagr))
+        if math.isfinite(raw_cagr):
+            hist_cagr = max(-0.05, min(0.22, raw_cagr))
 
     # Recent YoY revenue momentum check (prevent extrapolating boom growth during severe downturn)
     recent_rev_growth = None
     if len(hist_revs) >= 2 and hist_revs[-2] > 0:
-        recent_rev_growth = (hist_revs[-1] / hist_revs[-2]) - 1.0
+        _rg = (hist_revs[-1] / hist_revs[-2]) - 1.0
+        recent_rev_growth = _rg if math.isfinite(_rg) else None
 
     hist_margins = [
-        r["ebit"] / r["revenue"]
+        ebit_v / rev_v
         for r in annuals
-        if r.get("ebit") is not None and r.get("revenue") and r["revenue"] > 0
+        if (ebit_v := finite_float(r.get("ebit"))) is not None
+        and (rev_v := finite_float(r.get("revenue"))) is not None
+        and rev_v > 0
+        and math.isfinite(ebit_v / rev_v)
     ]
     ltm_margin = (ebit_m / rev_m) if (ebit_m is not None and rev_m and rev_m > 0) else None
     hist_med_margin = statistics.median(hist_margins) if hist_margins else (ltm_margin if ltm_margin is not None else 0.12)

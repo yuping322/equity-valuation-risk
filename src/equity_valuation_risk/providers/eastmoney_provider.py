@@ -11,6 +11,7 @@ from typing import Any
 
 import requests
 
+from equity_valuation_risk.common.numerics import safe_float
 from equity_valuation_risk.core.ledger import is_pit_available
 
 from .cache import RateLimiter, TTLCache
@@ -609,9 +610,9 @@ class EastMoneyProvider:
                 "eastmoney:push2 quote reflects latest market snapshot rather than historical as_of price"
             )
 
-        price = float(quote.get("price") or 0.0)
-        shares_outstanding = float(quote.get("shares_outstanding") or 0.0)
-        market_cap = float(quote.get("market_cap") or 0.0)
+        price = safe_float(quote.get("price"), 0.0)
+        shares_outstanding = safe_float(quote.get("shares_outstanding"), 0.0)
+        market_cap = safe_float(quote.get("market_cap"), 0.0)
         if shares_outstanding <= 0.0:
             shares_outstanding = self._fetch_total_shares_fallback(
                 em_code, as_of_date, pit_merged_rows, warnings

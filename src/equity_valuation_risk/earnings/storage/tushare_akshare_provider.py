@@ -4,12 +4,11 @@ import os
 import time
 from datetime import date, datetime, timedelta
 
-import numpy as np
 import pandas as pd
 
 from equity_valuation_risk.earnings.domain.models import EarningsEventSnapshot
 from equity_valuation_risk.earnings.storage.providers import MarketDataProvider
-from equity_valuation_risk.common.numerics import safe_int
+from equity_valuation_risk.common.numerics import finite_float, safe_int
 
 
 def resolve_candidate_periods(trade_date: date) -> list[str]:
@@ -220,8 +219,8 @@ class TushareAkshareProvider(MarketDataProvider):
                 if ak_df is not None and not ak_df.empty and "年度" in ak_df.columns:
                     row = ak_df[ak_df["年度"].astype(str).str.contains(report_year)]
                     if not row.empty:
-                        val = float(row.iloc[0].get("均值", np.nan))
-                        if not np.isnan(val):
+                        val = finite_float(row.iloc[0].get("均值"))
+                        if val is not None:
                             np_wan = val * 1e4
                             cnt = safe_int(row.iloc[0].get("预测机构数"), 1)
                             days = 30
