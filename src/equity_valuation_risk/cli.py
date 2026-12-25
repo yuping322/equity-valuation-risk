@@ -41,6 +41,7 @@ Daily & Weekly Subjective Fundamental Workflows:
   watch       Earnings time-window two-stage watcher (watch earnings)
   research    Unified deep research workbench (deep / init / run / fqe / cpe-init / cpe-seed / qa / memo)
   thesis      Subjective investment thesis & hard-falsifier ledger (init / review)
+  notify      Send DingTalk/Feishu/WeCom/generic JSON webhook notifications (no-op if unset)
 
 Unified Core Commands (independent):
   evaluate    Run full 3-stage deterministic pipeline (Gate -> Normalizer -> Expectations)
@@ -355,6 +356,7 @@ def _dispatch_screen(args: list[str]) -> int:
     parser.add_argument("--max-per-macro", type=int, default=0, help="Max featured picks per macro bucket (0 disables cap).")
     parser.add_argument("--include-financial", action="store_true", help="Include banking/insurance/brokerage stocks.")
     parser.add_argument("--no-val-history", action="store_true", help="Skip 5Y valuation percentile sampling.")
+    parser.add_argument("--no-daily-52w", action="store_true", help="Skip 52W daily qfq high/low cache refresh.")
     parser.add_argument(
         "--forensics-preset",
         choices=["standard", "strict_smallcap"],
@@ -402,6 +404,7 @@ def _dispatch_screen(args: list[str]) -> int:
             cache_dir=ns.cache_dir or (Path(ns.snapshot_dir or ns.out_dir) / "cache"),
             exclude_financial=not ns.include_financial,
             fetch_val_history=not ns.no_val_history,
+            fetch_daily_52w=not ns.no_daily_52w,
             evaluate_evr_gates=not ns.no_evr_gate,
             forensics_preset=ns.forensics_preset,
         )
@@ -642,9 +645,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         rc = earnings_main(rest)
         return 0 if rc is None else int(rc)
+    if domain == "notify":
+        from equity_valuation_risk.common.notify_webhook import main as notify_main
+
+        rc = notify_main(rest)
+        return 0 if rc is None else int(rc)
 
     print(
-        f"Unknown command: {domain!r}. Use 'doctor', 'screen', 'watch', 'research', 'thesis', "
+        f"Unknown command: {domain!r}. Use 'doctor', 'screen', 'watch', 'research', 'thesis', 'notify', "
         "'evaluate', 'gate', 'dossier', 'export-fpe', 'benchmark', 'valuation', 'risk', 'forensics', or 'earnings'.",
         file=sys.stderr,
     )

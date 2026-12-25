@@ -258,11 +258,11 @@ def _load_or_update_daily_52w_qfq(
                     day_results.append((td, d_rows, adj_map))
     else:
         for td in days_1y:
-            td, d_rows, adj_map, err = _fetch_day(td)
+            ret_td, d_rows, adj_map, err = _fetch_day(td)
             if err:
                 warnings.append(err)
             elif d_rows and adj_map:
-                day_results.append((td, d_rows, adj_map))
+                day_results.append((ret_td, d_rows, adj_map))
 
     day_results.sort(key=lambda x: x[0])
     agg: dict[str, list[float]] = {}
@@ -1207,7 +1207,7 @@ def build_ashare_market_snapshot(
                 tp,
                 "fina_indicator_vip",
                 p,
-                "ts_code,ann_date,end_date,update_flag,profit_dedt,dt_netprofit_yoy,tr_yoy,grossprofit_margin,roic,debt_to_assets,ocfps,q_dtprofit,q_dtprofit_yoy",
+                "ts_code,ann_date,end_date,update_flag,profit_dedt,dt_netprofit_yoy,tr_yoy,grossprofit_margin,roic,roe,debt_to_assets,ocfps,q_dtprofit,q_dtprofit_yoy",
                 warnings,
             )
         )
@@ -1406,6 +1406,9 @@ def build_ashare_market_snapshot(
         roic_ann = roic * ann_mult if roic is not None else None
         prev_roic = _finite_float(prev_fi.get("roic"))
         prev_roic_ann = prev_roic * ann_mult if prev_roic is not None else None
+        prev_roe = _finite_float(prev_fi.get("roe"))
+        prev_roe_ann = prev_roe * ann_mult if prev_roe is not None else None
+        prev_ocfps = _finite_float(prev_fi.get("ocfps"))
 
         prev_ar = _finite_float(prev_bs.get("accounts_receiv"))
         ar_yoy_pct = (
@@ -1497,6 +1500,8 @@ def build_ashare_market_snapshot(
                 gross_margin_chg_pp=gm_chg_pp,
                 roic_pct=roic_ann,
                 prev_roic_pct=prev_roic_ann,
+                prev_roe_ann_pct=prev_roe_ann,
+                prev_ocfps=prev_ocfps,
                 ar_yoy_pct=ar_yoy_pct,
                 ar_to_rev=ar_to_rev,
                 goodwill_to_equity=gw_to_eq,

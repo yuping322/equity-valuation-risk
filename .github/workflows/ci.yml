@@ -43,6 +43,7 @@ jobs:
           evr risk --help
           evr forensics --help
           evr earnings --help
+          evr notify --help
 
       - name: Gate 2 - Repository isolation & systemic invariant audit
         run: pytest -v tests/common/test_repo_isolation.py tests/common/test_systemic_invariants.py

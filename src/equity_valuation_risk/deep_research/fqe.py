@@ -746,11 +746,11 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
                 )
         # v3.1.2: Also check annualized interim net_income vs historical annual median
         if not cycle_triggered and isinstance(interim, dict):
-            ann_mult = _annualize_factor(str(interim.get("period") or ""))
+            interim_ann_mult = _annualize_factor(str(interim.get("period") or ""))
             i_ni_val = _num(interim.get("net_income"))
             all_fy_nis = [ni for p in periods if (ni := _num(p.get("net_income"))) is not None and ni > 0]
-            if ann_mult and i_ni_val is not None and i_ni_val > 0 and all_fy_nis:
-                ann_ni = i_ni_val * ann_mult
+            if interim_ann_mult and i_ni_val is not None and i_ni_val > 0 and all_fy_nis:
+                ann_ni = i_ni_val * interim_ann_mult
                 sorted_all = sorted(all_fy_nis)
                 med_all = sorted_all[len(sorted_all) // 2]
                 if med_all > 0 and (ann_ni / med_all) >= 1.65:

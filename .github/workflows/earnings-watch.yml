@@ -28,13 +28,20 @@ on:
         type: string
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: evr-state-writer
+  cancel-in-progress: false
+
+env:
+  STATE_BRANCH: evr-state
 
 jobs:
   earnings-watch:
     name: Watch A-Share Earnings Disclosures
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
 
     env:
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
@@ -54,25 +61,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .
 
-      - name: Restore Tier 2 weekly pool cache (read-only)
-        uses: actions/cache/restore@v4
-        with:
-          path: /tmp/evr_weekly_state
-          key: evr-weekly-state-readonly
-          restore-keys: |
-            evr-weekly-state-
-
-      - name: Restore SQLite event store state (outside git tree)
-        uses: actions/cache@v4
-        with:
-          path: /tmp/evr_watch_state
-          key: evr-watch-state-${{ github.run_id }}
-          restore-keys: |
-            evr-watch-state-
+      - name: Prepare isolated state branch (${{ env.STATE_BRANCH }})
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/evr_state_sync.sh prepare evr_state "$STATE_BRANCH"
 
       - name: Determine stage and run earnings watcher
+        id: watch
         run: |
-          mkdir -p reports/earnings /tmp/evr_watch_state
+          set -euo pipefail
+          mkdir -p evr_state/earnings/reports
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             STAGE="${{ github.event.inputs.stage || 'both' }}"
           elif [ "${{ github.event.schedule }}" = "0 0 * * 1-5" ]; then
@@ -80,17 +78,18 @@ jobs:
           else
             STAGE="fast"
           fi
+          echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
 
           ARGS=(
             watch earnings
             --stage "$STAGE"
-            --state-dir /tmp/evr_watch_state
-            --out-dir reports/earnings
+            --state-dir evr_state/earnings
+            --out-dir evr_state/earnings/reports
             --watchlist config/core_watchlist.json
             --lookback-days "${{ github.event.inputs.lookback_days || '2' }}"
           )
-          if [ -f /tmp/evr_weekly_state/latest_snapshot.json ]; then
-            ARGS+=(--pool-file /tmp/evr_weekly_state/latest_snapshot.json)
+          if [ -f evr_state/weekly/latest_snapshot.json ]; then
+            ARGS+=(--pool-file evr_state/weekly/latest_snapshot.json)
           fi
           if [ -n "${{ github.event.inputs.as_of }}" ]; then
             ARGS+=(--as-of "${{ github.event.inputs.as_of }}")
@@ -100,17 +99,52 @@ jobs:
           python - <<'PYTHON'
           import json
           from pathlib import Path
-          report, = Path("reports/earnings").glob("earnings_flash_*.json")
-          warnings = json.loads(report.read_text())["warnings"]
-          if any(w.startswith(("tushare:", "TUSHARE_TOKEN")) for w in warnings):
-              raise SystemExit("Incomplete Tushare coverage. Check the earnings report.")
+          reports = sorted(Path("evr_state/earnings/reports").glob("earnings_flash_*.json"))
+          if reports:
+              warnings = json.loads(reports[-1].read_text(encoding="utf-8")).get("warnings") or []
+              if any(str(w).startswith(("tushare:", "TUSHARE_TOKEN")) for w in warnings):
+                  raise SystemExit("Incomplete Tushare coverage. Check the earnings report.")
           PYTHON
+
+      - name: Persist earnings event store & reports to ${{ env.STATE_BRANCH }}
+        if: always() && steps.watch.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WATCH_STAGE: ${{ steps.watch.outputs.stage || 'fast' }}
+        run: |
+          bash scripts/evr_state_sync.sh commit evr_state "$STATE_BRANCH" "earnings(${WATCH_STAGE}): $(TZ=Asia/Shanghai date +%F) [run ${{ github.run_id }}]"
+
+      - name: Send webhook notification (if configured)
+        if: always()
+        env:
+          EVR_WEBHOOK_URL: ${{ secrets.EVR_WEBHOOK_URL }}
+          EVR_WEBHOOK_TYPE: ${{ secrets.EVR_WEBHOOK_TYPE }}
+          EVR_WEBHOOK_SECRET: ${{ secrets.EVR_WEBHOOK_SECRET }}
+          EVR_DINGTALK_WEBHOOK: ${{ secrets.EVR_DINGTALK_WEBHOOK }}
+          EVR_DINGTALK_SECRET: ${{ secrets.EVR_DINGTALK_SECRET }}
+          EVR_FEISHU_WEBHOOK: ${{ secrets.EVR_FEISHU_WEBHOOK }}
+          EVR_FEISHU_SECRET: ${{ secrets.EVR_FEISHU_SECRET }}
+          EVR_WECOM_WEBHOOK: ${{ secrets.EVR_WECOM_WEBHOOK }}
+          EVR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          WATCH_OUTCOME: ${{ steps.watch.outcome }}
+          WATCH_STAGE: ${{ steps.watch.outputs.stage || 'fast' }}
+        run: |
+          LEVEL="info"
+          TITLE="[EVR 财报监控/${WATCH_STAGE}] $(TZ=Asia/Shanghai date +%F) (${WATCH_OUTCOME})"
+          if [ "$WATCH_OUTCOME" != "success" ]; then
+            LEVEL="error"
+          fi
+          if [ -s /tmp/earnings_flash.md ]; then
+            evr notify --title "$TITLE" --level "$LEVEL" --markdown-file /tmp/earnings_flash.md
+          else
+            evr notify --title "$TITLE" --level "$LEVEL" --text "财报监控执行状态: ${WATCH_OUTCOME}"
+          fi
 
       - name: Upload earnings flash & official summaries
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: earnings-watch-${{ github.run_id }}
-          path: reports/earnings/
+          path: evr_state/earnings/reports/
           retention-days: 60
           if-no-files-found: warn

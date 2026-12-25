@@ -371,6 +371,7 @@ def run_weekly_screen(
     max_per_industry: int = 2,
     max_per_macro: int = 0,
     enforce_cyclical_guardrail: bool = True,
+    enforce_v3_dual_guardrail: bool = True,
     warnings: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run weekly 8-track subjective screen, diff against prior week, and write Markdown/JSON/CSV."""
@@ -442,6 +443,8 @@ def run_weekly_screen(
         if len(featured_new) >= max_total_new or str(row["ticker"]) in seen_featured:
             return False
         if enforce_cyclical_guardrail and row.get("cyclical_guardrail_pass") is False:
+            return False
+        if enforce_v3_dual_guardrail and row.get("v3_dual_guardrail_pass") is False:
             return False
         if ind_cap is not None and featured_ind_counts[_ind_key(row)] >= ind_cap:
             return False

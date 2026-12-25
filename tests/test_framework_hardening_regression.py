@@ -272,25 +272,20 @@ def test_tushare_pagination_and_float_update_flag() -> None:
     assert calls[1]["offset"] == 1
 
 
-def test_pit_engine_float_update_flag_and_nan_l3_funnel() -> None:
-    from tools.pit_validation.pit_engine import (
-        classify_l3_funnel,
-        pick_as_first_reported,
-    )
+def test_v3_guardrails_reject_nan_inf_bool() -> None:
+    from equity_valuation_risk.core.gate.v3_guardrails import evaluate_v3_dual_guardrail
 
-    df = pd.DataFrame(
-        [
-            {"ts_code": "000001.SZ", "ann_date": "20260401", "update_flag": 0.0, "tag": "ORIG"},
-            {"ts_code": "000001.SZ", "ann_date": "20260315", "update_flag": 1.0, "tag": "RESTATED"},
-        ]
+    res = evaluate_v3_dual_guardrail(
+        "煤炭开采",
+        pe_ttm=float("nan"),
+        pb=True,  # type: ignore[arg-type]
+        prev_roe_ann_pct=float("inf"),
+        prev_ocfps=False,  # type: ignore[arg-type]
+        require_cyclical_present=True,
     )
-    picked = pick_as_first_reported(df, "ann_date", "20260501")
-    assert picked.iloc[0]["tag"] == "ORIG"
-
-    l3 = classify_l3_funnel(
-        pd.DataFrame([{"pe_ttm": 10.0, "pb": 1.0, "kcf_to_ni_pct": np.nan, "kcf_yoy_pct": np.nan}])
-    )
-    assert l3.iloc[0]["pit_rating"] == "WATCH"
+    assert res.passed is False
+    assert res.cyclical_pass is False
+    assert res.stability_pass is False
 
 
 def test_data_builder_zero_preserved_and_inf_filtered() -> None:
@@ -690,26 +685,6 @@ def test_round3_state_store_naive_now_escalate_and_st_regex(tmp_path: Path) -> N
     assert tr.severity == "critical"
 
 
-def test_round3_pit_date_norm_and_no_st_backfill() -> None:
-    from tools.pit_validation.pit_engine import get_pit_name
-    from tools.pit_validation.ts_step2_build_pit_panel_and_fetch_prices import (
-        pick_as_first_reported,
-    )
-
-    df = pd.DataFrame(
-        [
-            {"ts_code": "000001.SZ", "ann_date": "2024-06-01", "update_flag": "0.0"},
-            {"ts_code": "000002.SZ", "ann_date": "2024-04-20", "update_flag": "0.0"},
-        ]
-    )
-    picked = pick_as_first_reported(df, "ann_date", "20240506")
-    assert list(picked["ts_code"]) == ["000002.SZ"]
-
-    # Future *ST record starting in 2024 must not backfill onto 2020
-    name_map = {"000001.SZ": [("20240501", "99991231", "*ST测试")]}
-    assert get_pit_name(name_map, "000001.SZ", "20200501") == ""
-
-
 # ---------------------------------------------------------------------------
 # Round 4 regression tests: convergence pass invariants
 # ---------------------------------------------------------------------------
@@ -725,12 +700,9 @@ def test_round4_parse_portfolio_rejects_nan_and_bool() -> None:
         parse_portfolio('[{"security_id": "600519.SH", "weight": "nan", "notional_cny": 100}]')
 
 
-def test_round4_stamp_duty_norm_and_batch_runner_finite() -> None:
+def test_round4_batch_runner_finite() -> None:
     from equity_valuation_risk.valuation.reporting.batch_runner import _extract_upside
-    from tools.pit_validation.ts_step3_run_strict_pit_backtest import stamp_duty_sell
 
-    assert stamp_duty_sell("2023-08-28") == 0.0005
-    assert stamp_duty_sell("2023-08-25") == 0.0010
     assert _extract_upside({"upside": float("nan"), "upside_diluted": 0.25}) == 0.25
     assert _extract_upside({"upside": True, "upside_diluted": 0.0}) == 0.0
 

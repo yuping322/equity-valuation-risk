@@ -15,15 +15,32 @@ on:
         required: false
         default: "15"
         type: string
+      no_val_history:
+        description: "Skip 5Y valuation percentile sampling (faster cold run)"
+        required: false
+        default: false
+        type: boolean
+      no_daily_52w:
+        description: "Skip 52W daily qfq high/low cache refresh (faster cold run)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: evr-state-writer
+  cancel-in-progress: false
+
+env:
+  STATE_BRANCH: evr-state
 
 jobs:
   weekly-screen:
     name: Run 8-Track Weekly Fundamental Screen
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
 
     env:
       TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
@@ -43,39 +60,84 @@ jobs:
           python -m pip install --upgrade pip
           pip install -e .
 
-      - name: Restore weekly snapshots & 5Y valuation history cache
+      - name: Prepare isolated state branch (${{ env.STATE_BRANCH }})
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/evr_state_sync.sh prepare evr_state "$STATE_BRANCH"
+
+      - name: Restore heavy 5Y/52W market caches
         uses: actions/cache@v4
         with:
-          path: /tmp/evr_weekly_state
-          key: evr-weekly-state-${{ github.run_id }}
+          path: /tmp/evr_weekly_cache
+          key: evr-weekly-cache-${{ github.run_id }}
           restore-keys: |
-            evr-weekly-state-
+            evr-weekly-cache-
 
       - name: Verify provider connectivity
         run: evr doctor --network --json || true
 
       - name: Run weekly 8-track subjective screener
+        id: screen
         run: |
-          mkdir -p reports/weekly /tmp/evr_weekly_state/cache
+          set -euo pipefail
+          mkdir -p evr_state/weekly/reports /tmp/evr_weekly_cache
           ARGS=(
             screen weekly
-            --out-dir reports/weekly
-            --snapshot-dir /tmp/evr_weekly_state
-            --cache-dir /tmp/evr_weekly_state/cache
+            --out-dir evr_state/weekly/reports
+            --snapshot-dir evr_state/weekly
+            --cache-dir /tmp/evr_weekly_cache
             --watchlist config/core_watchlist.json
             --max-new "${{ github.event.inputs.max_new || '15' }}"
           )
           if [ -n "${{ github.event.inputs.as_of }}" ]; then
             ARGS+=(--as-of "${{ github.event.inputs.as_of }}")
           fi
+          if [ "${{ github.event.inputs.no_val_history }}" = "true" ]; then
+            ARGS+=(--no-val-history)
+          fi
+          if [ "${{ github.event.inputs.no_daily_52w }}" = "true" ]; then
+            ARGS+=(--no-daily-52w)
+          fi
           evr "${ARGS[@]}" > /tmp/weekly_report.md
           cat /tmp/weekly_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Persist weekly snapshots & reports to ${{ env.STATE_BRANCH }}
+        if: always() && steps.screen.outcome == 'success'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          bash scripts/evr_state_sync.sh commit evr_state "$STATE_BRANCH" "weekly: $(TZ=Asia/Shanghai date +%F) [run ${{ github.run_id }}]"
+
+      - name: Send webhook notification (if configured)
+        if: always()
+        env:
+          EVR_WEBHOOK_URL: ${{ secrets.EVR_WEBHOOK_URL }}
+          EVR_WEBHOOK_TYPE: ${{ secrets.EVR_WEBHOOK_TYPE }}
+          EVR_WEBHOOK_SECRET: ${{ secrets.EVR_WEBHOOK_SECRET }}
+          EVR_DINGTALK_WEBHOOK: ${{ secrets.EVR_DINGTALK_WEBHOOK }}
+          EVR_DINGTALK_SECRET: ${{ secrets.EVR_DINGTALK_SECRET }}
+          EVR_FEISHU_WEBHOOK: ${{ secrets.EVR_FEISHU_WEBHOOK }}
+          EVR_FEISHU_SECRET: ${{ secrets.EVR_FEISHU_SECRET }}
+          EVR_WECOM_WEBHOOK: ${{ secrets.EVR_WECOM_WEBHOOK }}
+          EVR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SCREEN_OUTCOME: ${{ steps.screen.outcome }}
+        run: |
+          LEVEL="info"
+          TITLE="[EVR 周度初筛] $(TZ=Asia/Shanghai date +%F) (${SCREEN_OUTCOME})"
+          if [ "$SCREEN_OUTCOME" != "success" ]; then
+            LEVEL="error"
+          fi
+          if [ -s /tmp/weekly_report.md ]; then
+            evr notify --title "$TITLE" --level "$LEVEL" --markdown-file /tmp/weekly_report.md
+          else
+            evr notify --title "$TITLE" --level "$LEVEL" --text "周度初筛执行状态: ${SCREEN_OUTCOME}"
+          fi
 
       - name: Upload weekly research pack artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: weekly-research-pack-${{ github.run_id }}
-          path: reports/weekly/
+          path: evr_state/weekly/reports/
           retention-days: 90
           if-no-files-found: warn

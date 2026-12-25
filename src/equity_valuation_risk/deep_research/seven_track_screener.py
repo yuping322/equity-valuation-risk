@@ -27,6 +27,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from equity_valuation_risk.common.numerics import safe_int
+from equity_valuation_risk.core.gate.v3_guardrails import (
+    DEEP_CYCLICAL_INDUSTRIES,
+    check_cyclical_v3_guardrail,
+    evaluate_v3_dual_guardrail,
+    is_deep_cyclical_industry,
+)
 
 TRACK_A_DEEP_VALUE = "A_DEEP_VALUE_DIVIDEND"
 TRACK_G_CASH_COW = "G_HIGH_OCF_YIELD"
@@ -130,6 +136,8 @@ class SevenTrackCandidateInput:
     gross_margin_chg_pp: float | None = None
     roic_pct: float | None = None
     prev_roic_pct: float | None = None
+    prev_roe_ann_pct: float | None = None
+    prev_ocfps: float | None = None
 
     # Balance sheet & R&D
     ar_yoy_pct: float | None = None
@@ -196,45 +204,6 @@ def classify_price_position(c: SevenTrackCandidateInput) -> tuple[str, str]:
             bits.append(f"5Y PB {pb_pct * 100:.0f}%")
         return "合理区", " / ".join(bits)
     return "位置未知", "暂无历史估值/52周价格位置"
-
-
-DEEP_CYCLICAL_INDUSTRIES: tuple[str, ...] = (
-    "煤炭开采", "煤炭", "钢铁", "普钢", "特钢",
-    "有色金属", "工业金属", "小金属", "铝", "铜", "黄金",
-    "石油石化", "石油开采", "油气开采", "基础化工", "化学原料", "化学制品", "化纤", "农药化肥",
-    "建筑材料", "水泥", "玻璃玻纤", "航运港口", "水运", "造纸",
-)
-
-
-def is_deep_cyclical_industry(industry: str | None) -> bool:
-    """Return True if industry name matches a deep-cyclical commodity sector."""
-    text = str(industry or "").strip()
-    if not text:
-        return False
-    return any(k in text for k in DEEP_CYCLICAL_INDUSTRIES)
-
-
-def check_cyclical_v3_guardrail(
-    industry: str | None,
-    pe_ttm: float | None,
-    pb: float | None,
-    *,
-    max_pb: float = 2.0,
-    min_pe: float = 6.0,
-) -> tuple[bool, str]:
-    """V3 cyclical peak-earnings guardrail: deep cyclicals require PB <= 2.0 and PE_TTM >= 6.0."""
-    if not is_deep_cyclical_industry(industry):
-        return True, "非强周期行业"
-    reasons: list[str] = []
-    pb_val = _finite(pb)
-    pe_val = _finite(pe_ttm)
-    if pb_val is not None and pb_val > max_pb:
-        reasons.append(f"强周期PB={pb_val:.2f}>{max_pb:.1f}")
-    if pe_val is not None and 0.0 < pe_val < min_pe:
-        reasons.append(f"强周期PE={pe_val:.2f}<{min_pe:.1f}(景气高点陷阱)")
-    if reasons:
-        return False, "；".join(reasons)
-    return True, "通过V3强周期护栏"
 
 
 # Orthogonal factor clusters to prevent double-counting correlated tracks
@@ -791,7 +760,13 @@ def screen_seven_tracks(
                 pos_52 = _clamp((px - lo) / (hi - lo), 0.0, 1.0)
         price_pos_label, price_pos_detail = classify_price_position(cand)
 
-        cyc_pass, cyc_note = check_cyclical_v3_guardrail(cand.industry, pe, cand.pb)
+        v3_res = evaluate_v3_dual_guardrail(
+            cand.industry,
+            pe,
+            cand.pb,
+            prev_roe_ann_pct=cand.prev_roe_ann_pct,
+            prev_ocfps=cand.prev_ocfps,
+        )
         row: dict[str, Any] = {
             "ticker": cand.ticker,
             "name": cand.name,
@@ -812,8 +787,12 @@ def screen_seven_tracks(
             "n_tracks": n_tracks,
             "n_families": n_families,
             "families_hit": families_hit,
-            "cyclical_guardrail_pass": cyc_pass,
-            "cyclical_guardrail_note": cyc_note,
+            "cyclical_guardrail_pass": v3_res.cyclical_pass,
+            "cyclical_guardrail_note": v3_res.cyclical_note,
+            "v3_stability_pass": v3_res.stability_pass,
+            "v3_stability_note": v3_res.stability_note,
+            "v3_dual_guardrail_pass": v3_res.passed,
+            "v3_dual_guardrail_note": v3_res.summary,
             "annualization_basis": cand.annualization_basis,
             "is_seasonal_industry": bool(cand.is_seasonal_industry),
             "val_history_note": cand.val_history_note,
@@ -978,6 +957,7 @@ def format_seven_track_csv(result: dict[str, Any]) -> str:
 __all__ = [
     "ALL_EIGHT_TRACKS",
     "ALL_SEVEN_TRACKS",
+    "DEEP_CYCLICAL_INDUSTRIES",
     "TRACK_A_DEEP_VALUE",
     "TRACK_C2_GARP_GROWTH",
     "TRACK_E_NET_CASH_FLOOR",
@@ -989,9 +969,12 @@ __all__ = [
     "TRACK_K_CYCLE_TURNAROUND",
     "SevenTrackCandidateInput",
     "SevenTrackConfig",
+    "check_cyclical_v3_guardrail",
     "classify_price_position",
     "evaluate_evr_clean_base",
+    "evaluate_v3_dual_guardrail",
     "format_seven_track_csv",
     "format_seven_track_json",
+    "is_deep_cyclical_industry",
     "screen_seven_tracks",
 ]

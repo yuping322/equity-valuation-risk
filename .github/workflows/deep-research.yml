@@ -1,0 +1,147 @@
+name: Deep Research Case
+
+on:
+  workflow_dispatch:
+    inputs:
+      symbol:
+        description: "Target stock symbol (e.g. 600519.SH, 000858.SZ)"
+        required: true
+        default: "600519.SH"
+        type: string
+      as_of:
+        description: "Optional PIT as-of date (YYYY-MM-DD)"
+        required: false
+        type: string
+      with_cpe:
+        description: "Scaffold CPE four-file templates"
+        required: false
+        default: false
+        type: boolean
+      persist_state:
+        description: "Commit generated case archive to evr-state branch"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: evr-state-writer
+  cancel-in-progress: false
+
+env:
+  STATE_BRANCH: evr-state
+
+jobs:
+  deep-research:
+    name: Run Single-Stock Deep Research
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      TUSHARE_TOKEN: ${{ secrets.TUSHARE_TOKEN }}
+      LIXINGER_TOKEN: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Prepare isolated state branch (${{ env.STATE_BRANCH }})
+        if: ${{ github.event.inputs.persist_state != 'false' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash scripts/evr_state_sync.sh prepare evr_state "$STATE_BRANCH"
+
+      - name: Run single-stock deep research
+        id: research
+        env:
+          INPUT_SYMBOL: ${{ github.event.inputs.symbol }}
+          INPUT_AS_OF: ${{ github.event.inputs.as_of }}
+          INPUT_WITH_CPE: ${{ github.event.inputs.with_cpe }}
+          INPUT_PERSIST: ${{ github.event.inputs.persist_state }}
+        run: |
+          set -euo pipefail
+          SAFE_SYM="$(python -c 'import os, re; s = re.sub(r"[^A-Za-z0-9._-]+", "_", os.environ["INPUT_SYMBOL"].strip().upper()); print(s)')"
+          if [ "$INPUT_PERSIST" = "false" ]; then
+            CASE_DIR="/tmp/evr_cases/${SAFE_SYM}"
+          else
+            CASE_DIR="evr_state/cases/${SAFE_SYM}"
+          fi
+          mkdir -p "$CASE_DIR"
+          echo "safe_sym=$SAFE_SYM" >> "$GITHUB_OUTPUT"
+          echo "case_dir=$CASE_DIR" >> "$GITHUB_OUTPUT"
+
+          ARGS=(research deep "$INPUT_SYMBOL" --case "$CASE_DIR")
+          if [ -n "$INPUT_AS_OF" ]; then
+            ARGS+=(--as-of "$INPUT_AS_OF")
+          fi
+          if [ "$INPUT_WITH_CPE" = "true" ]; then
+            ARGS+=(--with-cpe)
+          fi
+          evr "${ARGS[@]}" > /tmp/deep_research_summary.json
+          cat /tmp/deep_research_summary.json
+
+          if [ -s "${CASE_DIR}/integrated/one_page_summary.md" ]; then
+            cat "${CASE_DIR}/integrated/one_page_summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '```json\n' >> "$GITHUB_STEP_SUMMARY"
+            cat /tmp/deep_research_summary.json >> "$GITHUB_STEP_SUMMARY"
+            printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Persist deep research case archive to ${{ env.STATE_BRANCH }}
+        if: always() && steps.research.outcome == 'success' && github.event.inputs.persist_state != 'false'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SAFE_SYM: ${{ steps.research.outputs.safe_sym }}
+        run: |
+          bash scripts/evr_state_sync.sh commit evr_state "$STATE_BRANCH" "research(${SAFE_SYM}): $(TZ=Asia/Shanghai date +%F) [run ${{ github.run_id }}]"
+
+      - name: Send webhook notification (if configured)
+        if: always()
+        env:
+          EVR_WEBHOOK_URL: ${{ secrets.EVR_WEBHOOK_URL }}
+          EVR_WEBHOOK_TYPE: ${{ secrets.EVR_WEBHOOK_TYPE }}
+          EVR_WEBHOOK_SECRET: ${{ secrets.EVR_WEBHOOK_SECRET }}
+          EVR_DINGTALK_WEBHOOK: ${{ secrets.EVR_DINGTALK_WEBHOOK }}
+          EVR_DINGTALK_SECRET: ${{ secrets.EVR_DINGTALK_SECRET }}
+          EVR_FEISHU_WEBHOOK: ${{ secrets.EVR_FEISHU_WEBHOOK }}
+          EVR_FEISHU_SECRET: ${{ secrets.EVR_FEISHU_SECRET }}
+          EVR_WECOM_WEBHOOK: ${{ secrets.EVR_WECOM_WEBHOOK }}
+          EVR_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESEARCH_OUTCOME: ${{ steps.research.outcome }}
+          CASE_DIR: ${{ steps.research.outputs.case_dir }}
+          INPUT_SYMBOL: ${{ github.event.inputs.symbol }}
+        run: |
+          LEVEL="info"
+          TITLE="[EVR 深度研究] ${INPUT_SYMBOL} (${RESEARCH_OUTCOME})"
+          if [ "$RESEARCH_OUTCOME" != "success" ]; then
+            LEVEL="error"
+          fi
+          if [ -n "${CASE_DIR:-}" ] && [ -s "${CASE_DIR}/integrated/one_page_summary.md" ]; then
+            evr notify --title "$TITLE" --level "$LEVEL" --markdown-file "${CASE_DIR}/integrated/one_page_summary.md"
+          elif [ -s /tmp/deep_research_summary.json ]; then
+            evr notify --title "$TITLE" --level "$LEVEL" --json-file /tmp/deep_research_summary.json
+          else
+            evr notify --title "$TITLE" --level "$LEVEL" --text "单股深度研究执行状态: ${RESEARCH_OUTCOME}"
+          fi
+
+      - name: Upload deep research case artifacts
+        if: always() && steps.research.outputs.case_dir != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: deep-research-${{ steps.research.outputs.safe_sym }}-${{ github.run_id }}
+          path: ${{ steps.research.outputs.case_dir }}/
+          retention-days: 90
+          if-no-files-found: warn

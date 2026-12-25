@@ -878,7 +878,7 @@ class TushareProvider:
         if len(fy_auditors) >= 2 and fy_auditors[-1][1] != fy_auditors[-2][1]:
             auditor_changed = True
 
-        governance = {
+        governance: dict[str, Any] = {
             "pledge_ratio_pct": pledge_ratio,
             "lockup_unlock_30d_pct": lockup_unlock_30d_pct,
             "lockup_unlock_90d_pct": lockup_unlock_90d_pct,
