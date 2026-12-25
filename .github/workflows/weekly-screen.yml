@@ -99,7 +99,13 @@ jobs:
             ARGS+=(--no-daily-52w)
           fi
           evr "${ARGS[@]}" > /tmp/weekly_report.md
-          cat /tmp/weekly_report.md >> "$GITHUB_STEP_SUMMARY"
+          python -m equity_valuation_risk.presentation.gha_summary weekly \
+            --snapshot-json evr_state/weekly/latest_snapshot.json \
+            --report-md /tmp/weekly_report.md \
+            --state-dir evr_state \
+            --out-summary "$GITHUB_STEP_SUMMARY" \
+            --repo-url "${{ github.server_url }}/${{ github.repository }}" \
+            --state-branch "$STATE_BRANCH"
 
       - name: Persist weekly snapshots & reports to ${{ env.STATE_BRANCH }}
         if: always() && steps.screen.outcome == 'success'

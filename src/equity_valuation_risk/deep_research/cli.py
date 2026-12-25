@@ -459,8 +459,22 @@ def _build_manual_checklist_markdown(
         "管理层与资本配置：回看过去 5 年重大资本开支、并购和分红回购，管理层是否兑现承诺并增厚每股自由现金流？",
     ]
     if red_flags:
-        top_rf = "、".join(str(r) for r in red_flags[:5])
-        questions.insert(0, f"财务取证红旗核查：系统检测到 `{top_rf}`，请打开最近一份年报/季报附注逐项核实成因。")
+        formatted_rf: list[str] = []
+        for rf in red_flags[:5]:
+            if isinstance(rf, dict):
+                sev = str(rf.get("severity") or "info").upper()
+                title = str(rf.get("title") or rf.get("id") or rf.get("rule_id") or "异常提示").strip()
+                desc = str(rf.get("description") or "").strip()
+                rid = str(rf.get("rule_id") or "").strip()
+                tag = f" (`{rid}`)" if rid else ""
+                formatted_rf.append(f"**[{sev}] {title}**{tag}" + (f"：{desc}" if desc else ""))
+            else:
+                formatted_rf.append(f"`{rf}`")
+        rf_block = "\n  - " + "\n  - ".join(formatted_rf)
+        questions.insert(
+            0,
+            f"财务取证红旗核查：请打开最近一份年报/季报附注逐项核实以下异常成因：{rf_block}",
+        )
     if gaps:
         gap_names = "、".join(str(g.get("missing_field") or "") for g in gaps[:5] if g.get("missing_field"))
         if gap_names:

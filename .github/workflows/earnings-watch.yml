@@ -95,7 +95,24 @@ jobs:
             ARGS+=(--as-of "${{ github.event.inputs.as_of }}")
           fi
           evr "${ARGS[@]}" > /tmp/earnings_flash.md
-          cat /tmp/earnings_flash.md >> "$GITHUB_STEP_SUMMARY"
+          LATEST_FLASH_JSON="$(ls -1 evr_state/earnings/reports/earnings_flash_*.json 2>/dev/null | sort | tail -n 1 || true)"
+          if [ -n "$LATEST_FLASH_JSON" ]; then
+            SNAP_ARG=()
+            if [ -f evr_state/weekly/latest_snapshot.json ]; then
+              SNAP_ARG=(--snapshot-json evr_state/weekly/latest_snapshot.json)
+            fi
+            python -m equity_valuation_risk.presentation.gha_summary earnings \
+              --flash-json "$LATEST_FLASH_JSON" \
+              --flash-md /tmp/earnings_flash.md \
+              "${SNAP_ARG[@]}" \
+              --earnings-reports-dir evr_state/earnings/reports \
+              --state-dir evr_state \
+              --out-summary "$GITHUB_STEP_SUMMARY" \
+              --repo-url "${{ github.server_url }}/${{ github.repository }}" \
+              --state-branch "$STATE_BRANCH"
+          else
+            cat /tmp/earnings_flash.md >> "$GITHUB_STEP_SUMMARY"
+          fi
           python - <<'PYTHON'
           import json
           from pathlib import Path

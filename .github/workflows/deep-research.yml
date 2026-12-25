@@ -92,12 +92,19 @@ jobs:
           evr "${ARGS[@]}" > /tmp/deep_research_summary.json
           cat /tmp/deep_research_summary.json
 
-          if [ -s "${CASE_DIR}/integrated/one_page_summary.md" ]; then
-            cat "${CASE_DIR}/integrated/one_page_summary.md" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$INPUT_PERSIST" = "false" ]; then
+            python -m equity_valuation_risk.presentation.gha_summary deep \
+              --case-dir "$CASE_DIR" \
+              --out-summary "$GITHUB_STEP_SUMMARY" \
+              --repo-url "${{ github.server_url }}/${{ github.repository }}" \
+              --state-branch "$STATE_BRANCH"
           else
-            printf '```json\n' >> "$GITHUB_STEP_SUMMARY"
-            cat /tmp/deep_research_summary.json >> "$GITHUB_STEP_SUMMARY"
-            printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+            python -m equity_valuation_risk.presentation.gha_summary deep \
+              --case-dir "$CASE_DIR" \
+              --state-dir evr_state \
+              --out-summary "$GITHUB_STEP_SUMMARY" \
+              --repo-url "${{ github.server_url }}/${{ github.repository }}" \
+              --state-branch "$STATE_BRANCH"
           fi
 
       - name: Persist deep research case archive to ${{ env.STATE_BRANCH }}
