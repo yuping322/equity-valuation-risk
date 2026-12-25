@@ -6,8 +6,9 @@ import math
 import re
 import time
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import requests
 
@@ -34,6 +35,42 @@ EMWEB_CAPITAL_URL = "https://emweb.securities.eastmoney.com/PC_HSF10/CapitalStoc
 EMWEB_FINANCE_BASE = "https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis"
 GTIMG_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 PUSH2_QUOTE_URL = "https://push2.eastmoney.com/api/qt/stock/get"
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q={code}"
+SINA_QUOTE_URL = "https://hq.sinajs.cn/list={code}"
+SINA_F10_URL = (
+    "https://money.finance.sina.com.cn/corp/go.php/{endpoint}/displaytype/4/stockid/{code}/ctrl/all.phtml"
+)
+SINA_REFERER = "https://finance.sina.com.cn/"
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+_NO_SCALE_TOKENS = ("每股", "元/股", "比例", "率")
+
+
+def _market_prefix(code: str, exchange: str = "") -> str:
+    if exchange:
+        return exchange.lower()
+    if code.startswith(("6", "900")):
+        return "sh"
+    if code.startswith(("8", "4", "92")):
+        return "bj"
+    return "sz"
+
+
+def _statutory_filing_deadline(period_end: str) -> str:
+    if len(period_end) < 10:
+        return ""
+    year_s, md = period_end[:4], period_end[5:10]
+    if not year_s.isdigit():
+        return ""
+    year = int(year_s)
+    if md == "03-31":
+        return f"{year}-04-30"
+    if md == "06-30":
+        return f"{year}-08-31"
+    if md == "09-30":
+        return f"{year}-10-31"
+    if md == "12-31":
+        return f"{year + 1}-04-30"
+    return ""
 
 # EastMoney emweb companyType codes -> canonical fs_type
 COMPANY_TYPE_TO_FS_TYPE: dict[str, str] = {
@@ -78,6 +115,7 @@ class EastMoneyProvider:
         cache: TTLCache | None = None,
         rate_limiter: RateLimiter | None = None,
         get_json_fn: Callable[[str, dict[str, Any] | None], Any] | None = None,
+        get_text_fn: Callable[[str, dict[str, str] | None], str] | None = None,
         strict_next_day_pit: bool = False,
         timeout: float = 12.0,
         retries: int = 3,
@@ -90,6 +128,7 @@ class EastMoneyProvider:
         self.retries = max(1, int(retries))
         self.user_agent = user_agent
         self._custom_get_json_fn = get_json_fn
+        self._custom_get_text_fn = get_text_fn
 
     @property
     def is_available(self) -> bool:
@@ -130,6 +169,182 @@ class EastMoneyProvider:
         self.cache.set(cache_key, data, ttl_seconds)
         return data
 
+    def _allow_text_fallback(self) -> bool:
+        return self._custom_get_text_fn is not None or self._custom_get_json_fn is None
+
+    def _http_get_text(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        *,
+        encoding: str = "gbk",
+    ) -> str:
+        if self._custom_get_text_fn is not None:
+            return self._custom_get_text_fn(url, headers)
+        last_err: Exception | None = None
+        req_headers = {"User-Agent": self.user_agent}
+        if headers:
+            req_headers.update(headers)
+        with requests.Session() as sess:
+            sess.headers.update(req_headers)
+            for attempt in range(self.retries):
+                try:
+                    resp = sess.get(url, timeout=self.timeout)
+                    resp.raise_for_status()
+                    return resp.content.decode(encoding, errors="ignore")
+                except (requests.RequestException, OSError, RuntimeError, ValueError) as exc:
+                    last_err = exc
+                    if attempt < self.retries - 1:
+                        time.sleep(0.3 * (attempt + 1))
+        raise RuntimeError(f"GET {url} failed after {self.retries} retries: {last_err}")
+
+    def _get_cached_text(
+        self,
+        url: str,
+        headers: dict[str, str] | None = None,
+        *,
+        encoding: str = "gbk",
+        ttl_seconds: int = 1800,
+    ) -> str:
+        cache_key = TTLCache.make_key(f"text:{url}", headers or {})
+        cached = self.cache.get(cache_key)
+        if isinstance(cached, str):
+            return cached
+        self.rate_limiter.wait()
+        body = self._http_get_text(url, headers, encoding=encoding)
+        self.cache.set(cache_key, body, ttl_seconds)
+        return body
+
+    def _fetch_tencent_quote(
+        self,
+        code: str,
+        exchange: str,
+        warnings: list[str],
+    ) -> dict[str, Any]:
+        prefix = _market_prefix(code, exchange)
+        url = TENCENT_QUOTE_URL.format(code=f"{prefix}{code}")
+        try:
+            body = self._get_cached_text(url, encoding="gbk", ttl_seconds=1800)
+            if '"' not in body:
+                return {}
+            parts = body.split('"')[1].split("~")
+            if len(parts) < 47:
+                return {}
+            price = _to_float(parts[3]) or 0.0
+            if price <= 0.0:
+                return {}
+            circ_yi = _to_float(parts[44])
+            total_yi = _to_float(parts[45])
+            market_cap = round(total_yi * 1e8, 2) if total_yi and total_yi > 0.0 else 0.0
+            float_market_cap = round(circ_yi * 1e8, 2) if circ_yi and circ_yi > 0.0 else 0.0
+            shares_outstanding = round(market_cap / price, 2) if market_cap > 0.0 else 0.0
+            return {
+                "price": price,
+                "shares_outstanding": shares_outstanding,
+                "market_cap": market_cap,
+                "float_market_cap": float_market_cap,
+                "pe_ttm": _to_float(parts[39]),
+                "pb": _to_float(parts[46]),
+                "name": str(parts[1] or "").strip(),
+                "quote_source": "tencent",
+            }
+        except (requests.RequestException, OSError, RuntimeError, ValueError) as exc:
+            warnings.append(f"tencent:qt quote failed: {exc}")
+            return {}
+
+    def _fetch_sina_quote(
+        self,
+        code: str,
+        exchange: str,
+        warnings: list[str],
+    ) -> dict[str, Any]:
+        prefix = _market_prefix(code, exchange)
+        url = SINA_QUOTE_URL.format(code=f"{prefix}{code}")
+        try:
+            body = self._get_cached_text(
+                url, headers={"Referer": SINA_REFERER}, encoding="gbk", ttl_seconds=1800
+            )
+            if '"' not in body:
+                return {}
+            parts = body.split('"')[1].split(",")
+            if len(parts) < 4:
+                return {}
+            price = _to_float(parts[3]) or 0.0
+            if price <= 0.0:
+                return {}
+            return {
+                "price": price,
+                "shares_outstanding": 0.0,
+                "market_cap": 0.0,
+                "float_market_cap": 0.0,
+                "pe_ttm": None,
+                "pb": None,
+                "name": str(parts[0] or "").strip(),
+                "quote_source": "sina",
+            }
+        except (requests.RequestException, OSError, RuntimeError, ValueError) as exc:
+            warnings.append(f"sina:hq quote failed: {exc}")
+            return {}
+
+    def _fetch_sina_f10_rows(
+        self,
+        code: str,
+        endpoint: str,
+        field_map: dict[str, tuple[str, ...]],
+        lookback_quarters: int,
+        warnings: list[str],
+    ) -> list[dict[str, Any]]:
+        url = SINA_F10_URL.format(endpoint=endpoint, code=code)
+        try:
+            body = self._get_cached_text(
+                url, headers={"Referer": SINA_REFERER}, encoding="gbk", ttl_seconds=43200
+            )
+        except (requests.RequestException, OSError, RuntimeError, ValueError) as exc:
+            warnings.append(f"sina:{endpoint} failed: {exc}")
+            return []
+        lines = [line.split("\t") for line in body.splitlines() if line.strip()]
+        if not lines:
+            return []
+        header = lines[0]
+        dates: list[tuple[int, str]] = []
+        for idx in range(1, len(header)):
+            raw_d = header[idx].strip().replace("-", "")
+            if len(raw_d) == 8 and raw_d.isdigit():
+                dates.append((idx, f"{raw_d[:4]}-{raw_d[4:6]}-{raw_d[6:8]}"))
+        dates = dates[:lookback_quarters]
+        unit_scale = 1.0
+        if len(lines) > 1 and lines[1][0].strip() == "单位" and len(lines[1]) > 1:
+            unit_txt = lines[1][1]
+            if "亿元" in unit_txt:
+                unit_scale = 1e8
+            elif "万元" in unit_txt:
+                unit_scale = 1e4
+            elif "千元" in unit_txt:
+                unit_scale = 1e3
+        table: dict[str, list[str]] = {}
+        for row in lines[1:]:
+            lbl = row[0].strip()
+            if lbl and lbl not in table:
+                table[lbl] = row
+        out: list[dict[str, Any]] = []
+        for col_idx, dt_str in dates:
+            rec: dict[str, Any] = {
+                "REPORT_DATE": dt_str,
+                "NOTICE_DATE": _statutory_filing_deadline(dt_str),
+                "_pit_notice_date_estimated": True,
+            }
+            for em_col, sina_labels in field_map.items():
+                for lbl in sina_labels:
+                    r = table.get(lbl)
+                    if r is not None and col_idx < len(r):
+                        v = _to_float(r[col_idx].replace(",", ""))
+                        if v is not None:
+                            scale = 1.0 if any(tok in lbl for tok in _NO_SCALE_TOKENS) else unit_scale
+                            rec[em_col] = v * scale
+                            break
+            out.append(rec)
+        return out
+
     def _fetch_company_survey(self, em_code: str, warnings: list[str]) -> dict[str, Any]:
         try:
             res = self._get_cached_json(EMWEB_SURVEY_URL, {"code": em_code}, ttl_seconds=43200)
@@ -138,6 +353,19 @@ class EastMoneyProvider:
         except Exception as exc:
             warnings.append(f"eastmoney:CompanySurvey failed: {exc}")
             return {}
+
+    def _fallback_quote_snapshot(
+        self,
+        code: str,
+        exchange: str,
+        warnings: list[str],
+    ) -> dict[str, Any]:
+        if not self._allow_text_fallback():
+            return {}
+        q = self._fetch_tencent_quote(code, exchange, warnings)
+        if q.get("price", 0.0) > 0.0:
+            return q
+        return self._fetch_sina_quote(code, exchange, warnings)
 
     def _fetch_quote_snapshot(
         self,
@@ -159,10 +387,10 @@ class EastMoneyProvider:
             )
             data = res.get("data") if isinstance(res, dict) else None
             if not isinstance(data, dict):
-                return {}
+                return self._fallback_quote_snapshot(code, exchange, warnings)
         except Exception as exc:
             warnings.append(f"eastmoney:push2 quote failed: {exc}")
-            return {}
+            return self._fallback_quote_snapshot(code, exchange, warnings)
 
         raw_price = _to_float(data.get("f43"))
         price = round(raw_price / 100.0, 4) if raw_price is not None and raw_price > 0.0 else 0.0
@@ -191,15 +419,18 @@ class EastMoneyProvider:
         pb = round(raw_pb / 100.0, 4) if raw_pb is not None else None
 
         quote_name = str(data.get("f58") or "").strip()
-        return {
-            "price": price,
-            "shares_outstanding": shares_outstanding,
-            "market_cap": market_cap,
-            "float_market_cap": float_market_cap,
-            "pe_ttm": pe_ttm,
-            "pb": pb,
-            "name": quote_name,
-        }
+        if price > 0.0:
+            return {
+                "price": price,
+                "shares_outstanding": shares_outstanding,
+                "market_cap": market_cap,
+                "float_market_cap": float_market_cap,
+                "pe_ttm": pe_ttm,
+                "pb": pb,
+                "name": quote_name,
+                "quote_source": "eastmoney_push2",
+            }
+        return self._fallback_quote_snapshot(code, exchange, warnings)
 
     def _fetch_total_shares_fallback(
         self,
@@ -548,6 +779,67 @@ class EastMoneyProvider:
                 if ct in COMPANY_TYPE_TO_FS_TYPE:
                     fs_type = COMPANY_TYPE_TO_FS_TYPE[ct]
 
+        data_sources: list[str] = ["eastmoney"]
+        used_sina_f10 = False
+        if (not inc_list or not bs_list or not cf_list) and self._allow_text_fallback():
+            if not inc_list:
+                inc_list = self._fetch_sina_f10_rows(
+                    code,
+                    "vDOWN_ProfitStatement",
+                    {
+                        "TOTAL_OPERATE_INCOME": ("一、营业总收入", "营业收入"),
+                        "OPERATE_COST": ("营业成本",),
+                        "OPERATE_PROFIT": ("三、营业利润",),
+                        "NETPROFIT": ("五、净利润", "净利润"),
+                        "PARENT_NETPROFIT": ("归属于母公司所有者的净利润",),
+                        "RESEARCH_EXPENSE": ("研发费用",),
+                        "INCOME_TAX": ("减:所得税费用", "所得税费用"),
+                    },
+                    lookback_quarters,
+                    warnings,
+                )
+                used_sina_f10 = used_sina_f10 or bool(inc_list)
+            if not bs_list:
+                bs_list = self._fetch_sina_f10_rows(
+                    code,
+                    "vDOWN_BalanceSheet",
+                    {
+                        "MONETARYFUNDS": ("货币资金",),
+                        "ACCOUNTS_RECE": ("应收账款", "应收票据及应收账款"),
+                        "TOTAL_OTHER_RECE": ("其他应收款(合计)", "其他应收款"),
+                        "INVENTORY": ("存货",),
+                        "GOODWILL": ("商誉",),
+                        "TOTAL_ASSETS": ("资产总计",),
+                        "SHORT_LOAN": ("短期借款",),
+                        "NONCURRENT_LIAB_1YEAR": ("一年内到期的非流动负债",),
+                        "LONG_LOAN": ("长期借款",),
+                        "BOND_PAYABLE": ("应付债券",),
+                        "LEASE_LIAB": ("租赁负债",),
+                        "TOTAL_LIABILITIES": ("负债合计",),
+                        "TOTAL_PARENT_EQUITY": ("归属于母公司股东权益合计", "归属于母公司所有者权益合计"),
+                        "TOTAL_EQUITY": ("所有者权益(或股东权益)合计", "股东权益合计"),
+                    },
+                    lookback_quarters,
+                    warnings,
+                )
+                used_sina_f10 = used_sina_f10 or bool(bs_list)
+            if not cf_list:
+                cf_list = self._fetch_sina_f10_rows(
+                    code,
+                    "vDOWN_CashFlow",
+                    {
+                        "NETCASH_OPERATE": ("经营活动产生的现金流量净额",),
+                        "CONSTRUCT_LONG_ASSET": ("购建固定资产、无形资产和其他长期资产所支付的现金",),
+                        "END_CCE": ("六、期末现金及现金等价物余额", "期末现金及现金等价物余额"),
+                        "FA_IR_DEPR": ("固定资产折旧、油气资产折耗、生产性物资折旧", "固定资产折旧"),
+                    },
+                    lookback_quarters,
+                    warnings,
+                )
+                used_sina_f10 = used_sina_f10 or bool(cf_list)
+            if used_sina_f10:
+                data_sources.append("sina_f10")
+
         # Merge statements by REPORT_DATE
         by_dt: dict[str, dict[str, Any]] = {}
         for src in (inc_list, bs_list, cf_list):
@@ -602,23 +894,47 @@ class EastMoneyProvider:
         }
 
         exchange = secucode.split(".")[-1] if "." in secucode else ""
-        quote = self._fetch_quote_snapshot(code, exchange, warnings)
-        if not name and quote.get("name"):
-            name = str(quote["name"])
-        if quote.get("price", 0.0) > 0.0 and as_of_dt < date.today() - timedelta(days=7):
-            warnings.append(
-                "eastmoney:push2 quote reflects latest market snapshot rather than historical as_of price"
-            )
-
-        price = safe_float(quote.get("price"), 0.0)
-        shares_outstanding = safe_float(quote.get("shares_outstanding"), 0.0)
-        market_cap = safe_float(quote.get("market_cap"), 0.0)
-        if shares_outstanding <= 0.0:
+        shanghai_today = datetime.now(_SHANGHAI_TZ).date()
+        quote: dict[str, Any] = {}
+        price = 0.0
+        shares_outstanding = 0.0
+        market_cap = 0.0
+        if as_of_dt < shanghai_today:
+            # Historical PIT mode: prefer dated PIT close price & shares before live quote
+            price = self._fetch_pit_close_price_fallback(secucode, as_of_date, warnings)
             shares_outstanding = self._fetch_total_shares_fallback(
                 em_code, as_of_date, pit_merged_rows, warnings
             )
-        if price <= 0.0:
-            price = self._fetch_pit_close_price_fallback(secucode, as_of_date, warnings)
+            if price <= 0.0 or shares_outstanding <= 0.0 or not name:
+                quote = self._fetch_quote_snapshot(code, exchange, warnings)
+                if not name and quote.get("name"):
+                    name = str(quote["name"])
+                if price <= 0.0:
+                    q_price = safe_float(quote.get("price"), 0.0)
+                    if q_price > 0.0:
+                        price = q_price
+                        if as_of_dt < shanghai_today - timedelta(days=7):
+                            warnings.append(
+                                "eastmoney:push2 quote reflects latest market snapshot rather than historical as_of price"
+                            )
+                if shares_outstanding <= 0.0:
+                    q_shares = safe_float(quote.get("shares_outstanding"), 0.0)
+                    if q_shares > 0.0:
+                        shares_outstanding = q_shares
+                        market_cap = safe_float(quote.get("market_cap"), 0.0)
+        else:
+            quote = self._fetch_quote_snapshot(code, exchange, warnings)
+            if not name and quote.get("name"):
+                name = str(quote["name"])
+            price = safe_float(quote.get("price"), 0.0)
+            shares_outstanding = safe_float(quote.get("shares_outstanding"), 0.0)
+            market_cap = safe_float(quote.get("market_cap"), 0.0)
+            if shares_outstanding <= 0.0:
+                shares_outstanding = self._fetch_total_shares_fallback(
+                    em_code, as_of_date, pit_merged_rows, warnings
+                )
+            if price <= 0.0:
+                price = self._fetch_pit_close_price_fallback(secucode, as_of_date, warnings)
         if market_cap <= 0.0 and price > 0.0 and shares_outstanding > 0.0:
             market_cap = round(price * shares_outstanding, 2)
 
@@ -633,6 +949,21 @@ class EastMoneyProvider:
             "sw_l3_industry": industry_name,
         }
 
+        if quote.get("quote_source") and quote.get("quote_source") != "eastmoney_push2":
+            data_sources.append(f"{quote['quote_source']}_quote")
+
+        provenance: dict[str, Any] = {
+            "provider": "eastmoney",
+            "company_type": routed_company_type,
+            "quote_source": quote.get("quote_source"),
+            "as_of": as_of_date,
+            "pit_enforced": True,
+            "strict_next_day_pit": self.strict_next_day_pit,
+            "warnings": warnings,
+        }
+        if used_sina_f10:
+            provenance["pit_notice_date_estimated"] = True
+
         return {
             # CanonicalFinancialLedger.from_dict top-level contract
             "instrument_id": f"CN:{code}",
@@ -644,19 +975,12 @@ class EastMoneyProvider:
             "periods": periods,
             "governance": governance,
             "market_data": market_data,
-            "data_sources": ["eastmoney"],
+            "data_sources": data_sources,
             # Extended provider metadata
             "code": code,
             "provider": "eastmoney",
             "fs_type": fs_type,
             "profile": survey,
             "restricted_releases": restricted_releases,
-            "provenance": {
-                "provider": "eastmoney",
-                "company_type": routed_company_type,
-                "as_of": as_of_date,
-                "pit_enforced": True,
-                "strict_next_day_pit": self.strict_next_day_pit,
-                "warnings": warnings,
-            },
+            "provenance": provenance,
         }

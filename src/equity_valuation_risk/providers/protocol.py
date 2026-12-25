@@ -286,28 +286,4 @@ class CorpusProvider:
         )
 
 
-class QDataProvider:
-    """Placeholder adapter for future ``quant-data-platform`` point-in-time snapshots."""
-
-    def __init__(
-        self,
-        snapshot_dir: str | Path | None = None,
-        dsn: str | None = None,
-    ) -> None:
-        self.snapshot_dir = Path(snapshot_dir) if snapshot_dir is not None else None
-        self.dsn = dsn
-
-    @property
-    def is_available(self) -> bool:
-        return False
-
-    def fetch_ledger(
-        self,
-        symbol: str,
-        as_of: str,
-        lookback_years: int = 5,
-    ) -> dict[str, Any]:
-        raise NotImplementedError(
-            f"QDataProvider is a placeholder for future quant-data-platform snapshots "
-            f"(requested symbol={symbol!r}, as_of={as_of!r}, lookback_years={lookback_years})."
-        )
+from .qdata_provider import CompositeProvider, QDataProvider  # noqa: F401

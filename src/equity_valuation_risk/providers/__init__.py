@@ -11,6 +11,7 @@ from .lixinger_provider import (
     pit_filter_records,
 )
 from .protocol import (
+    CompositeProvider,
     CorpusProvider,
     DataProvider,
     QDataProvider,
@@ -26,6 +27,7 @@ __all__ = [
     "COMPANY_TYPE_TO_FS_TYPE",
     "LIXINGER_FS_METRICS",
     "TUSHARE_API_URL",
+    "CompositeProvider",
     "CorpusProvider",
     "DataProvider",
     "EastMoneyProvider",
