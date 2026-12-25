@@ -1,0 +1,111 @@
+{
+  "schema_version": "research_case_manifest/1.0",
+  "created_at": "2026-12-25T06:51:07.977871+00:00",
+  "subject": {
+    "ticker": "600519.SH",
+    "name": "贵州茅台",
+    "as_of_date": "2026-12-25"
+  },
+  "modules": {
+    "evr_core": {
+      "status": "completed",
+      "updated_at": "2026-12-25T06:51:08.108502+00:00",
+      "artifacts": {
+        "ledger": "evr_state/cases/600519.SH/raw/evr/ledger.json",
+        "verdict": "evr_state/cases/600519.SH/raw/evr/verdict.json",
+        "dossier": "evr_state/cases/600519.SH/raw/evr/dossier.json"
+      },
+      "summary": {
+        "quant_gate": "PASS",
+        "augmented_gate": "PASS",
+        "trigger_count": 0
+      }
+    },
+    "risk_monitor": {
+      "status": "completed",
+      "updated_at": "2026-12-25T06:51:08.113036+00:00",
+      "artifacts": {
+        "risk_assessment": "evr_state/cases/600519.SH/risk_monitor/risk_assessment.json"
+      },
+      "summary": {
+        "gate_action": "PASS",
+        "max_severity": "clear",
+        "triggered_count": 0,
+        "triggered_rule_ids": []
+      }
+    },
+    "forensics": {
+      "status": "completed",
+      "updated_at": "2026-12-25T06:51:08.116296+00:00",
+      "artifacts": {
+        "forensics_gate": "evr_state/cases/600519.SH/forensics/forensics_gate.json",
+        "fragility_scorecard": "evr_state/cases/600519.SH/forensics/fragility_scorecard.json",
+        "red_flag_graph": "evr_state/cases/600519.SH/forensics/red_flag_graph.json",
+        "monitor_plan": "evr_state/cases/600519.SH/forensics/90d_monitor_plan.json"
+      },
+      "summary": {
+        "gate_action": "PASS",
+        "fragility_score": 18.8,
+        "band": "Low",
+        "combo_triggers": [],
+        "valuation_haircut_pct": 0.0
+      }
+    },
+    "fqe": {
+      "status": "completed",
+      "updated_at": "2026-12-25T06:51:08.120725+00:00",
+      "artifacts": {
+        "financial_facts": "evr_state/cases/600519.SH/normalized/financial_facts.json",
+        "evidence": "evr_state/cases/600519.SH/normalized/evidence.jsonl",
+        "adjustments": "evr_state/cases/600519.SH/financial_quality/adjustments.json",
+        "red_flags": "evr_state/cases/600519.SH/financial_quality/red_flags.json",
+        "verdict": "evr_state/cases/600519.SH/financial_quality/verdict.json"
+      },
+      "summary": {
+        "grade": "C",
+        "overall_score": 0.5123,
+        "red_flag_count": 1
+      }
+    },
+    "financial_quality": {
+      "status": "completed",
+      "updated_at": "2026-12-25T06:51:08.121552+00:00",
+      "artifacts": {
+        "verdict": "evr_state/cases/600519.SH/financial_quality/verdict.json",
+        "adjustments": "evr_state/cases/600519.SH/financial_quality/adjustments.json",
+        "red_flags": "evr_state/cases/600519.SH/financial_quality/red_flags.json"
+      },
+      "summary": {
+        "grade": "D",
+        "overall_score": 0.5123,
+        "red_flag_count": 0
+      }
+    },
+    "qa": {
+      "status": "completed",
+      "updated_at": "2026-12-25T06:51:08.123804+00:00",
+      "artifacts": {
+        "qa_report": "evr_state/cases/600519.SH/integrated/qa_report.json"
+      },
+      "summary": {
+        "qa_verdict": "Pass",
+        "severity_counts": {
+          "Critical": 0,
+          "Warning": 0,
+          "Info": 0
+        }
+      }
+    },
+    "memo": {
+      "status": "completed",
+      "updated_at": "2026-12-25T06:51:08.125307+00:00",
+      "artifacts": {
+        "ic_memo": "evr_state/cases/600519.SH/integrated/ic_memo.md"
+      },
+      "summary": {
+        "char_count": 1884
+      }
+    }
+  },
+  "updated_at": "2026-12-25T06:51:08.125307+00:00"
+}

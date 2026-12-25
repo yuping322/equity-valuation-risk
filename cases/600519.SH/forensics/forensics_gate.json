@@ -1,0 +1,37 @@
+{
+  "schema_version": "2.0.0",
+  "as_of_date": "2026-12-25",
+  "symbol": "600519.SH",
+  "name": "贵州茅台",
+  "market": "CN",
+  "industry_name": "",
+  "sector_profile": "STANDARD",
+  "preset": "standard",
+  "fragility_score": 18.8,
+  "band": "Low",
+  "gate_action": "PASS",
+  "is_blacklisted": false,
+  "veto_reasons": [],
+  "valuation_haircut_pct": 0.0,
+  "subscores": {
+    "FQ": 29.91,
+    "BS": 11.96,
+    "GV": 22.17,
+    "TR": 57.14,
+    "NG": null,
+    "EX": 0.0
+  },
+  "combo_triggers": [],
+  "top_drivers": [
+    "insider_risk",
+    "sloan_accrual_risk",
+    "ocf_ni_risk"
+  ],
+  "confidence": 0.98,
+  "missing_dimensions": [
+    "NG"
+  ],
+  "data_source": "tushare:pro_api",
+  "report_period": "2025FY",
+  "forensics_scope": "FULL_INDUSTRIAL"
+}

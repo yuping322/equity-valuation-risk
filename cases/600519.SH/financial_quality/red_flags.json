@@ -1,0 +1,24 @@
+{
+  "company": "贵州茅台",
+  "as_of_date": "2026-12-25",
+  "red_flags": [
+    {
+      "id": "flag_ocf_support_2025FY",
+      "severity": "medium",
+      "category": "cash_quality",
+      "title": "经营现金流无法支撑报告净利润",
+      "description": "2025FY OCF/NI=0.75，低于 0.80",
+      "rule_id": "fq_cash_003",
+      "evidence_refs": [
+        "evi_metric_贵州茅台_2026-12-25_operating_cash_flow_2025FY",
+        "evi_metric_贵州茅台_2026-12-25_net_income_2025FY"
+      ],
+      "possible_explanations": [
+        "营运资本占用上升",
+        "收入确认与回款错配",
+        "一次性利润或应计偏高"
+      ],
+      "status": "open"
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+{"id": "evi_financial_facts_贵州茅台_2026-12-25", "source": "tushare:pro_api", "as_of_date": "2026-12-25", "confidence": 0.75, "notes": "结构化财务事实（MVP），用于红旗与评分计算", "payload": {"company": "贵州茅台", "period_count": 5}}
+{"id": "evi_metric_贵州茅台_2026-12-25_operating_cash_flow_2025FY", "source": "tushare:pro_api", "as_of_date": "2026-12-25", "confidence": 0.6, "notes": "指标级证据占位（MVP）：后续可映射到具体报表行/附注/公告来源", "payload": {"ref": "evi_metric_贵州茅台_2026-12-25_operating_cash_flow_2025FY"}}
+{"id": "evi_metric_贵州茅台_2026-12-25_net_income_2025FY", "source": "tushare:pro_api", "as_of_date": "2026-12-25", "confidence": 0.6, "notes": "指标级证据占位（MVP）：后续可映射到具体报表行/附注/公告来源", "payload": {"ref": "evi_metric_贵州茅台_2026-12-25_net_income_2025FY"}}

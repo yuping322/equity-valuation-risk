@@ -1,0 +1,61 @@
+{
+  "schema_version": "2.0.0",
+  "as_of_date": "2026-12-25",
+  "symbol": "600519.SH",
+  "name": "贵州茅台",
+  "market": "CN",
+  "industry_name": "",
+  "sector_profile": "STANDARD",
+  "report_period": "2025FY",
+  "data_source": "tushare:pro_api",
+  "fragility_score": 18.8,
+  "band": "Low",
+  "subscores": {
+    "FQ": 29.91,
+    "BS": 11.96,
+    "GV": 22.17,
+    "TR": 57.14,
+    "NG": null,
+    "EX": 0.0
+  },
+  "point_scores": {
+    "receivables_risk": 0.0,
+    "ar_rev_scissors_risk": 0.0,
+    "ocf_ni_risk": 42.11,
+    "sloan_accrual_risk": 42.78,
+    "inventory_risk": 10.13,
+    "inv_rev_scissors_risk": 12.14,
+    "goodwill_risk": 0.0,
+    "other_rece_risk": 0.0,
+    "cash_short_debt_risk": 0.0,
+    "debt_assets_risk": 0.0,
+    "cash_debt_paradox_risk": 0.0,
+    "pledge_risk": 0.0,
+    "insider_risk": 57.14,
+    "st_risk": 0.0
+  },
+  "combo_score": 10.29,
+  "combo_triggers": [],
+  "missing_dimensions": [
+    "NG"
+  ],
+  "delta_30d": 0.0,
+  "delta_90d": 0.0,
+  "fragility_trend": "stable",
+  "top_drivers": [
+    "insider_risk",
+    "sloan_accrual_risk",
+    "ocf_ni_risk"
+  ],
+  "mitigants": {
+    "credit": 2.5,
+    "notes": [
+      "现金对短债覆盖充裕 (>=3x)"
+    ]
+  },
+  "invalidators": [
+    "连续两个报告期经营现金流净额/归母净利润回升至 1.0 以上",
+    "应收与存货同比增速回落至营收增速以下且现金短债比恢复至 1.5 以上"
+  ],
+  "confidence": 0.98
+}

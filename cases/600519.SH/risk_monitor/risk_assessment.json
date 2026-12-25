@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0.0",
+  "symbol": "600519.SH",
+  "name": "贵州茅台",
+  "as_of_date": "2026-12-25",
+  "evaluated_rules_count": 21,
+  "triggered_count": 0,
+  "clear_count": 17,
+  "degraded_count": 4,
+  "degraded_ratio": 0.1905,
+  "max_severity": "clear",
+  "has_medium_warnings": false,
+  "gate_action": "PASS",
+  "triggered_rule_ids": [],
+  "triggered_alerts": [],
+  "signals": {
+    "equity_pledge_ratio_pct": 0.15,
+    "st_delist_risk_score": 0.0,
+    "insider_net_sell_intensity": 0.5
+  }
+}

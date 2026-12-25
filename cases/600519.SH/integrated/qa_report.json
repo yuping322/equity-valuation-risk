@@ -1,0 +1,55 @@
+{
+  "case": "evr_state/cases/600519.SH",
+  "qa_verdict": "Pass",
+  "issue_count": 0,
+  "severity_counts": {
+    "Critical": 0,
+    "Warning": 0,
+    "Info": 0
+  },
+  "version_check": {
+    "minimum_supported": {
+      "fqe_schema_version": "0.3.0",
+      "cpe_schema_version": "0.1.0",
+      "fqe_rules_version": "0.3.0"
+    },
+    "detected_versions": {
+      "fqe_schema_version": "0.3.0",
+      "fqe_rules_version": "0.3.0",
+      "cpe_schema_version": null
+    },
+    "checks": [
+      {
+        "component": "fqe_schema_version",
+        "status": "ok",
+        "severity": "Info",
+        "detected": "0.3.0",
+        "minimum_supported": "0.3.0",
+        "message": "版本匹配"
+      },
+      {
+        "component": "cpe_schema_version",
+        "status": "missing",
+        "severity": "Info",
+        "detected": null,
+        "minimum_supported": "0.1.0",
+        "message": "未检测到版本字段，跳过比较"
+      },
+      {
+        "component": "fqe_rules_version",
+        "status": "ok",
+        "severity": "Info",
+        "detected": "0.3.0",
+        "minimum_supported": "0.3.0",
+        "message": "版本匹配"
+      }
+    ]
+  },
+  "constraint_coverage": {
+    "evaluated": 0,
+    "passed": 0,
+    "coverage_rate": 1.0,
+    "by_rule": {}
+  },
+  "issues": []
+}

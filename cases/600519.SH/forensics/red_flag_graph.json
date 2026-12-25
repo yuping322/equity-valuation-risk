@@ -1,0 +1,99 @@
+{
+  "schema_version": "2.0.0",
+  "as_of_date": "2026-12-25",
+  "symbol": "600519.SH",
+  "name": "贵州茅台",
+  "market": "CN",
+  "sector_profile": "STANDARD",
+  "nodes": [
+    {
+      "id": "ev_insider_risk",
+      "type": "EVIDENCE",
+      "signal": "insider_risk",
+      "label": "重要股东/高管净减持",
+      "score": 57.14
+    },
+    {
+      "id": "ev_sloan_accrual_risk",
+      "type": "EVIDENCE",
+      "signal": "sloan_accrual_risk",
+      "label": "应计利润占比偏高(Sloan)",
+      "score": 42.78
+    },
+    {
+      "id": "ev_ocf_ni_risk",
+      "type": "EVIDENCE",
+      "signal": "ocf_ni_risk",
+      "label": "经营现金流与利润背离",
+      "score": 42.11
+    },
+    {
+      "id": "n_governance",
+      "type": "RISK_STATE",
+      "label": "治理与合规风险累积",
+      "score": 57.14
+    },
+    {
+      "id": "n_quality",
+      "type": "RISK_STATE",
+      "label": "盈利质量恶化",
+      "score": 42.45
+    },
+    {
+      "id": "ev_mitigants",
+      "type": "MITIGANT",
+      "label": "现金对短债覆盖充裕 (>=3x)",
+      "score": 2.5
+    },
+    {
+      "id": "n_impact_valuation",
+      "type": "IMPACT",
+      "label": "估值压缩与排雷风险",
+      "score": 18.8
+    }
+  ],
+  "edges": [
+    {
+      "from": "ev_insider_risk",
+      "to": "n_governance",
+      "relation": "supports",
+      "weight": 0.57
+    },
+    {
+      "from": "ev_sloan_accrual_risk",
+      "to": "n_quality",
+      "relation": "supports",
+      "weight": 0.43
+    },
+    {
+      "from": "ev_ocf_ni_risk",
+      "to": "n_quality",
+      "relation": "supports",
+      "weight": 0.42
+    },
+    {
+      "from": "n_governance",
+      "to": "n_impact_valuation",
+      "relation": "amplifies",
+      "weight": 0.57
+    },
+    {
+      "from": "n_quality",
+      "to": "n_impact_valuation",
+      "relation": "amplifies",
+      "weight": 0.42
+    },
+    {
+      "from": "ev_mitigants",
+      "to": "n_impact_valuation",
+      "relation": "invalidates",
+      "weight": 0.12
+    }
+  ],
+  "combo_triggers": [],
+  "chain_confidence": 0.49,
+  "invalidators": [
+    "连续两个报告期经营现金流净额/归母净利润回升至 1.0 以上",
+    "应收与存货同比增速回落至营收增速以下且现金短债比恢复至 1.5 以上"
+  ]
+}

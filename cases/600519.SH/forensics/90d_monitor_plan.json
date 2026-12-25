@@ -1,0 +1,40 @@
+{
+  "schema_version": "2.0.0",
+  "as_of_date": "2026-12-25",
+  "symbol": "600519.SH",
+  "name": "贵州茅台",
+  "sector_profile": "STANDARD",
+  "monitor_horizon_days": 90,
+  "risk_band": "Low",
+  "watch_items": [
+    {
+      "name": "重要股东及高管增减持",
+      "frequency": "event-driven",
+      "trigger": "大股东连续发布减持计划",
+      "action": "下调治理评分并收紧止损位",
+      "signal": "insider_risk",
+      "current_score": 57.14
+    },
+    {
+      "name": "Sloan 应计项占比",
+      "frequency": "quarterly",
+      "trigger": "(NI - OCF)/总资产 > 6%",
+      "action": "复核非现金收益与营运资本变动",
+      "signal": "sloan_accrual_risk",
+      "current_score": 42.78
+    },
+    {
+      "name": "经营现金流/净利润含金量",
+      "frequency": "quarterly",
+      "trigger": "TTM OCF/NI < 0.7 或经营现金流转负",
+      "action": "触发估值折价情景并复核收入确认质量",
+      "signal": "ocf_ni_risk",
+      "current_score": 42.11
+    }
+  ],
+  "escalation_rules": {
+    "yellow": "fragility_score >= 45 or any core point_score >= 70",
+    "orange": "fragility_score >= 60 or delta_30d >= 10 or >=1 combo_trigger",
+    "red": "fragility_score >= 70 or >=2 combo_triggers or ST/delist risk triggered"
+  }
+}
