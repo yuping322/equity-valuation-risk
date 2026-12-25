@@ -1,71 +1,13 @@
 {
   "schema_version": "evr.earnings_watcher.v1",
   "as_of": "2026-12-25",
-  "stage": "full",
-  "new_events_count": 2,
-  "skipped_duplicates": 0,
+  "stage": "fast",
+  "new_events_count": 0,
+  "skipped_duplicates": 2,
   "official_summaries_count": 0,
   "waiting_data_count": 0,
   "warnings": [],
-  "new_events": [
-    {
-      "event_key": "ts:forecast:688815.SH:2026-12-31:2026-12-24",
-      "symbol": "688815.SH",
-      "name": "羲禾科技",
-      "report_period": "2026-12-31",
-      "event_type": "earnings_preannouncement",
-      "ann_date": "2026-12-24",
-      "tier": "TIER3_MARKET",
-      "headline": "2026-12-31 预增：预计2026年1-12月归属于上市公司股东的净利润盈利:63,198.3万元至77,242.37万元,同比上年增长:26",
-      "metrics": {
-        "forecast_type": "预增",
-        "net_profit_mid_wan": 70220.33,
-        "net_profit_yoy_pct": 300.0,
-        "last_parent_net_wan": 17554.99,
-        "expectation_gap_score": 52.32,
-        "gap_magnitude_pct": 300.0
-      },
-      "price_context": {
-        "price": 263.5,
-        "pe_ttm": 72.51,
-        "pb": 23.58,
-        "dv_ttm_pct": null,
-        "mv_yi": 343.0,
-        "price_position": "合理区",
-        "price_position_detail": "PE 72.5x / PB 23.58x"
-      },
-      "source": "tushare:forecast"
-    },
-    {
-      "event_key": "ts:periodic:603729.SH:2026-09-30:2026-12-25",
-      "symbol": "603729.SH",
-      "name": "ST龙韵",
-      "report_period": "2026-09-30",
-      "event_type": "periodic_report",
-      "ann_date": "2026-12-25",
-      "tier": "TIER3_MARKET",
-      "headline": "2026-09-30 正式财报已披露",
-      "metrics": {
-        "revenue_yoy_pct": -20.1551,
-        "dedt_profit": 9251611.04,
-        "dedt_yoy_pct": 143.2544,
-        "roe_pct": 3.9999,
-        "gross_margin_pct": 18.3899,
-        "ocfps": 0.9556,
-        "eps": 0.12
-      },
-      "price_context": {
-        "price": 7.72,
-        "pe_ttm": null,
-        "pb": 2.5,
-        "dv_ttm_pct": null,
-        "mv_yi": 7.1,
-        "price_position": "合理区",
-        "price_position_detail": "PB 2.50x"
-      },
-      "source": "tushare:fina_indicator"
-    }
-  ],
+  "new_events": [],
   "official_summaries": [],
   "waiting_data": [],
   "flash_markdown_path": "evr_state/earnings/reports/earnings_flash_2026-12-25.md",
