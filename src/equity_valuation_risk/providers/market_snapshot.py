@@ -670,42 +670,74 @@ def _load_or_update_val_history(
     *,
     open_days: list[str],
     cache_path: Path | None,
-    max_monthly_fetches: int,
     warnings: list[str],
+    as_of_iso: str | None = None,
+    max_monthly_fetches: int = 60,
+    max_fetches: int | None = None,
 ) -> dict[str, Any]:
-    """Load cached 5Y monthly PE/PB history and fetch missing monthly sample dates."""
-    history: dict[str, Any] = {}
+    """Load cached 5Y monthly valuation history and fetch missing month-end dates.
+
+    Uses PIT-safe dated storage (``schema_version: 2``) mapping each stock's
+    ``pe`` / ``pb`` / ``px`` by ``YYYYMMDD`` trade date and strictly filters
+    returned series to the 60-month ``sample_dates`` window ``<= cutoff_ymd`` so
+    running an earlier historical ``as_of`` after a newer run in the same
+    ``cache_dir`` can never leak future valuation points.
+    """
+    if not open_days:
+        return {"schema_version": 2, "_dates": [], "stocks": {}}
+
+    cutoff_ymd = as_of_iso[:10].replace("-", "") if as_of_iso else max(open_days)
+    eligible_days = [td for td in open_days if td <= cutoff_ymd]
+    if not eligible_days:
+        return {"schema_version": 2, "_dates": [], "stocks": {}}
+
+    by_ym: dict[str, str] = {}
+    for td in eligible_days:
+        by_ym[td[:6]] = td
+    sample_dates = sorted(by_ym.values())[-60:]
+    sample_set = set(sample_dates)
+    cutoff_dt = dt.date.fromisoformat(f"{cutoff_ymd[:4]}-{cutoff_ymd[4:6]}-{cutoff_ymd[6:8]}")
+    one_year_ago = (cutoff_dt - dt.timedelta(days=365)).strftime("%Y%m%d")
+
+    existing_dates: set[str] = set()
+    dated_stocks: dict[str, dict[str, dict[str, float]]] = {}
+
     if cache_path and cache_path.exists():
         try:
             raw = json.loads(cache_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                history = raw
+                if raw.get("schema_version") == 2 and isinstance(raw.get("dated_stocks"), dict):
+                    existing_dates = {str(d) for d in (raw.get("_dates") or []) if str(d)}
+                    dated_stocks = raw["dated_stocks"]
+                else:
+                    # Legacy v1 undated cache: only safe to reuse read-only if it contains
+                    # zero dates beyond cutoff_ymd and already covers all sample_dates.
+                    legacy_dates = [str(d) for d in (raw.get("_dates") or []) if str(d)]
+                    has_future = any(d > cutoff_ymd for d in legacy_dates)
+                    if not has_future and sample_set.issubset(set(legacy_dates)):
+                        active_legacy = [d for d in sample_dates if d in set(legacy_dates)]
+                        months_available = len(active_legacy)
+                        if months_available < _MIN_PE_PB_5Y_SAMPLES:
+                            warnings.append(
+                                f"5Y 估值历史仅 {months_available} 个月（不足 {_MIN_PE_PB_5Y_SAMPLES} 个月门槛），"
+                                "pe_pct_5y/pb_pct_5y 已置空避免误标为 5Y 分位。"
+                            )
+                        elif months_available < 60:
+                            warnings.append(
+                                f"5Y 估值历史当前覆盖 {months_available}/60 个月，分位基于已有样本计算。"
+                            )
+                        return {
+                            "_dates": active_legacy,
+                            "stocks": raw.get("stocks") or {},
+                        }
+                    # Otherwise discard undated v1 payload and rebuild clean dated v2 cache.
         except (OSError, ValueError, json.JSONDecodeError):
-            history = {}
+            existing_dates = set()
+            dated_stocks = {}
 
-    if not open_days:
-        return history
-
-    by_ym: dict[str, str] = {}
-    for td in open_days:
-        by_ym[td[:6]] = td
-    sample_dates = sorted(by_ym.values())[-60:]
-
-    existing_dates = set(history.get("_dates") or [])
     missing_dates = [d for d in sample_dates if d not in existing_dates]
-    to_fetch = missing_dates[-max(0, max_monthly_fetches) :] if max_monthly_fetches > 0 else []
-    by_stock: dict[str, dict[str, Any]] = history.get("stocks") or {}
-    prior_sorted_dates = sorted(existing_dates)
-    # Upgrade legacy list-only entries to date-keyed maps when dates align
-    for _sym, _entry in by_stock.items():
-        if not isinstance(_entry, dict):
-            continue
-        for _metric in ("pe", "pb"):
-            _map_key = f"{_metric}_by_date"
-            if _map_key not in _entry and isinstance(_entry.get(_metric), list):
-                _vals = _entry[_metric]
-                if len(_vals) == len(prior_sorted_dates):
-                    _entry[_map_key] = {d: v for d, v in zip(prior_sorted_dates, _vals, strict=False)}
+    limit = max(0, int(max_fetches if max_fetches is not None else max_monthly_fetches))
+    to_fetch = missing_dates[-limit:] if limit > 0 else []
 
     fetched_any = False
     for td in to_fetch:
@@ -713,7 +745,7 @@ def _load_or_update_val_history(
             rows = tp.query_table(
                 "daily_basic",
                 {"trade_date": td},
-                fields="ts_code,pe_ttm,pb",
+                fields="ts_code,close,pe_ttm,pb",
                 ttl_seconds=86400 * 30,
             )
         except Exception as exc:  # noqa: BLE001
@@ -727,38 +759,27 @@ def _load_or_update_val_history(
             sym = str(r.get("ts_code") or "").strip().upper()
             if not sym:
                 continue
-            entry = by_stock.setdefault(sym, {"pe": [], "pb": [], "pe_by_date": {}, "pb_by_date": {}})
+            entry = dated_stocks.setdefault(sym, {"pe": {}, "pb": {}, "px": {}})
             pe = _finite_float(r.get("pe_ttm"))
             pb = _finite_float(r.get("pb"))
+            px = _finite_float(r.get("close"))
             if pe is not None and pe > 0:
-                pe_map = entry.setdefault("pe_by_date", {})
-                if isinstance(pe_map, dict):
-                    pe_map[td] = round(pe, 3)
-                else:
-                    entry.setdefault("pe", []).append(round(pe, 3))
+                entry["pe"][td] = round(pe, 3)
             if pb is not None and pb > 0:
-                pb_map = entry.setdefault("pb_by_date", {})
-                if isinstance(pb_map, dict):
-                    pb_map[td] = round(pb, 3)
-                else:
-                    entry.setdefault("pb", []).append(round(pb, 3))
+                entry["pb"][td] = round(pb, 3)
+            if px is not None and px > 0:
+                entry["px"][td] = round(px, 3)
 
-    cutoff_td = max(open_days)
-    kept_dates = sorted(d for d in existing_dates if d <= cutoff_td)[-60:]
-    kept_set = set(kept_dates)
-    for _sym, _entry in by_stock.items():
-        if not isinstance(_entry, dict):
-            continue
-        for _metric in ("pe", "pb"):
-            _map_key = f"{_metric}_by_date"
-            if isinstance(_entry.get(_map_key), dict) and _entry[_map_key]:
-                _pruned = {d: _entry[_map_key][d] for d in sorted(_entry[_map_key]) if d in kept_set}
-                _entry[_map_key] = _pruned
-                _entry[_metric] = [_pruned[d] for d in sorted(_pruned)][-60:]
-            elif isinstance(_entry.get(_metric), list):
-                _entry[_metric] = _entry[_metric][-60:]
+    if fetched_any and cache_path:
+        persisted = {
+            "schema_version": 2,
+            "_dates": sorted(existing_dates),
+            "dated_stocks": dated_stocks,
+        }
+        atomic_write_json(cache_path, persisted, indent=None, trailing_newline=False)
 
-    months_available = len(kept_dates)
+    active_dates = [d for d in sample_dates if d in existing_dates]
+    months_available = len(active_dates)
     if months_available < _MIN_PE_PB_5Y_SAMPLES:
         warnings.append(
             f"5Y 估值历史仅 {months_available} 个月（不足 {_MIN_PE_PB_5Y_SAMPLES} 个月门槛），"
@@ -769,10 +790,22 @@ def _load_or_update_val_history(
             f"5Y 估值历史当前覆盖 {months_available}/60 个月，分位基于已有样本计算。"
         )
 
-    history = {"_dates": sorted(existing_dates)[-60:], "stocks": by_stock}
-    if fetched_any and cache_path:
-        atomic_write_json(cache_path, history, indent=None, trailing_newline=False)
-    return history
+    stocks_out: dict[str, dict[str, list[float]]] = {}
+    for sym, series in dated_stocks.items():
+        pe_map = series.get("pe") or {}
+        pb_map = series.get("pb") or {}
+        px_map = series.get("px") or {}
+        pe_vals = [float(pe_map[d]) for d in active_dates if d in pe_map]
+        pb_vals = [float(pb_map[d]) for d in active_dates if d in pb_map]
+        px_vals = [
+            float(px_map[d])
+            for d in active_dates
+            if d in px_map and one_year_ago <= d <= cutoff_ymd
+        ]
+        if pe_vals or pb_vals or px_vals:
+            stocks_out[sym] = {"pe": pe_vals, "pb": pb_vals, "px_52w": px_vals}
+
+    return {"schema_version": 2, "_dates": active_dates, "stocks": stocks_out}
 
 
 def _load_or_update_daily_adj_52w(
@@ -1120,6 +1153,7 @@ def build_ashare_market_snapshot(
             tp,
             open_days=open_days,
             cache_path=vh_path,
+            as_of_iso=eff_as_of,
             max_monthly_fetches=max_monthly_fetches,
             warnings=warnings,
         )

@@ -38,6 +38,8 @@ WHITELIST_REASON_CASH_POOL = "cross_border_cash_pool_or_spread_mgmt"
 ACTION_RANK: dict[str, int] = {
     "PASS": 0,
     "WATCH": 1,
+    "DEGRADED": 1,
+    "NOT_EVALUATED": 1,
     "REDUCE": 2,
     "VETO": 3,
 }
@@ -71,9 +73,11 @@ CASH_DEBT_FLAG_TOKENS: tuple[str, ...] = (
 
 
 def _max_action(a: str, b: str) -> str:
-    na = str(a or "PASS").upper()
-    nb = str(b or "PASS").upper()
-    return na if ACTION_RANK.get(na, 0) >= ACTION_RANK.get(nb, 0) else nb
+    na = str(a or "PASS").strip().upper() or "PASS"
+    nb = str(b or "PASS").strip().upper() or "PASS"
+    ra = ACTION_RANK.get(na, 1)
+    rb = ACTION_RANK.get(nb, 1)
+    return na if ra >= rb else nb
 
 
 def _safe_div(num: float | None, den: float | None) -> float | None:

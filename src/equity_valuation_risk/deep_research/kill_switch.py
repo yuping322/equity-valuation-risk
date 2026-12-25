@@ -28,6 +28,8 @@ def _normalize_action(raw: Any) -> str:
     if isinstance(raw, Enum):
         raw = raw.value
     text = str(raw).strip().upper()
+    if not text:
+        return "PASS"
     mapping = {
         "VETO": "VETO",
         "EXCLUDE": "VETO",
@@ -49,6 +51,15 @@ def _normalize_action(raw: Any) -> str:
         "MEDIUM": "WATCH",
         "MODERATE": "WATCH",
         "P2": "WATCH",
+        "CAP": "WATCH",
+        "DEGRADED": "WATCH",
+        "NOT_EVALUATED": "WATCH",
+        "UNVERIFIED": "WATCH",
+        "UNKNOWN": "WATCH",
+        "INCOMPLETE": "WATCH",
+        "ERROR": "WATCH",
+        "FAIL": "WATCH",
+        "FAILED": "WATCH",
         "PASS": "PASS",
         "KEEP": "PASS",
         "OK": "PASS",
@@ -57,7 +68,7 @@ def _normalize_action(raw: Any) -> str:
         "INFO": "PASS",
         "P3": "PASS",
     }
-    return mapping.get(text, "PASS")
+    return mapping.get(text, "WATCH")
 
 
 def _max_action(a: str, b: str) -> str:

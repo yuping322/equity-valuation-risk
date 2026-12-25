@@ -37,7 +37,7 @@ from equity_valuation_risk.deep_research.seven_track_screener import (
     format_seven_track_csv,
     screen_seven_tracks,
 )
-from equity_valuation_risk.common.numerics import safe_int, safe_float
+from equity_valuation_risk.common.numerics import atomic_write_text, safe_float, safe_int
 
 TRACK_LABELS_ZH: dict[str, str] = {
     TRACK_A_DEEP_VALUE: "深度价值红利",
@@ -458,11 +458,15 @@ def run_weekly_screen(
         for b in row.get("macro_buckets") or []:
             featured_macro_counts[b] += 1
 
-    # First prioritize multi-family / multi-track resonance (n_tracks >= 2)
+    # First prioritize orthogonal multi-cluster / multi-track resonance (n_clusters >= 2)
     for r in actionable_new:
         if len(featured_new) >= max_total_new:
             break
-        if safe_int(r.get("n_tracks"), 0) >= 2 and _can_take_featured(r):
+        n_cl = safe_int(
+            r.get("n_clusters") if r.get("n_clusters") is not None else r.get("n_tracks"),
+            0,
+        )
+        if n_cl >= 2 and _can_take_featured(r):
             _take_featured(r)
     # Then fill up to max_new_per_track per non-K track
     for tname in ALL_EIGHT_TRACKS:
@@ -600,10 +604,24 @@ def run_weekly_screen(
     csv_file = out_path / f"weekly_matched_{eff_as_of}.csv"
 
     json_text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
-    snap_file.write_text(json_text, encoding="utf-8")
-    latest_file.write_text(json_text, encoding="utf-8")
-    md_file.write_text(md_text, encoding="utf-8")
-    csv_file.write_text(format_seven_track_csv(screener_res), encoding="utf-8-sig")
+    atomic_write_text(snap_file, json_text, encoding="utf-8")
+    should_update_latest = True
+    if latest_file.exists():
+        try:
+            existing_latest = json.loads(latest_file.read_text(encoding="utf-8"))
+            existing_as_of = (
+                str(existing_latest.get("as_of") or "")
+                if isinstance(existing_latest, dict)
+                else ""
+            )
+            if existing_as_of and eff_as_of < existing_as_of:
+                should_update_latest = False
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            should_update_latest = True
+    if should_update_latest:
+        atomic_write_text(latest_file, json_text, encoding="utf-8")
+    atomic_write_text(md_file, md_text, encoding="utf-8")
+    atomic_write_text(csv_file, format_seven_track_csv(screener_res), encoding="utf-8-sig")
 
     payload["snapshot_file"] = str(snap_file)
     payload["markdown_file"] = str(md_file)

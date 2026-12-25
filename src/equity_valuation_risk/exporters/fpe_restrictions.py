@@ -90,7 +90,14 @@ def _as_str_list(val: Any) -> list[str]:
 
 _ACTION_SEVERITY: dict[str, int] = {
     "PASS": 0,
+    "KEEP": 0,
+    "OK": 0,
     "WATCH": 1,
+    "WARNING": 1,
+    "DEGRADED": 1,
+    "NOT_EVALUATED": 1,
+    "UNKNOWN": 1,
+    "CAP": 2,
     "REDUCE": 2,
     "VETO": 3,
     "HARD_VETO": 3,
@@ -100,9 +107,15 @@ _ACTION_SEVERITY: dict[str, int] = {
     "EXCLUDE": 3,
 }
 
+_FAIL_CLOSED_ZERO_CAP_ACTIONS = frozenset(
+    {"NOT_EVALUATED", "DEGRADED", "UNKNOWN", "ERROR", "FAILED", "UNVERIFIED"}
+)
+
 
 def _stricter_action(a: str, b: str) -> str:
-    return a if _ACTION_SEVERITY.get(a, 0) >= _ACTION_SEVERITY.get(b, 0) else b
+    ra = _ACTION_SEVERITY.get(a, 1)
+    rb = _ACTION_SEVERITY.get(b, 1)
+    return a if ra >= rb else b
 
 
 def _safe_float(val: Any) -> float | None:
@@ -222,10 +235,16 @@ def export_fpe_trading_restrictions(
             else _first_present(
                 [gate_sec, data],
                 ("augmented_gate", "gate_action", "final_gate", "action"),
-                default="PASS",
+                default="NOT_EVALUATED",
             )
         )
-        gate_action = str(raw_aug_action if not isinstance(raw_aug_action, dict) else raw_aug_action.get("action", "PASS")).upper()
+        if raw_aug_action is None:
+            raw_aug_action = "NOT_EVALUATED"
+        gate_action = str(
+            raw_aug_action
+            if not isinstance(raw_aug_action, dict)
+            else raw_aug_action.get("action", "NOT_EVALUATED")
+        ).upper()
 
         raw_quant_action = (
             quant_gate_sec.get("action")
@@ -248,7 +267,16 @@ def export_fpe_trading_restrictions(
             )
 
         if raw_cap is None:
-            max_weight_cap = 0.0 if is_blacklisted else 1.0
+            if is_blacklisted or gate_action in _FAIL_CLOSED_ZERO_CAP_ACTIONS:
+                max_weight_cap = 0.0
+            elif gate_action in {"REDUCE", "CAP"}:
+                max_weight_cap = 0.03
+            elif gate_action in {"WATCH", "WARNING"}:
+                max_weight_cap = 0.05
+            elif gate_action in {"PASS", "KEEP", "OK"}:
+                max_weight_cap = 1.0
+            else:
+                max_weight_cap = 0.0
         else:
             max_weight_cap = round(max(0.0, raw_cap), 6)
 
