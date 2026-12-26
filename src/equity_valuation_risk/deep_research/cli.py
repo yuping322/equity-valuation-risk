@@ -42,6 +42,7 @@ Unified Subjective Research Workbench Commands:
   red-team         Scaffold or adjudicate an isolated Red-Team short-seller memo
   funnel           Run v3.1 three-track alpha funnel (+ optional portfolio decorrelation overlay)
   thesis-review    Review a case's Thesis Ledger against new quarterly actual observations
+  refresh-prices   Batch price_refresh across research cases locking prior snapshot WACC
   benchmark-global Run the 60-case CN/HK/US global PIT forensics benchmark and CI gates
 
 Examples:
@@ -502,53 +503,110 @@ def _build_manual_checklist_markdown(
     return "\n".join(lines) + "\n"
 
 
+def _dossier_to_investigations(dossier: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(dossier, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, trig in enumerate(dossier.get("quantitative_triggers") or (), start=1):
+        if not isinstance(trig, dict):
+            continue
+        code = str(trig.get("trigger_code") or f"TRIG_{idx}")
+        sev = str(trig.get("severity") or "MEDIUM").upper()
+        summary = str(trig.get("summary") or code)
+        out.append(
+            {
+                "id": code,
+                "title": f"{code}: {summary}",
+                "question": summary,
+                "priority": sev,
+                "status": "open",
+                "owner": "researcher",
+                "due_at": "",
+            }
+        )
+    return out
+
+
 def _cmd_deep(args: list[str]) -> int:
     ap = argparse.ArgumentParser(
         prog="evr research deep",
-        description="One-click subjective deep research (Tushare Pro primary, EastMoney fallback, or offline --ledger).",
+        description="One-click subjective deep research (QData/Tushare/EastMoney or offline --ledger).",
     )
     ap.add_argument("symbol", help="A-share symbol (e.g. 600519.SH or 300760.SZ).")
     ap.add_argument("--as-of", default=None, help="As-of / PIT date (YYYY-MM-DD).")
     ap.add_argument("--case", default=None, help="Explicit case directory path.")
     ap.add_argument("--base-dir", default=None, help="Base directory for research cases.")
     ap.add_argument("--ledger", default=None, help="Optional offline CanonicalFinancialLedger JSON path.")
+    ap.add_argument("--facts", default=None, help="Optional qualitative_facts.json override path.")
+    ap.add_argument("--assumptions", default=None, help="Optional assumptions.json override path.")
+    ap.add_argument(
+        "--provider",
+        choices=["auto", "qdata", "tushare", "eastmoney", "composite"],
+        default="auto",
+        help="Data provider selection when --ledger is omitted.",
+    )
+    ap.add_argument("--qdata-dir", default=None, help="Optional qdata snapshot directory path.")
+    ap.add_argument("--state-dir", default=None, help="Optional shared ResearchEventStore root directory.")
     ap.add_argument("--lookback-years", type=int, default=5, help="Historical statement years to fetch.")
     ap.add_argument("--no-risk-monitor", action="store_true", help="Skip Risk Monitor evaluation.")
     ap.add_argument("--with-cpe", action="store_true", help="Also scaffold CPE four-file templates.")
     ns = ap.parse_args(args)
 
     import datetime as dt
-    import os
 
+    from equity_valuation_risk.deep_research.bridge import run_research_workbench
+    from equity_valuation_risk.deep_research.case import resolve_case_dir
+    from equity_valuation_risk.providers.factory import build_ledger_provider
+    from equity_valuation_risk.research.case_inputs import (
+        evaluate_case_assumptions,
+        load_case_assumptions,
+        load_case_qualitative_facts,
+    )
+    from equity_valuation_risk.research.event_store import ResearchEventStore
+    from equity_valuation_risk.research.monitoring import (
+        evaluate_thesis_against_ledger,
+        load_thesis_ledger,
+        save_thesis_ledger,
+    )
     from equity_valuation_risk.research.review import render_one_page_summary_zh
-    from equity_valuation_risk.research.snapshot import ResearchRequest, build_research_snapshot
+    from equity_valuation_risk.research.snapshot import (
+        ResearchRequest,
+        build_research_snapshot,
+        compute_restatement_diff,
+    )
 
     eff_as_of = (ns.as_of or dt.date.today().isoformat())[:10]
     provider_used = "offline_ledger"
     if ns.ledger:
         ledger_data = _load_json(ns.ledger)
-    elif os.getenv("TUSHARE_TOKEN", "").strip():
-        from equity_valuation_risk.providers.tushare_provider import TushareProvider
-
-        tp = TushareProvider()
-        ledger_data = tp.fetch_ledger(ns.symbol, as_of=eff_as_of, lookback_years=ns.lookback_years)
-        provider_used = "tushare"
     else:
-        from equity_valuation_risk.providers.eastmoney_provider import EastMoneyProvider
-
-        em = EastMoneyProvider()
-        ledger_data = em.fetch_ledger(ns.symbol, as_of=eff_as_of, lookback_years=ns.lookback_years)
-        provider_used = "eastmoney"
+        prov, provider_used = build_ledger_provider(
+            ns.provider,
+            qdata_snapshot_dir=ns.qdata_dir,
+        )
+        ledger_data = prov.fetch_ledger(ns.symbol, as_of=eff_as_of, lookback_years=ns.lookback_years)
 
     sym = str(ledger_data.get("symbol") or ns.symbol).strip().upper()
     name = str(ledger_data.get("name") or sym)
+    instrument_id = str(ledger_data.get("instrument_id") or f"CN:{sym}")
+
+    target_case_dir = resolve_case_dir(
+        sym,
+        as_of_date=eff_as_of,
+        base_dir=ns.base_dir,
+        case_dir=ns.case,
+    )
+    qualitative_facts = load_case_qualitative_facts(target_case_dir, override_path=ns.facts)
+    assumptions_doc = load_case_assumptions(target_case_dir, override_path=ns.assumptions)
+
     summary = run_research_workbench(
         ticker=sym,
         company_name=name,
         as_of_date=eff_as_of,
-        case_dir=ns.case,
+        case_dir=target_case_dir,
         base_dir=ns.base_dir,
         ledger=ledger_data,
+        qualitative_facts=qualitative_facts,
         run_evr_core=True,
         run_risk_monitor=not ns.no_risk_monitor,
         risk_rule_profile="fundamental",
@@ -562,20 +620,97 @@ def _cmd_deep(args: list[str]) -> int:
     case_root = Path(summary["case_dir"])
     integrated_dir = case_root / "integrated"
     integrated_dir.mkdir(parents=True, exist_ok=True)
-    # Persist fetched ledger in case root for repeatable `evr thesis review`
+    # Persist fetched ledger in case root for repeatable `evr thesis review` / `evr research refresh-prices`
     atomic_write_json(case_root / "ledger.json", ledger_data)
 
+    store_root = Path(ns.state_dir) if ns.state_dir else (case_root / "archive")
+    store = ResearchEventStore(store_root)
+    prev_row = store.get_latest_official_snapshot_row(instrument_id)
+    prev_snap = store.load_snapshot_payload(prev_row["snapshot_id"]) if prev_row else None
+
+    forecast_bundle: dict[str, Any] | None = None
+    valuation_attribution: dict[str, Any] | None = None
+    stress_test_results: list[dict[str, Any]] | None = None
+    forecast_comparisons: list[Any] = []
+    assumptions_version = "v1"
+    if assumptions_doc is not None:
+        eval_res = evaluate_case_assumptions(
+            assumptions_doc,
+            ledger_data,
+            decision_at=eff_as_of,
+            previous_snapshot=prev_snap,
+        )
+        assumptions_version = str(eval_res["assumptions_version"])
+        forecast_bundle = eval_res["forecast_bundle"]
+        valuation_attribution = eval_res["valuation_attribution"]
+        stress_test_results = eval_res["stress_test_results"]
+        forecast_comparisons = list(eval_res["forecast_comparisons"])
+
+    thesis_evaluations: list[dict[str, Any]] | None = None
+    thesis_state: str | None = None
+    thesis_path = integrated_dir / "thesis_ledger.json"
+    if thesis_path.is_file():
+        try:
+            thesis_rec = load_thesis_ledger(case_root)
+            evr_mod = (summary.get("modules") or {}).get("evr_core") or {}
+            ks_action = str(
+                ((evr_mod.get("verdict") or {}).get("augmented_gate") or {}).get("action") or "PASS"
+            )
+            t_rev = evaluate_thesis_against_ledger(
+                thesis_rec,
+                ledger_data,
+                as_of_date=eff_as_of,
+                kill_switch_action=ks_action,
+            )
+            thesis_state = str(t_rev["new_state"])
+            thesis_evaluations = list(t_rev["indicator_results"])
+            save_thesis_ledger(case_root, t_rev["updated_record"])
+        except Exception as exc:
+            print(f"[warn] thesis evaluation skipped: {exc}", file=sys.stderr)
+
+    dossier = ((summary.get("modules") or {}).get("evr_core") or {}).get("dossier")
+    investigations = _dossier_to_investigations(dossier)
+
     snap_dict: dict[str, Any] | None = None
+    snapshot_id: str | None = None
+    prev_snapshot_id: str | None = prev_row["snapshot_id"] if prev_row else None
     one_page_path = integrated_dir / "one_page_summary.md"
     try:
         req = ResearchRequest(
-            instrument_id=str(ledger_data.get("instrument_id") or f"CN:{sym}"),
+            instrument_id=instrument_id,
             decision_at=eff_as_of,
             mode="full",
+            assumptions_version=assumptions_version,
+            previous_snapshot_id=prev_snapshot_id,
         )
-        snap = build_research_snapshot(req, ledger_data, status="official")
+        restatement = compute_restatement_diff(
+            ledger_data,
+            prev_snap,
+            current_verdict=((summary.get("modules") or {}).get("evr_core") or {}).get("verdict"),
+        )
+        snap = build_research_snapshot(
+            req,
+            ledger_data,
+            qualitative_facts=qualitative_facts,
+            previous_snapshot=prev_snap,
+            status="official",
+            investigations=investigations,
+            forecast_bundle=forecast_bundle,
+            valuation_attribution=valuation_attribution,
+            stress_test_results=stress_test_results,
+            thesis_evaluations=thesis_evaluations,
+            restatement_diff=restatement,
+        )
+        latest_rp = str(
+            (snap.verdict.get("data_lineage") or {}).get("latest_report_period") or eff_as_of
+        )
+        store.register_snapshot(snap, report_period=latest_rp, promote_official=True)
+        snapshot_id = snap.snapshot_id
         snap_dict = snap.to_research_dict()
-        one_page_md = render_one_page_summary_zh(snap)
+        one_page_md = render_one_page_summary_zh(
+            snap,
+            forecast_comparisons=forecast_comparisons,
+        )
     except Exception as exc:
         one_page_md = (
             f"# 研究一页摘要：{sym} {name}\n\n"
@@ -594,15 +729,77 @@ def _cmd_deep(args: list[str]) -> int:
         "name": name,
         "provider": provider_used,
         "as_of": eff_as_of,
+        "snapshot_id": snapshot_id,
+        "previous_snapshot_id": prev_snapshot_id,
+        "has_qualitative_facts": qualitative_facts is not None,
+        "has_assumptions": assumptions_doc is not None,
+        "has_valuation_attribution": valuation_attribution is not None,
+        "thesis_state": thesis_state,
         "qa_verdict": (summary["modules"].get("qa") or {}).get("qa_verdict"),
         "artifacts": {
             "ledger": str(case_root / "ledger.json"),
+            "archive_root": str(store_root),
             "one_page_summary": str(one_page_path),
             "ic_memo": str(integrated_dir / "ic_memo.md"),
             "manual_checklist": str(checklist_path),
         },
     }
     print(json.dumps(compact, ensure_ascii=False, indent=2, allow_nan=False))
+    return 0
+
+
+def _cmd_refresh_prices(args: list[str]) -> int:
+    ap = argparse.ArgumentParser(
+        prog="evr research refresh-prices",
+        description="Refresh market prices across research cases in locked-WACC price_refresh mode.",
+    )
+    ap.add_argument("--case", action="append", default=[], help="Explicit case directory (repeatable).")
+    ap.add_argument("--cases-dir", action="append", default=[], help="Directory containing case folders (repeatable).")
+    ap.add_argument("--as-of", default=None, help="Price refresh date (YYYY-MM-DD).")
+    ap.add_argument("--prices-json", default=None, help="Optional JSON mapping symbol -> latest price.")
+    ap.add_argument("--state-dir", default=None, help="Optional shared ResearchEventStore root directory.")
+    ap.add_argument(
+        "--provider",
+        choices=["none", "auto", "qdata", "tushare", "eastmoney", "composite"],
+        default="none",
+        help="Optional live provider when --prices-json does not supply a symbol's price.",
+    )
+    ap.add_argument("--qdata-dir", default=None, help="Optional qdata snapshot directory path.")
+    ap.add_argument("--out", default=None, help="Optional output path for Markdown summary.")
+    ap.add_argument("--json", dest="as_json", action="store_true", help="Print JSON summary to stdout.")
+    ns = ap.parse_args(args)
+
+    from equity_valuation_risk.research.price_refresh import refresh_case_prices
+
+    targets = list(ns.case or []) + list(ns.cases_dir or [])
+    if not targets:
+        targets = ["research_cases"]
+    price_overrides = _load_json(ns.prices_json) if ns.prices_json else None
+    provider_obj: Any = None
+    if ns.provider != "none":
+        from equity_valuation_risk.providers.factory import build_ledger_provider
+
+        provider_obj, _ = build_ledger_provider(
+            ns.provider,
+            qdata_snapshot_dir=ns.qdata_dir,
+        )
+    res = refresh_case_prices(
+        targets,
+        as_of=ns.as_of,
+        state_dir=ns.state_dir,
+        price_overrides=price_overrides,
+        provider=provider_obj,
+        update_summary=True,
+    )
+    if ns.out:
+        dest = Path(ns.out)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(res["markdown"], encoding="utf-8")
+    if ns.as_json:
+        compact = {k: v for k, v in res.items() if k != "markdown"}
+        print(json.dumps(compact, ensure_ascii=False, indent=2, allow_nan=False))
+    else:
+        print(res["markdown"], end="")
     return 0
 
 
@@ -625,6 +822,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "red-team": _cmd_red_team,
         "funnel": _cmd_funnel,
         "thesis-review": _cmd_thesis_review,
+        "refresh-prices": _cmd_refresh_prices,
         "benchmark-global": _cmd_benchmark_global,
     }
     handler = dispatch.get(sub)

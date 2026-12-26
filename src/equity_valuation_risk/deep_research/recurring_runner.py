@@ -28,10 +28,8 @@ from equity_valuation_risk.deep_research.fqe import evaluate_fqe
 from equity_valuation_risk.deep_research.kill_switch import aggregate_kill_switch
 from equity_valuation_risk.deep_research.snapshot_diff import compute_snapshot_diff
 from equity_valuation_risk.research.monitoring import (
-    IndicatorObservation,
     ThesisRecord,
     load_thesis_ledger,
-    review_thesis_state,
 )
 from equity_valuation_risk.valuation.adapters.eastmoney_global_adapter import EastMoneyGlobalAdapter
 from equity_valuation_risk.valuation.core.model_router import (
@@ -181,52 +179,14 @@ def _evaluate_thesis_monitoring(
     if record is None:
         return None
 
+    from equity_valuation_risk.research.monitoring import evaluate_thesis_against_ledger
+
     eff_cut = str(as_of)[:10]
-    raw_periods = [
-        p
-        for p in (ledger.get("periods") or [])
-        if isinstance(p, dict)
-        and str(p.get("published_date") or p.get("known_at") or p.get("report_period") or "")[:10] <= eff_cut
-    ]
-    periods = sorted(raw_periods, key=lambda x: str(x.get("report_period") or ""))
-
-    obs_by_id: dict[str, list[IndicatorObservation]] = {}
-    for ind in record.indicators:
-        ind_obs: list[IndicatorObservation] = []
-        seen_by_year_basis: dict[tuple[int, str], dict[str, Any]] = {}
-        for p in periods:
-            rp = str(p.get("report_period") or "")
-            pt_raw = str(p.get("period_type") or "").strip().upper()
-            if pt_raw in ("FY", "ANNUAL") or (pt_raw == "" and rp.endswith("12-31")):
-                p_basis = "FY"
-            elif pt_raw in ("H1", "SEMI_ANNUAL", "SEMI-ANNUAL"):
-                p_basis = "H1"
-            elif pt_raw in ("Q1", "Q2", "Q3", "Q4"):
-                p_basis = pt_raw
-            else:
-                p_basis = pt_raw or "Q"
-            if ind.period_basis.upper() == "FY" and p_basis != "FY":
-                continue
-            yr = int(rp[:4]) if len(rp) >= 4 and rp[:4].isdigit() else None
-            prev_yoy = seen_by_year_basis.get((yr - 1, p_basis)) if yr is not None else None
-            val = _extract_period_metric(p, prev_yoy, ind.metric)
-            ind_obs.append(
-                IndicatorObservation(
-                    period_end=rp,
-                    period_basis=p_basis,
-                    value=val,
-                    status="REPORTED" if val is not None else "MISSING",
-                )
-            )
-            if yr is not None:
-                seen_by_year_basis[(yr, p_basis)] = p
-        obs_by_id[ind.indicator_id] = ind_obs
-
-    res = review_thesis_state(
+    res = evaluate_thesis_against_ledger(
         record,
-        obs_by_id,
-        kill_switch_action=kill_switch_action or "PASS",
+        ledger,
         as_of_date=eff_cut,
+        kill_switch_action=kill_switch_action or "PASS",
     )
     return {
         "thesis_id": res["thesis_id"],

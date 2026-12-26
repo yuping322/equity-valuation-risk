@@ -39,8 +39,9 @@ Daily & Weekly Subjective Fundamental Workflows:
   doctor      Check data provider configuration and live connectivity (--network)
   screen      Weekly multi-style A-share screener & research pack (screen weekly)
   watch       Earnings time-window two-stage watcher (watch earnings)
-  research    Unified deep research workbench (deep / init / run / fqe / cpe-init / cpe-seed / qa / memo)
-  thesis      Subjective investment thesis & hard-falsifier ledger (init / review)
+  research    Unified deep research workbench (deep / init / run / fqe / cpe-init / cpe-seed / qa / memo / refresh-prices)
+  thesis      Subjective investment thesis & hard-falsifier ledger (init / review / decide)
+  review      Cross-case periodic review checklist (expired theses, deviations, forecast errors, open reads)
   notify      Send DingTalk/Feishu/WeCom/generic JSON webhook notifications (no-op if unset)
 
 Unified Core Commands (independent):
@@ -62,6 +63,7 @@ Examples:
   evr watch earnings --stage fast --state-dir .cache/evr_watch --out-dir reports/earnings
   evr research deep 600519.SH --case research_cases/600519
   evr thesis init --case research_cases/600519 --symbol 600519.SH --claim "高端白酒定价权稳固"
+  evr review --cases-dir research_cases
   evr valuation run --input <sample.json> --outdir ./out
   evr risk scan --watchlist 600519 --as-of-date 2026-04-12 --profile fundamental --offline
   evr forensics --input <sample.json> --output-dir ./ff_out
@@ -204,10 +206,22 @@ def _dispatch_export_fpe(args: list[str]) -> int:
     )
     parser.add_argument("--out", required=True, help="Output path for FPE restrictions JSON.")
     parser.add_argument("--as-of", default=None, help="Optional explicit as_of date override.")
+    parser.add_argument(
+        "--format",
+        choices=["evr_v1", "fpe_v2"],
+        default="evr_v1",
+        help="Output contract format: evr_v1 (fpe_trading_restrictions/1.0, default) or fpe_v2 (trading_restrictions/2.0).",
+    )
+    parser.add_argument(
+        "--known-at",
+        default=None,
+        help="Optional ISO-8601 known_at timestamp override (used with --format fpe_v2).",
+    )
     ns = parser.parse_args(args)
 
     from equity_valuation_risk.exporters.fpe_restrictions import (
         write_fpe_restrictions_json,
+        write_fpe_restrictions_v2_json,
     )
 
     raw = _load_json(ns.input)
@@ -221,7 +235,10 @@ def _dispatch_export_fpe(args: list[str]) -> int:
     else:
         raise TypeError(f"Expected verdict dict or list of verdicts, got {type(raw).__name__}")
 
-    write_fpe_restrictions_json(verdicts, ns.out, as_of=ns.as_of)
+    if ns.format == "fpe_v2":
+        write_fpe_restrictions_v2_json(verdicts, ns.out, as_of=ns.as_of, known_at=ns.known_at)
+    else:
+        write_fpe_restrictions_json(verdicts, ns.out, as_of=ns.as_of)
     return 0
 
 
@@ -491,7 +508,13 @@ def _dispatch_watch(args: list[str]) -> int:
     return 0
 
 
-def _parse_indicator_spec(spec: str, idx: int) -> Any:
+def _parse_indicator_spec(
+    spec: str,
+    idx: int,
+    *,
+    period_basis: str = "FY",
+    consecutive: int = 2,
+) -> Any:
     import re
 
     from equity_valuation_risk.research.monitoring import ThesisIndicator
@@ -505,20 +528,36 @@ def _parse_indicator_spec(spec: str, idx: int) -> Any:
     return ThesisIndicator(
         indicator_id=f"IND_{idx}_{metric}",
         metric=metric,
-        period_basis="FY",
+        period_basis=str(period_basis or "FY").strip().upper(),
         operator=op,
         threshold=float(num_s),
-        consecutive_periods_required=2,
+        consecutive_periods_required=max(1, int(consecutive)),
         is_hard_falsifier=True,
+    )
+
+
+def _parse_catalyst_spec(spec: str) -> Any:
+    from equity_valuation_risk.research.monitoring import CatalystCheckpoint
+
+    parts = [p.strip() for p in str(spec).split("|")]
+    if len(parts) < 3 or not parts[0] or not parts[2]:
+        raise ValueError(
+            f"Invalid --catalyst spec {spec!r}. Expected format '<id>|<description>|<YYYY-MM-DD>'."
+        )
+    return CatalystCheckpoint(
+        catalyst_id=parts[0],
+        description=parts[1],
+        expected_by=parts[2],
     )
 
 
 def _dispatch_thesis(args: list[str]) -> int:
     if not args or args[0] in {"-h", "--help"}:
         print(
-            "Usage: evr thesis {init|review} [args...]\n"
+            "Usage: evr thesis {init|review|decide} [args...]\n"
             "  init     Create or update <case>/integrated/thesis_ledger.json with falsifiable indicators\n"
-            "  review   Evaluate thesis_ledger.json against PIT financial ledger periods"
+            "  review   Evaluate thesis_ledger.json against PIT financial ledger periods\n"
+            "  decide   Append an immutable human decision (maintain/revise/falsified/expired) and catalyst update"
         )
         return 0
     sub, rest = args[0], args[1:]
@@ -535,6 +574,24 @@ def _dispatch_thesis(args: list[str]) -> int:
             default=[],
             help="Falsifiable threshold, e.g. 'gross_margin>=0.30' (repeatable).",
         )
+        parser.add_argument(
+            "--period-basis",
+            choices=["FY", "TTM", "SQ", "H1", "Q1", "Q2", "Q3", "Q4"],
+            default="FY",
+            help="Reporting period basis for --indicator thresholds (default: FY).",
+        )
+        parser.add_argument(
+            "--consecutive",
+            type=int,
+            default=2,
+            help="Consecutive deviating periods required to trigger forced review (default: 2).",
+        )
+        parser.add_argument(
+            "--catalyst",
+            action="append",
+            default=[],
+            help="Optional catalyst checkpoint '<id>|<description>|<YYYY-MM-DD>' (repeatable).",
+        )
         parser.add_argument("--thesis-id", default=None, help="Optional explicit thesis ID.")
         ns = parser.parse_args(rest)
 
@@ -545,8 +602,15 @@ def _dispatch_thesis(args: list[str]) -> int:
 
         sym = str(ns.symbol).strip().upper()
         indicators = tuple(
-            _parse_indicator_spec(spec, i + 1) for i, spec in enumerate(ns.indicator)
+            _parse_indicator_spec(
+                spec,
+                i + 1,
+                period_basis=ns.period_basis,
+                consecutive=ns.consecutive,
+            )
+            for i, spec in enumerate(ns.indicator)
         )
+        catalysts = tuple(_parse_catalyst_spec(spec) for spec in ns.catalyst)
         tid = ns.thesis_id or f"THESIS_{strip_exchange_suffix(sym)}"
         record = ThesisRecord(
             thesis_id=tid,
@@ -555,6 +619,7 @@ def _dispatch_thesis(args: list[str]) -> int:
             owner=ns.owner,
             expires_at=ns.expires,
             indicators=indicators,
+            catalysts=catalysts,
         )
         dest = save_thesis_ledger(ns.case, record)
         _write_json({"thesis_ledger": str(dest), "thesis": record.to_dict()}, None)
@@ -565,31 +630,163 @@ def _dispatch_thesis(args: list[str]) -> int:
         parser.add_argument("--case", required=True, help="Case directory with integrated/thesis_ledger.json.")
         parser.add_argument("--ledger", default=None, help="Optional CanonicalFinancialLedger JSON path.")
         parser.add_argument("--as-of", default="", help="PIT review date (YYYY-MM-DD).")
+        parser.add_argument("--persist", action="store_true", help="Persist updated lifecycle state and review_history.")
         ns = parser.parse_args(rest)
 
-        from equity_valuation_risk.deep_research.recurring_runner import (
-            _evaluate_thesis_monitoring,
+        from equity_valuation_risk.research.monitoring import (
+            evaluate_thesis_against_ledger,
+            load_thesis_ledger,
+            save_thesis_ledger,
         )
-        from equity_valuation_risk.research.monitoring import load_thesis_ledger
 
         case_dir = Path(ns.case)
+        rec = load_thesis_ledger(case_dir)
         ledger_path = Path(ns.ledger) if ns.ledger else (case_dir / "ledger.json")
         if ledger_path.exists():
             ledger_data = _load_json(ledger_path)
-            res = _evaluate_thesis_monitoring(
+            eff_as_of = ns.as_of or str(ledger_data.get("as_of") or "2099-12-31")
+            res = evaluate_thesis_against_ledger(
+                rec,
                 ledger_data,
-                case_dir,
+                as_of_date=eff_as_of,
                 kill_switch_action="PASS",
-                as_of=ns.as_of or str(ledger_data.get("as_of") or "2099-12-31"),
             )
-            _write_json(res or {"status": "no_thesis_found"}, None)
+            if ns.persist:
+                save_thesis_ledger(case_dir, res["updated_record"])
+            _write_json(
+                {
+                    "thesis_id": res["thesis_id"],
+                    "thesis_state": res["new_state"],
+                    "previous_state": res["previous_state"],
+                    "thesis_triggers": list(res["triggers"]),
+                    "indicator_results": list(res["indicator_results"]),
+                    "expired_catalysts": list(res["expired_catalysts"]),
+                    "materialized_catalysts": list(res["materialized_catalysts"]),
+                    "persisted": bool(ns.persist),
+                },
+                None,
+            )
             return 0
-        rec = load_thesis_ledger(case_dir)
-        _write_json({"thesis_id": rec.thesis_id, "state": rec.lifecycle_state.value, "note": "未找到 ledger.json，仅展示当前台账状态"}, None)
+        _write_json(
+            {
+                "thesis_id": rec.thesis_id,
+                "state": rec.lifecycle_state.value,
+                "note": "未找到 ledger.json，仅展示当前台账状态",
+            },
+            None,
+        )
         return 0
 
-    print(f"Unknown thesis subcommand: {sub!r}. Use 'init' or 'review'.", file=sys.stderr)
+    if sub == "decide":
+        parser = argparse.ArgumentParser(prog="evr thesis decide")
+        parser.add_argument("--case", required=True, help="Case directory with integrated/thesis_ledger.json.")
+        parser.add_argument(
+            "--action",
+            required=True,
+            choices=["maintain", "revise", "falsified", "expired"],
+            help="Human thesis adjudication action.",
+        )
+        parser.add_argument("--rationale", required=True, help="Explicit written rationale (required).")
+        parser.add_argument("--owner", default="researcher", help="Decision maker.")
+        parser.add_argument("--as-of", default="", help="Decision date (YYYY-MM-DD).")
+        parser.add_argument("--new-claim", default=None, help="Updated claim (used with --action revise).")
+        parser.add_argument("--new-expires", default=None, help="Updated expiry date (used with --action revise).")
+        parser.add_argument("--catalyst-id", default=None, help="Optional catalyst ID to update.")
+        parser.add_argument(
+            "--catalyst-status",
+            choices=["PENDING", "MATERIALIZED", "EXPIRED", "CANCELLED"],
+            default=None,
+            help="New status for --catalyst-id.",
+        )
+        parser.add_argument("--catalyst-evidence", default="", help="Evidence note for catalyst status update.")
+        ns = parser.parse_args(rest)
+
+        import datetime as dt
+
+        from equity_valuation_risk.research.monitoring import (
+            load_thesis_ledger,
+            record_thesis_decision,
+            save_thesis_ledger,
+        )
+
+        case_dir = Path(ns.case)
+        rec = load_thesis_ledger(case_dir)
+        eff_date = (ns.as_of or dt.date.today().isoformat())[:10]
+        updated = record_thesis_decision(
+            rec,
+            action=ns.action,
+            rationale=ns.rationale,
+            decided_by=ns.owner,
+            decided_at=eff_date,
+            new_claim=ns.new_claim,
+            new_expires_at=ns.new_expires,
+            catalyst_id=ns.catalyst_id,
+            catalyst_status=ns.catalyst_status,
+            catalyst_evidence=ns.catalyst_evidence,
+        )
+        dest = save_thesis_ledger(case_dir, updated)
+        _write_json(
+            {
+                "thesis_ledger": str(dest),
+                "thesis_id": updated.thesis_id,
+                "version": updated.version,
+                "lifecycle_state": updated.lifecycle_state.value,
+                "decision_count": len(updated.decisions),
+                "latest_decision": updated.decisions[-1],
+            },
+            None,
+        )
+        return 0
+
+    print(f"Unknown thesis subcommand: {sub!r}. Use 'init', 'review', or 'decide'.", file=sys.stderr)
     return 2
+
+
+def _dispatch_review(args: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="evr review",
+        description="Aggregate cross-case periodic review checklist (expired theses, deviations, forecast errors, open reads).",
+    )
+    parser.add_argument("--cases-dir", action="append", default=[], help="Directory containing case folders (repeatable).")
+    parser.add_argument("--case", action="append", default=[], help="Explicit case directory path (repeatable).")
+    parser.add_argument("--state-dir", default=None, help="Optional shared ResearchEventStore root directory.")
+    parser.add_argument("--as-of", default=None, help="Review cutoff date (YYYY-MM-DD).")
+    parser.add_argument(
+        "--error-threshold",
+        type=float,
+        default=0.15,
+        help="Relative forecast error alert threshold (default: 0.15 = 15%%).",
+    )
+    parser.add_argument("--persist", action="store_true", help="Persist updated thesis review_history back to each case.")
+    parser.add_argument("--out", default=None, help="Optional output Markdown report path.")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Print JSON checklist to stdout.")
+    ns = parser.parse_args(args)
+
+    from equity_valuation_risk.research.review import (
+        collect_review_checklist,
+        render_review_checklist_markdown,
+    )
+
+    targets = list(ns.case or []) + list(ns.cases_dir or [])
+    if not targets:
+        targets = ["research_cases"]
+    checklist = collect_review_checklist(
+        targets,
+        state_dir=ns.state_dir,
+        as_of=ns.as_of,
+        error_alert_threshold_pct=ns.error_threshold,
+        persist_thesis=ns.persist,
+    )
+    md_text = render_review_checklist_markdown(checklist)
+    if ns.out:
+        dest = Path(ns.out)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(md_text, encoding="utf-8")
+    if ns.as_json:
+        _write_json(checklist, None)
+    else:
+        print(md_text, end="")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -608,6 +805,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _dispatch_watch(rest)
     if domain == "thesis":
         return _dispatch_thesis(rest)
+    if domain == "review":
+        return _dispatch_review(rest)
     if domain == "research":
         from equity_valuation_risk.deep_research.cli import main as research_main
 
@@ -652,7 +851,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if rc is None else int(rc)
 
     print(
-        f"Unknown command: {domain!r}. Use 'doctor', 'screen', 'watch', 'research', 'thesis', 'notify', "
+        f"Unknown command: {domain!r}. Use 'doctor', 'screen', 'watch', 'research', 'thesis', 'review', 'notify', "
         "'evaluate', 'gate', 'dossier', 'export-fpe', 'benchmark', 'valuation', 'risk', 'forensics', or 'earnings'.",
         file=sys.stderr,
     )

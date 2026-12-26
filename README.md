@@ -57,11 +57,21 @@ evr watch earnings --stage fast --state-dir .cache/evr_watch --out-dir reports/e
 # 4. 单股一键深度研究（自动拉数并生成 one_page_summary.md / ic_memo.md / manual_checklist.md）
 evr research deep 600519.SH --case research_cases/600519
 
-# 5. 主观投资逻辑与硬证伪台账
+# 5. 主观投资逻辑与硬证伪台账（含人工裁决留痕）
 evr thesis init --case research_cases/600519 --symbol 600519.SH --claim "高端白酒定价权稳固" --indicator "gross_margin>=0.85"
-evr thesis review --case research_cases/600519
+evr thesis review --case research_cases/600519 --persist
+evr thesis decide --case research_cases/600519 --action maintain --rationale "批价稳定且现金流兑现"
+
+# 6. 跨标的定期复核与轻量化股价刷新（锁定 WACC，仅重算赔率与隐含预期）
+evr review --cases-dir research_cases
+evr research refresh-prices --cases-dir research_cases --prices-json prices.json
+
+# 7. FPE 原生交易限制契约导出（兼容 trading_restrictions/2.0）
+evr export-fpe --input verdict.json --out restrictions_v2.json --format fpe_v2
 ```
 
+> **可持续更新的单公司输入契约**：在 `<case>/inputs/` 下放置 `qualitative_facts.json`（核实后的附注/调账事实）与 `assumptions.json`（版本化三情景经营假设、压力冲击与披露前锁定预测），重跑 `evr research deep` 或 `evr watch earnings --stage full` 时会自动加载并生成情景区间、估值变化归因、压力测试与预测偏差对比。
+>
 > **GitHub Actions 定时运行**：仓库已内置 [weekly-screen.yml](.github/workflows/weekly-screen.yml)（每周六 20:00 北京时间）与 [earnings-watch.yml](.github/workflows/earnings-watch.yml)（工作日 18/20/22 点快评 + 08:00 正式重算）。只需在 GitHub 仓库 Secrets 中配置 `TUSHARE_TOKEN`，并在 [`config/core_watchlist.json`](config/core_watchlist.json) 填入你的核心自选/持仓代码即可自动产出 Markdown 报告（直接显示在 Actions Summary 并上传 Artifacts）。
 
 #### 底层子模块独立命令

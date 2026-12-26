@@ -224,6 +224,8 @@ def render_weekly_research_pack_markdown(
     high_price_cautions: Sequence[dict[str, Any]],
     dropped_out: Sequence[dict[str, Any]],
     macro_counts: dict[str, int],
+    universe_macro_counts: dict[str, int] | None = None,
+    featured_macro_sample_size: int | None = None,
     is_baseline: bool = False,
     warnings: Sequence[str] = (),
 ) -> str:
@@ -253,13 +255,27 @@ def render_weekly_research_pack_markdown(
             lines.append(f"| {TRACK_LABELS_ZH.get(t, t)} (`{t}`) | {track_counts[t]} | 纯基本面/估值筛选 |")
     lines.append("")
 
-    if macro_counts:
-        top_macros = sorted(macro_counts.items(), key=lambda kv: -kv[1])[:5]
+    display_macro = universe_macro_counts if universe_macro_counts else macro_counts
+    if universe_macro_counts:
+        macro_label = f"全量命中宏观风险分布（样本 {sm.get('unique_matched_count', 0)} 支）"
+        macro_sample_n = safe_int(sm.get("unique_matched_count"), 0)
+    else:
+        macro_sample_n = (
+            featured_macro_sample_size
+            if featured_macro_sample_size is not None
+            else len(featured_new) + len(turnaround_picks)
+        )
+        macro_label = f"精选候选宏观风险分布（样本 {macro_sample_n} 支）"
+    if display_macro:
+        top_macros = sorted(display_macro.items(), key=lambda kv: -kv[1])[:5]
         macro_str = " ｜ ".join(f"`{k}`: {v}" for k, v in top_macros)
-        lines.append(f"- **宏观风险因子分布**：{macro_str}")
-        total_m = sum(macro_counts.values())
-        if total_m > 0 and top_macros[0][1] / total_m > 0.45:
-            lines.append(f"- **拥挤度提示**：本周候选集中偏向 `{top_macros[0][0]}`（占比 {top_macros[0][1] / total_m * 100:.0f}%），主观配置注意分散宏观暴露。")
+        lines.append(f"- **{macro_label}**：{macro_str}")
+        total_m = sum(display_macro.values())
+        if total_m >= 8 and top_macros[0][1] / total_m > 0.45:
+            lines.append(
+                f"- **拥挤度提示**：宏观桶集中偏向 `{top_macros[0][0]}`"
+                f"（占比 {top_macros[0][1] / total_m * 100:.0f}%，样本数={macro_sample_n}），主观配置注意分散宏观暴露。"
+            )
         lines.append("")
 
     if not require_evr_pass or not_eval_n > 0:
@@ -513,11 +529,16 @@ def run_weekly_screen(
         turnaround_picks.append(r)
         k_ind_counts[ik] += 1
 
-    # Macro bucket crowding check across featured + turnaround
+    # Macro bucket crowding check across full matched universe + featured/turnaround subset
+    universe_macro_counter: Counter[str] = Counter()
+    for r in matched_rows:
+        for b in r.get("macro_buckets") or []:
+            universe_macro_counter[b] += 1
     macro_counter: Counter[str] = Counter()
     for r in featured_new + turnaround_picks:
         for b in r.get("macro_buckets") or []:
             macro_counter[b] += 1
+    macro_sample_size = len(featured_new) + len(turnaround_picks)
 
     # Core watchlist summary
     wl_syms = _load_watchlist(watchlist)
@@ -576,6 +597,8 @@ def run_weekly_screen(
         high_price_cautions=high_price_cautions,
         dropped_out=dropped_out,
         macro_counts=dict(macro_counter),
+        universe_macro_counts=dict(universe_macro_counter),
+        featured_macro_sample_size=macro_sample_size,
         is_baseline=is_baseline,
         warnings=warnings,
     )
@@ -590,6 +613,8 @@ def run_weekly_screen(
             "max_per_industry": ind_cap,
             "summary": screener_res.get("summary") or {},
             "macro_counts": dict(macro_counter),
+            "universe_macro_counts": dict(universe_macro_counter),
+            "macro_counts_sample_size": macro_sample_size,
             "watchlist_summary": watchlist_summary,
             "featured_new": featured_new,
             "turnaround_picks": turnaround_picks,

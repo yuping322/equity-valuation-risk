@@ -471,3 +471,62 @@ class BaseRateTable:
     def as_mapping(self) -> Mapping[str, BaseRateDistribution]:
         """Return a read-only view of registered distributions."""
         return dict(self.distributions)
+
+    def to_dict(self, metadata: Mapping[str, object] | None = None) -> dict[str, object]:
+        """Serialize the BaseRateTable into a reproducible ``evr.base_rates/1.0`` JSON payload."""
+        dists_payload: dict[str, dict[str, object]] = {}
+        for key in sorted(self.distributions):
+            dist = self.distributions[key]
+            dists_payload[key] = {
+                "sector_key": dist.sector_key,
+                "display_name": dist.display_name,
+                "sample_size": dist.sample_size,
+                "cdf_points": [[float(x), float(y)] for x, y in dist.cdf_points],
+                "aliases": list(dist.aliases),
+                "survivorship_adjusted": dist.survivorship_adjusted,
+                "source_note": dist.source_note,
+            }
+        payload: dict[str, object] = {
+            "schema_version": "evr.base_rates/1.0",
+            "default_key": self.default_key,
+            "distributions": dists_payload,
+        }
+        if metadata is not None:
+            payload["metadata"] = dict(metadata)
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> BaseRateTable:
+        """Reconstruct a ``BaseRateTable`` from a serialized ``evr.base_rates/1.0`` dict."""
+        raw_dists = payload.get("distributions")
+        if not isinstance(raw_dists, Mapping) or not raw_dists:
+            raise ValueError("Serialized BaseRateTable must contain a non-empty 'distributions' mapping.")
+        parsed: dict[str, BaseRateDistribution] = {}
+        for key, raw in raw_dists.items():
+            if not isinstance(raw, Mapping):
+                continue
+            pts_raw = raw.get("cdf_points")
+            if not isinstance(pts_raw, Sequence) or isinstance(pts_raw, (str, bytes)):
+                raise ValueError(f"Invalid cdf_points for sector {key!r}")
+            cdf_points = tuple((float(pt[0]), float(pt[1])) for pt in pts_raw)
+            aliases_raw = raw.get("aliases") or ()
+            aliases = (
+                tuple(str(a) for a in aliases_raw)
+                if isinstance(aliases_raw, Sequence) and not isinstance(aliases_raw, (str, bytes))
+                else ()
+            )
+            sample_size_raw = raw.get("sample_size")
+            if not isinstance(sample_size_raw, (int, float)) or isinstance(sample_size_raw, bool):
+                raise ValueError(f"Invalid sample_size for sector {key!r}")
+            dist = BaseRateDistribution(
+                sector_key=str(raw.get("sector_key") or key).strip().lower(),
+                display_name=str(raw.get("display_name") or key),
+                sample_size=int(sample_size_raw),
+                cdf_points=cdf_points,
+                aliases=aliases,
+                survivorship_adjusted=bool(raw.get("survivorship_adjusted", True)),
+                source_note=str(raw.get("source_note") or "Calibrated empirical distribution"),
+            )
+            parsed[dist.sector_key] = dist
+        default_key = str(payload.get("default_key") or "default").strip().lower()
+        return cls(distributions=parsed, default_key=default_key)

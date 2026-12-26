@@ -442,3 +442,114 @@ def write_fpe_restrictions_table(
 
     fallback_csv = out.with_suffix(".csv")
     return _write_rows_csv(rows, fallback_csv)
+
+
+FPE_V2_SCHEMA_VERSION = "trading_restrictions/2.0"
+
+_DEFAULT_FPE_ACCOUNT: dict[str, float] = {
+    "max_gross": 1.0,
+    "max_net": 1.0,
+    "min_cash": 0.0,
+    "max_turnover": 2.0,
+    "max_participation_rate": 0.1,
+    "min_net": 0.0,
+}
+
+
+def _to_tz_iso(raw: str | None, *, default_date_time: str = "T15:00:00+08:00") -> str:
+    """Format a date or timestamp string as a timezone-aware ISO-8601 datetime."""
+    text = str(raw or "").strip()
+    if not text:
+        return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if len(text) == 10 and text[4] == "-" and text[7] == "-":
+        return f"{text}{default_date_time}"
+    norm = text.replace("Z", "+00:00")
+    dt_obj = datetime.fromisoformat(norm)
+    if dt_obj.tzinfo is None:
+        return f"{dt_obj.isoformat()}+08:00"
+    return dt_obj.isoformat()
+
+
+def export_fpe_trading_restrictions_v2(
+    verdicts: list[dict[str, Any] | Any],
+    *,
+    as_of: str | None = None,
+    known_at: str | None = None,
+    account: dict[str, float] | None = None,
+    default_lot_size: float = 100.0,
+) -> dict[str, Any]:
+    """Export FPE-native ``trading_restrictions/2.0`` payload consumable by ``fpe.live.providers.restrictions``."""
+    v1_payload = export_fpe_trading_restrictions(verdicts, as_of=as_of)
+    eff_as_of = _to_tz_iso(v1_payload["as_of"], default_date_time="T15:00:00+08:00")
+    eff_known_at = _to_tz_iso(known_at or v1_payload["generated_at"], default_date_time="T15:00:00+08:00")
+
+    lot_val = _safe_float(default_lot_size)
+    eff_lot = float(lot_val) if (lot_val is not None and lot_val > 0.0) else 100.0
+
+    per_symbol: list[dict[str, Any]] = []
+    for item in v1_payload["restrictions"]:
+        sym = str(item["symbol"] if item["symbol"] != "UNKNOWN" else item["instrument_id"])
+        cap = _safe_float(item.get("max_weight_cap"))
+        no_buy = bool(item.get("is_blacklisted")) or (cap is None) or (cap <= 0.0)
+        per_symbol.append(
+            {
+                "symbol": sym,
+                "no_buy": no_buy,
+                "no_sell": False,
+                "halted": False,
+                "limit_up": False,
+                "limit_down": False,
+                "borrow_available_qty": 0.0,
+                "short_allowed": False,
+                "borrow_rate_annual": 0.0,
+                "lot_size": eff_lot,
+                "min_trade_notional": 0.0,
+            }
+        )
+
+    eff_account = dict(_DEFAULT_FPE_ACCOUNT)
+    if isinstance(account, dict):
+        for key, val in account.items():
+            fval = _safe_float(val)
+            if fval is not None:
+                eff_account[str(key)] = fval
+
+    return {
+        "schema_version": FPE_V2_SCHEMA_VERSION,
+        "as_of": eff_as_of,
+        "known_at": eff_known_at,
+        "per_symbol": per_symbol,
+        "account": eff_account,
+        "extensions": {
+            "source": "equity-valuation-risk",
+            "evr_schema_version": v1_payload["schema_version"],
+            "blacklist": v1_payload["blacklist"],
+            "max_weight_caps": v1_payload["max_weight_caps"],
+            "valuation_haircuts_pct": v1_payload["valuation_haircuts_pct"],
+            "restrictions": v1_payload["restrictions"],
+            "deterministic_hash": v1_payload["deterministic_hash"],
+        },
+    }
+
+
+def write_fpe_restrictions_v2_json(
+    verdicts: list[dict[str, Any] | Any],
+    output_path: Path | str,
+    *,
+    as_of: str | None = None,
+    known_at: str | None = None,
+    account: dict[str, float] | None = None,
+    default_lot_size: float = 100.0,
+) -> Path:
+    """Write the FPE-native ``trading_restrictions/2.0`` contract to a JSON file."""
+    payload = export_fpe_trading_restrictions_v2(
+        verdicts,
+        as_of=as_of,
+        known_at=known_at,
+        account=account,
+        default_lot_size=default_lot_size,
+    )
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(out, payload, sanitize_non_finite=False)
+    return out

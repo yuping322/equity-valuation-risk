@@ -313,3 +313,104 @@ def test_earnings_watcher_caps_recompute_skips_stale_and_handles_trade_cal_error
     assert res_fb["new_events_count"] == 1
     assert any("trade_cal unavailable" in w for w in res_fb["warnings"])
 
+
+def test_earnings_watcher_stage2_evaluates_real_thesis_and_mirrors_case(tmp_path: Path) -> None:
+    from equity_valuation_risk.research.monitoring import (
+        ThesisIndicator,
+        ThesisRecord,
+        load_thesis_ledger,
+        save_thesis_ledger,
+    )
+
+    wl_file = tmp_path / "watch.json"
+    wl_file.write_text(json.dumps({"symbols": ["600519.SH"]}), encoding="utf-8")
+    events_file = tmp_path / "events.json"
+    events_file.write_text(
+        json.dumps(
+            [
+                {
+                    "symbol": "600519.SH",
+                    "name": "贵州茅台",
+                    "report_period": "2025-12-31",
+                    "event_type": "periodic_report",
+                    "ann_date": "2026-04-01",
+                    "headline": "2025年年度报告",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Case with a hard falsifier requiring gross_margin >= 0.90 (actual in ledger is ~0.20 -> FALSIFIED_DOWNGRADE)
+    cases_root = tmp_path / "cases"
+    cdir = cases_root / "600519"
+    save_thesis_ledger(
+        cdir,
+        ThesisRecord(
+            thesis_id="THESIS_600519",
+            instrument_id="CN:600519.SH",
+            claim="超高毛利护城河",
+            owner="analyst",
+            expires_at="2027-12-31",
+            indicators=(
+                ThesisIndicator(
+                    indicator_id="GM_HARD",
+                    metric="gross_margin",
+                    period_basis="FY",
+                    operator=">=",
+                    threshold=0.90,
+                    consecutive_periods_required=2,
+                    is_hard_falsifier=True,
+                ),
+            ),
+        ),
+    )
+
+    # Build a 2-year ledger whose FY gross_margin is 0.40 (< 0.90) in both FY2024 and FY2025
+    led = _sample_ledger("600519.SH")
+    led["periods"] = [
+        {
+            **led["periods"][0],
+            "report_period": "2024-12-31",
+            "published_date": "2025-04-01",
+            "known_at": "2025-04-01",
+            "period_type": "FY",
+            "revenue": 1000.0,
+            "gross_profit": 400.0,
+        },
+        {
+            **led["periods"][0],
+            "report_period": "2025-12-31",
+            "published_date": "2026-04-01",
+            "known_at": "2026-04-01",
+            "period_type": "FY",
+            "revenue": 1100.0,
+            "gross_profit": 440.0,
+        },
+    ]
+    led_dir = tmp_path / "ledgers"
+    led_dir.mkdir()
+    (led_dir / "600519.SH.json").write_text(json.dumps(led, ensure_ascii=False), encoding="utf-8")
+
+    res = run_earnings_watch(
+        stage="both",
+        as_of="2026-04-02",
+        state_dir=tmp_path / "state",
+        out_dir=tmp_path / "out",
+        watchlist_path=wl_file,
+        case_dirs=[cases_root],
+        offline_events_path=events_file,
+        offline_ledgers_dir=led_dir,
+    )
+    assert res["official_summaries_count"] == 1
+    assert res["official_summaries"][0]["thesis_state"] == "FALSIFIED_DOWNGRADE"
+
+    updated = load_thesis_ledger(cdir)
+    assert updated.lifecycle_state.value == "FALSIFIED_DOWNGRADE"
+    assert len(updated.review_history) == 1
+    assert (cdir / "ledger.json").is_file()
+    mirrored_md = (cdir / "integrated" / "one_page_summary.md").read_text(encoding="utf-8")
+    assert "FALSIFIED_DOWNGRADE" in mirrored_md
+
+

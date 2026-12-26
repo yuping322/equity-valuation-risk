@@ -31,16 +31,22 @@ from equity_valuation_risk.deep_research.quarterly_drift import extract_quarterl
 from equity_valuation_risk.earnings.domain.models import EarningsEventSnapshot
 from equity_valuation_risk.earnings.domain.scorer import ExpectationGapScorer
 from equity_valuation_risk.providers.tushare_provider import TushareProvider
+from equity_valuation_risk.research.case_inputs import (
+    evaluate_case_assumptions,
+    load_case_assumptions,
+    load_case_qualitative_facts,
+)
 from equity_valuation_risk.research.event_store import (
     ResearchEventStore,
     check_data_readiness,
 )
 from equity_valuation_risk.research.monitoring import (
-    IndicatorObservation,
+    evaluate_thesis_against_ledger,
     load_thesis_ledger,
-    review_thesis_state,
+    save_thesis_ledger,
 )
 from equity_valuation_risk.research.review import render_one_page_summary_zh
+from equity_valuation_risk.research.snapshot import compute_restatement_diff
 from equity_valuation_risk.common.numerics import atomic_write_json
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
@@ -686,24 +692,66 @@ def _manual_checks_for_event(ev: DisclosedEarningsEvent) -> list[str]:
     return checks[:3]
 
 
-def _check_thesis_hint(symbol: str, case_dirs: Sequence[str | Path]) -> str | None:
+def _locate_case_dir(symbol: str, case_dirs: Sequence[str | Path]) -> Path | None:
+    """Locate a matching research case directory for ``symbol`` across ``case_dirs``."""
+    norm_sym = _norm_symbol(symbol)
     bare = _bare_code(symbol)
+    if not bare:
+        return None
+
+    def _dir_matches(cdir: Path) -> bool:
+        if not cdir.is_dir():
+            return False
+        tl_path = cdir / "integrated" / "thesis_ledger.json"
+        if tl_path.is_file():
+            try:
+                rec = load_thesis_ledger(cdir)
+                rec_iid = str(rec.instrument_id or "").upper()
+                if bare in rec_iid:
+                    return True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        led_path = cdir / "ledger.json"
+        if led_path.is_file():
+            try:
+                raw = json.loads(led_path.read_text(encoding="utf-8"))
+                led_sym = _norm_symbol(str(raw.get("symbol") or raw.get("instrument_id") or ""))
+                if led_sym and (_bare_code(led_sym) == bare or led_sym == norm_sym):
+                    return True
+            except (OSError, ValueError, TypeError):
+                pass
+        return (
+            cdir.name.upper() in {bare, norm_sym}
+            or (len(bare) >= 4 and bare in cdir.name.upper())
+        )
+
     for cd in case_dirs:
         p = Path(cd)
-        if not p.exists():
+        if not p.exists() or not p.is_dir():
             continue
-        for cdir in p.iterdir():
-            if not cdir.is_dir():
-                continue
-            if bare not in cdir.name.upper():
-                continue
-            tl_path = cdir / "integrated" / "thesis_ledger.json"
-            if tl_path.exists():
-                try:
-                    rec = load_thesis_ledger(cdir)
-                    return f"已建投资逻辑档案（`{rec.thesis_id}`）：{rec.claim[:60]}（请在三表就绪后执行 `evr thesis review --case {cdir}`）"
-                except Exception:
-                    return None
+        for direct in (p / bare, p / norm_sym):
+            if direct.is_dir() and _dir_matches(direct):
+                return direct
+        if (p / "integrated" / "thesis_ledger.json").is_file() or (p / "ledger.json").is_file():
+            if _dir_matches(p):
+                return p
+        for child in sorted(p.iterdir()):
+            if child.is_dir() and _dir_matches(child):
+                return child
+    return None
+
+
+def _check_thesis_hint(symbol: str, case_dirs: Sequence[str | Path]) -> str | None:
+    cdir = _locate_case_dir(symbol, case_dirs)
+    if cdir is None:
+        return None
+    tl_path = cdir / "integrated" / "thesis_ledger.json"
+    if tl_path.exists():
+        try:
+            rec = load_thesis_ledger(cdir)
+            return f"已建投资逻辑档案（`{rec.thesis_id}`）：{rec.claim[:60]}（请在三表就绪后执行 `evr thesis review --case {cdir}`）"
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
     return None
 
 
@@ -869,6 +917,8 @@ def run_earnings_watch(
     case_dirs: Sequence[str | Path] = (),
     lookback_days: int = 2,
     tushare_provider: TushareProvider | None = None,
+    ledger_provider: Any | None = None,
+    qdata_snapshot_dir: str | Path | None = None,
     offline_events_path: str | Path | None = None,
     offline_ledgers_dir: str | Path | None = None,
     use_eastmoney_fallback: bool = True,
@@ -998,6 +1048,15 @@ def run_earnings_watch(
             )
             pending_candidates = pending_candidates[:cap]
 
+        eff_ledger_provider = ledger_provider
+        if eff_ledger_provider is None and not offline_ledgers_dir and qdata_snapshot_dir is not None:
+            from equity_valuation_risk.providers.factory import build_ledger_provider
+
+            eff_ledger_provider, _ = build_ledger_provider(
+                "auto",
+                qdata_snapshot_dir=qdata_snapshot_dir,
+            )
+
         official_dir = out_path / "official"
         official_dir.mkdir(parents=True, exist_ok=True)
         for _tier_rank, _pub_ts, row, payload in pending_candidates:
@@ -1013,6 +1072,11 @@ def run_earnings_watch(
                     if cand.exists():
                         ledger_dict = json.loads(cand.read_text(encoding="utf-8"))
                         break
+            elif eff_ledger_provider is not None:
+                try:
+                    ledger_dict = eff_ledger_provider.fetch_ledger(sym, as_of=eff_as_of, lookback_years=5)
+                except Exception as exc:
+                    warnings.append(f"fetch_ledger({sym}) failed: {exc}")
             elif tp is not None and tp.is_available:
                 try:
                     ledger_dict = tp.fetch_ledger(sym, as_of=eff_as_of, lookback_years=5)
@@ -1030,11 +1094,79 @@ def run_earnings_watch(
                 waiting_data.append(f"{sym} ({rp})")
                 continue
 
+            cpath = _locate_case_dir(sym, case_dirs)
+            qualitative_facts: dict[str, Any] | None = None
+            forecast_bundle: dict[str, Any] | None = None
+            valuation_attribution: dict[str, Any] | None = None
+            stress_test_results: list[dict[str, Any]] | None = None
+            forecast_comparisons: list[Any] = []
+            assumptions_version = "v1"
+            thesis_evaluations: list[dict[str, Any]] | None = None
+            thesis_note = ""
+            thesis_state_str: str | None = None
+
+            latest_off_row = store.get_latest_official_snapshot_row(row["instrument_id"])
+            prev_snap = (
+                store.load_snapshot_payload(latest_off_row["snapshot_id"])
+                if latest_off_row
+                else None
+            )
+
+            if cpath is not None:
+                try:
+                    qualitative_facts = load_case_qualitative_facts(cpath)
+                except (OSError, ValueError, TypeError) as exc:
+                    warnings.append(f"load_case_qualitative_facts({sym}) failed: {exc}")
+                try:
+                    assumptions_doc = load_case_assumptions(cpath)
+                    if assumptions_doc is not None and ledger_dict is not None:
+                        ev_res = evaluate_case_assumptions(
+                            assumptions_doc,
+                            ledger_dict,
+                            decision_at=eff_as_of,
+                            previous_snapshot=prev_snap,
+                        )
+                        assumptions_version = str(ev_res["assumptions_version"])
+                        forecast_bundle = ev_res["forecast_bundle"]
+                        valuation_attribution = ev_res["valuation_attribution"]
+                        stress_test_results = ev_res["stress_test_results"]
+                        forecast_comparisons = list(ev_res["forecast_comparisons"])
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    warnings.append(f"evaluate_case_assumptions({sym}) failed: {exc}")
+
+                if ledger_dict is not None and (cpath / "integrated" / "thesis_ledger.json").is_file():
+                    try:
+                        rec = load_thesis_ledger(cpath)
+                        rev = evaluate_thesis_against_ledger(
+                            rec,
+                            ledger_dict,
+                            as_of_date=eff_as_of,
+                        )
+                        thesis_evaluations = list(rev["indicator_results"])
+                        thesis_state_str = str(rev["new_state"])
+                        save_thesis_ledger(cpath, rev["updated_record"])
+                        thesis_note = f"\n> **投资逻辑复核**：状态 `{thesis_state_str}`\n"
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        warnings.append(f"thesis review({sym}) failed: {exc}")
+
+            restatement_diff = (
+                compute_restatement_diff(ledger_dict, prev_snap)
+                if ledger_dict is not None
+                else None
+            )
+
             proc_res = store.process_event(
                 row["event_key"],
                 ledger=ledger_dict,
+                qualitative_facts=qualitative_facts,
                 decision_at=eff_as_of,
                 mode="full",
+                forecast_bundle=forecast_bundle,
+                valuation_attribution=valuation_attribution,
+                stress_test_results=stress_test_results,
+                thesis_evaluations=thesis_evaluations,
+                restatement_diff=restatement_diff,
+                assumptions_version=assumptions_version,
             )
             if proc_res.status == "official_done" and proc_res.snapshot_id and ledger_dict is not None:
                 snap_payload = store.load_snapshot_payload(proc_res.snapshot_id)
@@ -1053,38 +1185,38 @@ def run_earnings_watch(
                         drift_note = "\n> ⚠️ **单季漂移预警**：检测到显著单季减速或利润率恶化。\n"
                 except Exception:
                     pass
-                thesis_note = ""
-                for cd in case_dirs:
-                    cpath = Path(cd) / _bare_code(sym)
-                    if (cpath / "integrated" / "thesis_ledger.json").exists():
-                        try:
-                            rec = load_thesis_ledger(cpath)
-                            obs_by_id: dict[str, list[IndicatorObservation]] = {}
-                            rev = review_thesis_state(rec, obs_by_id, as_of_date=eff_as_of)
-                            thesis_note = f"\n> **投资逻辑复核**：状态 `{rev['new_state']}`\n"
-                        except Exception:
-                            pass
-                        break
                 summary_md = (
-                    render_one_page_summary_zh(snap_payload)
+                    render_one_page_summary_zh(
+                        snap_payload,
+                        forecast_comparisons=forecast_comparisons,
+                    )
                     if snap_payload
                     else f"# {sym} {rp}\n"
                 ) + drift_note + thesis_note
                 sum_file = official_dir / f"{_bare_code(sym)}_{rp}_summary.md"
                 sum_file.write_text(summary_md, encoding="utf-8")
+                if cpath is not None:
+                    try:
+                        atomic_write_json(cpath / "ledger.json", ledger_dict)
+                        case_int = cpath / "integrated"
+                        case_int.mkdir(parents=True, exist_ok=True)
+                        (case_int / "one_page_summary.md").write_text(summary_md, encoding="utf-8")
+                    except OSError as exc:
+                        warnings.append(f"mirror case update({sym}) failed: {exc}")
                 gate_action = str(
                     (((snap_payload or {}).get("verdict") or {}).get("augmented_gate") or {}).get("action") or "N/A"
                 )
-                official_summaries.append(
-                    {
-                        "symbol": sym,
-                        "report_period": rp,
-                        "snapshot_id": proc_res.snapshot_id,
-                        "gate_action": gate_action,
-                        "fqe_grade": fqe_grade,
-                        "summary_path": str(sum_file),
-                    }
-                )
+                entry: dict[str, Any] = {
+                    "symbol": sym,
+                    "report_period": rp,
+                    "snapshot_id": proc_res.snapshot_id,
+                    "gate_action": gate_action,
+                    "fqe_grade": fqe_grade,
+                    "summary_path": str(sum_file),
+                }
+                if thesis_state_str is not None:
+                    entry["thesis_state"] = thesis_state_str
+                official_summaries.append(entry)
 
     md_text = render_earnings_flash_markdown(
         as_of=eff_as_of,

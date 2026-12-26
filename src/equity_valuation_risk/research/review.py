@@ -5,8 +5,10 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+from equity_valuation_risk.common.numerics import safe_int
 from equity_valuation_risk.core.ledger import is_pit_available
 from equity_valuation_risk.research.monitoring import (
     ObservationOutcome,
@@ -192,6 +194,24 @@ def render_one_page_summary_zh(
         lines.append(
             f"- **每股 EPV 变化**：{_fmt_val(epv_d.get('previous'))} → {_fmt_val(epv_d.get('current'))}；安全边际变动 {_fmt_val(mos_d.get('delta'), pct=True)}"
         )
+    restatement = changes.get("restatement_diff")
+    if isinstance(restatement, dict) and restatement.get("affected_periods"):
+        affected_bits: list[str] = []
+        for ap in restatement["affected_periods"][:4]:
+            if isinstance(ap, dict):
+                affected_bits.append(
+                    f"{ap.get('report_period', '')}"
+                    f"（净利差额 {_fmt_val(ap.get('net_profit_diff'))} / 权益差额 {_fmt_val(ap.get('equity_diff'))}）"
+                )
+        impact_suffix = ""
+        if restatement.get("clean_nopat_delta") is not None or restatement.get("clean_epv_delta") is not None:
+            impact_suffix = (
+                f"；NOPAT 变动 {_fmt_val(restatement.get('clean_nopat_delta'))}"
+                f" / EPV 变动 {_fmt_val(restatement.get('clean_epv_delta'))}"
+            )
+        lines.append(
+            f"- **财报更正/重述影响**：{'、'.join(affected_bits)}{impact_suffix}"
+        )
 
     lines.extend(["", "## 2. 盈利是否可靠"])
     q_mod = modules.get("quality_and_capital_allocation", {}).get("metrics", {})
@@ -290,8 +310,258 @@ def render_one_page_summary_zh(
     return "\n".join(lines) + "\n"
 
 
+def _discover_case_dirs(cases_dirs: Sequence[str | Path]) -> list[Path]:
+    found: list[Path] = []
+    seen: set[Path] = set()
+
+    def _is_case(p: Path) -> bool:
+        return (
+            p.is_dir()
+            and (
+                (p / "ledger.json").is_file()
+                or (p / "integrated" / "thesis_ledger.json").is_file()
+                or (p / "archive" / "index.sqlite").is_file()
+                or (p / "raw" / "evr" / "dossier.json").is_file()
+            )
+        )
+
+    for raw in cases_dirs:
+        p = Path(raw)
+        if not p.exists() or not p.is_dir():
+            continue
+        if _is_case(p):
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                found.append(p)
+            continue
+        for child in sorted(p.iterdir()):
+            if _is_case(child):
+                rp = child.resolve()
+                if rp not in seen:
+                    seen.add(rp)
+                    found.append(child)
+    return found
+
+
+def collect_review_checklist(
+    cases_dirs: Sequence[str | Path],
+    *,
+    state_dir: str | Path | None = None,
+    as_of: str | None = None,
+    error_alert_threshold_pct: float = 0.15,
+    persist_thesis: bool = False,
+) -> dict[str, Any]:
+    """Scan research cases and aggregate expired theses, deviations, forecast errors, and open reads."""
+    import datetime as dt
+    import json
+
+    from equity_valuation_risk.research.case_inputs import (
+        build_locked_forecast_comparisons,
+        load_case_assumptions,
+    )
+    from equity_valuation_risk.research.event_store import ResearchEventStore
+    from equity_valuation_risk.research.monitoring import (
+        evaluate_thesis_against_ledger,
+        load_thesis_ledger,
+        save_thesis_ledger,
+    )
+
+    eff_as_of = (as_of or dt.date.today().isoformat())[:10]
+    case_paths = _discover_case_dirs(cases_dirs)
+
+    theses: list[ThesisRecord] = []
+    evaluations: list[ThesisEvaluationResult] = []
+    open_investigations: list[dict[str, Any]] = []
+    forecast_comparisons: list[LockedForecastComparison] = []
+    cases_scanned: list[str] = []
+
+    shared_store: ResearchEventStore | None = (
+        ResearchEventStore(state_dir) if state_dir is not None else None
+    )
+
+    for cdir in case_paths:
+        cases_scanned.append(str(cdir))
+        ledger_dict: dict[str, Any] | None = None
+        led_path = cdir / "ledger.json"
+        if led_path.is_file():
+            try:
+                raw_led = json.loads(led_path.read_text(encoding="utf-8"))
+                if isinstance(raw_led, dict):
+                    ledger_dict = raw_led
+            except (OSError, ValueError, TypeError):
+                ledger_dict = None
+
+        inst_id = (
+            str(ledger_dict.get("instrument_id") or "")
+            if isinstance(ledger_dict, dict)
+            else ""
+        )
+        symbol_label = (
+            str(ledger_dict.get("symbol") or cdir.name)
+            if isinstance(ledger_dict, dict)
+            else cdir.name
+        )
+
+        # 1. Thesis ledger + optional evaluation against PIT ledger
+        tl_path = cdir / "integrated" / "thesis_ledger.json"
+        if tl_path.is_file():
+            try:
+                rec = load_thesis_ledger(cdir)
+                theses.append(rec)
+                if ledger_dict is not None:
+                    rev = evaluate_thesis_against_ledger(
+                        rec,
+                        ledger_dict,
+                        as_of_date=eff_as_of,
+                    )
+                    for rdict in rev.get("indicator_results") or ():
+                        if isinstance(rdict, dict):
+                            evaluations.append(
+                                ThesisEvaluationResult(
+                                    indicator_id=f"{symbol_label}:{rdict.get('indicator_id', '')}",
+                                    outcome=ObservationOutcome(str(rdict.get("outcome", "insufficient_evidence"))),
+                                    consecutive_deviations=safe_int(rdict.get("consecutive_deviations"), 0),
+                                    evaluated_periods=tuple(str(x) for x in (rdict.get("evaluated_periods") or ())),
+                                    ignored_mismatched_periods=tuple(
+                                        str(x) for x in (rdict.get("ignored_mismatched_periods") or ())
+                                    ),
+                                    human_status=str(rdict.get("human_status", "pending_review")),
+                                    notes=str(rdict.get("notes", "")),
+                                )
+                            )
+                    if persist_thesis and "updated_record" in rev:
+                        save_thesis_ledger(cdir, rev["updated_record"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+        # 2. Locked forecast comparisons from assumptions.json
+        if ledger_dict is not None:
+            try:
+                assump = load_case_assumptions(cdir)
+                if isinstance(assump, dict) and assump.get("locked_forecasts"):
+                    forecast_comparisons.extend(
+                        build_locked_forecast_comparisons(
+                            assump["locked_forecasts"],
+                            ledger_dict,
+                            decision_at=eff_as_of,
+                        )
+                    )
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+        # 3. Open investigations from latest official snapshot or dossier.json
+        invs_found = False
+        store_to_use = shared_store
+        if store_to_use is None and (cdir / "archive" / "index.sqlite").is_file():
+            store_to_use = ResearchEventStore(cdir / "archive")
+        if store_to_use is not None and inst_id:
+            try:
+                row = store_to_use.get_latest_official_snapshot_row(inst_id)
+                if row is not None:
+                    snap_payload = store_to_use.load_snapshot_payload(row["snapshot_id"])
+                    if isinstance(snap_payload, dict) and snap_payload.get("investigations"):
+                        for inv in snap_payload["investigations"]:
+                            if isinstance(inv, dict):
+                                enriched = dict(inv)
+                                enriched.setdefault("symbol", symbol_label)
+                                open_investigations.append(enriched)
+                        invs_found = True
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        if not invs_found:
+            dossier_path = cdir / "raw" / "evr" / "dossier.json"
+            if dossier_path.is_file():
+                try:
+                    raw_dos = json.loads(dossier_path.read_text(encoding="utf-8"))
+                    for trig in raw_dos.get("quantitative_triggers") or ():
+                        if isinstance(trig, dict):
+                            open_investigations.append(
+                                {
+                                    "symbol": symbol_label,
+                                    "id": str(trig.get("trigger_code") or ""),
+                                    "title": f"{trig.get('trigger_code', '')}: {trig.get('summary', '')}",
+                                    "priority": str(trig.get("severity") or "MEDIUM").upper(),
+                                    "status": "open",
+                                }
+                            )
+                except (OSError, ValueError, TypeError):
+                    pass
+
+    checklist = generate_review_checklist(
+        as_of=eff_as_of,
+        theses=theses,
+        evaluations=evaluations,
+        open_investigations=open_investigations,
+        forecast_comparisons=forecast_comparisons,
+        error_alert_threshold_pct=error_alert_threshold_pct,
+    )
+    checklist["cases_scanned"] = cases_scanned
+    return checklist
+
+
+def render_review_checklist_markdown(checklist: dict[str, Any]) -> str:
+    """Render a cross-case Chinese Markdown review checklist."""
+    lines: list[str] = [
+        f"# 定期复核清单（{checklist.get('as_of', 'N/A')}）",
+        "",
+        f"- **扫描档案数**：{len(checklist.get('cases_scanned') or [])} ｜ **待处理事项合计**：{checklist.get('total_action_items', 0)}",
+        "",
+    ]
+
+    expired = checklist.get("expired_theses") or []
+    lines.append(f"## 1. 到期投资逻辑（{len(expired)}）")
+    if expired:
+        for item in expired:
+            lines.append(
+                f"- **{item.get('instrument_id', '')}** `{item.get('thesis_id', '')}`"
+                f"（到期 {item.get('expires_at', '')}，责任人 {item.get('owner', '')}）：{item.get('claim', '')}"
+            )
+    else:
+        lines.append("- 无")
+
+    flagged = checklist.get("flagged_indicators") or []
+    lines.extend(["", f"## 2. 偏离与强制复核指标（{len(flagged)}）"])
+    if flagged:
+        for ev in flagged:
+            lines.append(
+                f"- **`{ev.get('indicator_id', '')}`** [{ev.get('outcome', '')}]："
+                f"连续偏离 {ev.get('consecutive_deviations', 0)} 期 — {ev.get('notes', '')}"
+            )
+    else:
+        lines.append("- 无")
+
+    errors = checklist.get("large_forecast_errors") or []
+    lines.extend(["", f"## 3. 超阈值预测偏差（{len(errors)}）"])
+    if errors:
+        for fc in errors:
+            lines.append(
+                f"- **{fc.get('report_period', '')} {fc.get('metric', '')}**："
+                f"预告前 {_fmt_val(fc.get('pre_guidance_forecast'))} / "
+                f"正式前 {_fmt_val(fc.get('pre_official_forecast'))} / "
+                f"实际 {_fmt_val(fc.get('actual_value'))}（偏差 {_fmt_val(fc.get('relative_error_pct'), pct=True)}）"
+            )
+    else:
+        lines.append("- 无")
+
+    pending = checklist.get("pending_investigations") or []
+    lines.extend(["", f"## 4. 未关闭高优先级待核查原文（{len(pending)}）"])
+    if pending:
+        for inv in pending:
+            sym_prefix = f"**{inv['symbol']}** " if inv.get("symbol") else ""
+            lines.append(
+                f"- {sym_prefix}[{inv.get('priority', 'MEDIUM')}] {inv.get('title') or inv.get('question', '待核查事项')}"
+            )
+    else:
+        lines.append("- 无")
+
+    return "\n".join(lines) + "\n"
+
+
 __all__ = [
     "LockedForecastComparison",
+    "collect_review_checklist",
     "generate_review_checklist",
     "render_one_page_summary_zh",
+    "render_review_checklist_markdown",
 ]

@@ -20,6 +20,7 @@ from .protocol import (
     normalize_audit_opinion,
     normalize_cn_symbol,
 )
+from .factory import build_ledger_provider, resolve_qdata_snapshot_dir
 from .tushare_provider import TUSHARE_API_URL, TushareAPIError, TushareProvider
 
 __all__ = [
@@ -37,6 +38,7 @@ __all__ = [
     "TTLCache",
     "TushareAPIError",
     "TushareProvider",
+    "build_ledger_provider",
     "compute_restatement_diff",
     "format_report_period",
     "infer_archetype",
@@ -44,4 +46,5 @@ __all__ = [
     "normalize_audit_opinion",
     "normalize_cn_symbol",
     "pit_filter_records",
+    "resolve_qdata_snapshot_dir",
 ]

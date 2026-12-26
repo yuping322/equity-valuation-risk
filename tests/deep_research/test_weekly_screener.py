@@ -321,8 +321,10 @@ def test_intraday_fallback_only_for_default_date(tmp_path):
         rows = [[prior.strftime("%Y%m%d")], [today.strftime("%Y%m%d")]] if payload["api_name"] == "trade_cal" else []
         return {"code": 0, "data": {"fields": ["cal_date"], "items": rows}}
 
+    from equity_valuation_risk.providers.market_snapshot import _SNAPSHOT_CACHE_VERSION
+
     tp = TushareProvider(token="dummy", post_json_fn=post)
-    cached = {"meta": {"cache_version": 3, "evaluate_evr_gates": True, "forensics_preset": "standard", "as_of": prior.isoformat()}, "candidates": [{"ticker": "600519.SH", "name": "test"}]}
+    cached = {"meta": {"cache_version": _SNAPSHOT_CACHE_VERSION, "evaluate_evr_gates": True, "forensics_preset": "standard", "as_of": prior.isoformat()}, "candidates": [{"ticker": "600519.SH", "name": "test"}]}
     (tmp_path / f"ashare_candidates_{prior.isoformat()}.json").write_text(json.dumps(cached))
     cands, meta = build_ashare_market_snapshot(tushare_provider=tp, cache_dir=tmp_path)
     assert len(cands) == 1 and meta["as_of"] == prior.isoformat()

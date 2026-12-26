@@ -38,6 +38,7 @@ jobs:
           evr screen --help
           evr watch --help
           evr thesis --help
+          evr review --help
           evr research --help
           evr valuation --help
           evr risk --help
@@ -262,5 +263,101 @@ jobs:
               )
               assert json.loads(th_rev.stdout)["thesis_id"] == "THESIS_600519"
 
-          print("All 9 offline CLI smoke tests passed.")
+              # 10. Thesis decide & cross-case review offline smoke
+              th_dec = subprocess.run(
+                  [
+                      "evr", "thesis", "decide",
+                      "--case", str(th_case),
+                      "--action", "maintain",
+                      "--rationale", "Smoke check decision",
+                      "--as-of", "2026-08-29",
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              assert json.loads(th_dec.stdout)["decision_count"] == 1
+              rev_res = subprocess.run(
+                  ["evr", "review", "--case", str(th_case), "--as-of", "2026-08-29", "--json"],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              assert len(json.loads(rev_res.stdout)["cases_scanned"]) == 1
+
+              # 11. Lightweight price refresh offline smoke
+              (th_case / "ledger.json").write_text(
+                  json.dumps(
+                      {
+                          "instrument_id": "CN:600519.SH",
+                          "symbol": "600519.SH",
+                          "name": "贵州茅台",
+                          "market": "CN",
+                          "as_of": "2026-08-29",
+                          "archetype": "INDUSTRIAL",
+                          "periods": [
+                              {
+                                  "report_period": "2025-12-31",
+                                  "published_date": "2026-04-01",
+                                  "known_at": "2026-04-01",
+                                  "period_type": "FY",
+                                  "revenue": 1000.0,
+                                  "operating_profit": 200.0,
+                                  "net_profit_parent": 150.0,
+                                  "ocf": 180.0,
+                                  "capex": 40.0,
+                                  "monetary_funds": 300.0,
+                                  "cash_and_equivalents_end": 300.0,
+                                  "total_assets": 1200.0,
+                                  "total_liabilities": 200.0,
+                                  "parent_equity": 1000.0,
+                              }
+                          ],
+                          "market_data": {
+                              "as_of": "2026-08-29",
+                              "price": 10.0,
+                              "shares_outstanding": 100.0,
+                              "market_cap": 1000.0,
+                              "risk_free_rate_10y": 0.025,
+                          },
+                      }
+                  ),
+                  encoding="utf-8",
+              )
+              px_file = root / "prices.json"
+              px_file.write_text(json.dumps({"600519.SH": 12.0}), encoding="utf-8")
+              pr_res = subprocess.run(
+                  [
+                      "evr", "research", "refresh-prices",
+                      "--case", str(th_case),
+                      "--prices-json", str(px_file),
+                      "--as-of", "2026-08-30",
+                      "--json",
+                  ],
+                  check=True,
+                  capture_output=True,
+                  text=True,
+              )
+              assert json.loads(pr_res.stdout)["refreshed_count"] == 1
+
+              # 12. FPE v2 trading_restrictions/2.0 export offline smoke
+              v_in = root / "v_in.json"
+              v_in.write_text(
+                  json.dumps([{"symbol": "600519.SH", "instrument_id": "CN:600519.SH", "gate_action": "PASS"}]),
+                  encoding="utf-8",
+              )
+              v_out = root / "restrictions_v2.json"
+              subprocess.run(
+                  [
+                      "evr", "export-fpe",
+                      "--input", str(v_in),
+                      "--out", str(v_out),
+                      "--format", "fpe_v2",
+                      "--as-of", "2026-08-30",
+                  ],
+                  check=True,
+              )
+              assert json.loads(v_out.read_text(encoding="utf-8"))["schema_version"] == "trading_restrictions/2.0"
+
+          print("All 12 offline CLI smoke tests passed.")
           PY

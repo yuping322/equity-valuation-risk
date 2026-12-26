@@ -339,3 +339,69 @@ class TestFpeRestrictionsExporter:
         with out.open("r", encoding="utf-8", newline="") as f:
             rows = list(csv.DictReader(f))
         assert len(rows) == 2
+
+    def test_export_fpe_trading_restrictions_v2_contract_and_cli(self, tmp_path: Path) -> None:
+        import subprocess
+        import sys
+        from datetime import datetime
+
+        from equity_valuation_risk.exporters.fpe_restrictions import (
+            FPE_V2_SCHEMA_VERSION,
+            export_fpe_trading_restrictions_v2,
+            write_fpe_restrictions_v2_json,
+        )
+
+        verdicts = [
+            _sample_verdict_pass(),
+            _sample_verdict_veto(),
+            {"symbol": "000001.SZ", "instrument_id": "CN_A:000001.SZ"},  # missing gate -> fail-closed
+        ]
+        payload = export_fpe_trading_restrictions_v2(
+            verdicts,
+            as_of="2026-12-14",
+            known_at="2026-12-14T16:00:00+08:00",
+        )
+        json.dumps(payload, allow_nan=False)
+        assert payload["schema_version"] == FPE_V2_SCHEMA_VERSION == "trading_restrictions/2.0"
+        assert datetime.fromisoformat(payload["as_of"].replace("Z", "+00:00")).tzinfo is not None
+        assert datetime.fromisoformat(payload["known_at"].replace("Z", "+00:00")).tzinfo is not None
+
+        by_sym = {row["symbol"]: row for row in payload["per_symbol"]}
+        assert by_sym["000999.SZ"]["no_buy"] is True
+        assert by_sym["000999.SZ"]["no_sell"] is False
+        assert by_sym["000001.SZ"]["no_buy"] is True  # fail-closed NOT_EVALUATED
+        assert by_sym["600519.SH"]["no_buy"] is False
+        assert payload["extensions"]["evr_schema_version"] == "fpe_trading_restrictions/1.0"
+        assert len(payload["extensions"]["deterministic_hash"]) == 64
+
+        out_path = tmp_path / "restrictions_v2.json"
+        write_fpe_restrictions_v2_json(verdicts, out_path, as_of="2026-12-14")
+        loaded = json.loads(out_path.read_text(encoding="utf-8"))
+        assert loaded["schema_version"] == "trading_restrictions/2.0"
+
+        in_path = tmp_path / "verdicts.json"
+        in_path.write_text(json.dumps(verdicts, ensure_ascii=False), encoding="utf-8")
+        cli_out = tmp_path / "cli_v2.json"
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "equity_valuation_risk.cli",
+                "export-fpe",
+                "--input",
+                str(in_path),
+                "--out",
+                str(cli_out),
+                "--format",
+                "fpe_v2",
+                "--as-of",
+                "2026-12-14",
+                "--known-at",
+                "2026-12-14T16:30:00+08:00",
+            ],
+            check=True,
+        )
+        cli_loaded = json.loads(cli_out.read_text(encoding="utf-8"))
+        assert cli_loaded["schema_version"] == "trading_restrictions/2.0"
+        assert cli_loaded["known_at"] == "2026-12-14T16:30:00+08:00"
+

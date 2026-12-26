@@ -16,11 +16,12 @@ import json
 import math
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from equity_valuation_risk.common.numerics import finite_float
 from equity_valuation_risk.core.capital_allocation import (
     AnnualCapitalFlowPoint,
     CommitmentObservation,
@@ -235,6 +236,69 @@ def _compute_snapshot_changes(
     }
 
 
+def compute_restatement_diff(
+    current_ledger: Mapping[str, Any],
+    previous_snapshot: Mapping[str, Any] | None = None,
+    *,
+    current_verdict: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build structured restatement impact summary when a ledger reports restated periods."""
+    affected_periods: list[dict[str, Any]] = []
+    for period in current_ledger.get("periods") or ():
+        if not isinstance(period, Mapping):
+            continue
+        np_diff = finite_float(period.get("restatement_net_profit_diff"), 0.0) or 0.0
+        eq_diff = finite_float(period.get("restatement_equity_diff"), 0.0) or 0.0
+        is_restated = bool(period.get("is_restatement", False))
+        if abs(np_diff) > 1e-9 or abs(eq_diff) > 1e-9 or is_restated:
+            affected_periods.append(
+                {
+                    "report_period": str(period.get("report_period") or ""),
+                    "net_profit_diff": np_diff,
+                    "equity_diff": eq_diff,
+                    "reason": str(period.get("restatement_reason") or "restated_period"),
+                }
+            )
+    if not affected_periods:
+        return None
+
+    raw_prev_verdict = (
+        previous_snapshot.get("verdict")
+        if isinstance(previous_snapshot, Mapping)
+        else None
+    )
+    prev_verdict: Mapping[str, Any] = (
+        raw_prev_verdict if isinstance(raw_prev_verdict, Mapping) else {}
+    )
+    raw_prev_norm = prev_verdict.get("normalized")
+    prev_norm: Mapping[str, Any] = raw_prev_norm if isinstance(raw_prev_norm, Mapping) else {}
+    raw_prev_exp = prev_verdict.get("expectations")
+    prev_exp: Mapping[str, Any] = raw_prev_exp if isinstance(raw_prev_exp, Mapping) else {}
+
+    curr_verdict_map: Mapping[str, Any] = (
+        current_verdict if isinstance(current_verdict, Mapping) else {}
+    )
+    raw_curr_norm = curr_verdict_map.get("normalized")
+    curr_norm: Mapping[str, Any] = raw_curr_norm if isinstance(raw_curr_norm, Mapping) else {}
+    raw_curr_exp = curr_verdict_map.get("expectations")
+    curr_exp: Mapping[str, Any] = raw_curr_exp if isinstance(raw_curr_exp, Mapping) else {}
+
+    p_nopat = finite_float(prev_norm.get("clean_nopat"))
+    c_nopat = finite_float(curr_norm.get("clean_nopat"))
+    p_epv = finite_float(prev_exp.get("clean_epv_per_share"))
+    c_epv = finite_float(curr_exp.get("clean_epv_per_share"))
+
+    return {
+        "affected_periods": affected_periods,
+        "prior_clean_nopat": p_nopat,
+        "current_clean_nopat": c_nopat,
+        "clean_nopat_delta": (c_nopat - p_nopat) if (c_nopat is not None and p_nopat is not None) else None,
+        "prior_clean_epv_per_share": p_epv,
+        "current_clean_epv_per_share": c_epv,
+        "clean_epv_delta": (c_epv - p_epv) if (c_epv is not None and p_epv is not None) else None,
+    }
+
+
 def _build_module_results(
     verdict_dict: dict[str, Any],
     model_version: str,
@@ -347,15 +411,19 @@ def build_research_snapshot(
     valuation_attribution: dict[str, Any] | None = None,
     stress_test_results: Sequence[dict[str, Any]] | None = None,
     thesis_evaluations: Sequence[dict[str, Any]] | None = None,
+    restatement_diff: dict[str, Any] | None = None,
 ) -> ResearchSnapshot:
     """Build a complete, deterministic ``ResearchSnapshot`` wrapping ``evaluate_ledger``."""
     prev_verdict: dict[str, Any] | None = None
+    prev_snapshot_map: Mapping[str, Any] | None = None
     prev_id = request.previous_snapshot_id
     if isinstance(previous_snapshot, ResearchSnapshot):
         prev_verdict = previous_snapshot.verdict
+        prev_snapshot_map = previous_snapshot.to_research_dict()
         prev_id = prev_id or previous_snapshot.snapshot_id
     elif isinstance(previous_snapshot, dict):
         prev_verdict = previous_snapshot.get("verdict")
+        prev_snapshot_map = previous_snapshot
         prev_id = prev_id or previous_snapshot.get("snapshot_id")
 
     eff_fixed_wacc = request.fixed_wacc
@@ -367,6 +435,7 @@ def build_research_snapshot(
     canonical_ledger = (
         ledger if isinstance(ledger, CanonicalFinancialLedger) else CanonicalFinancialLedger.from_dict(ledger)
     )
+    raw_ledger_dict = ledger if isinstance(ledger, Mapping) else canonical_ledger.to_dict()
     verdict = evaluate_ledger(
         canonical_ledger,
         qualitative_facts=qualitative_facts,
@@ -452,6 +521,17 @@ def build_research_snapshot(
         warnings.append("Preliminary snapshot: does not overwrite latest official research baseline.")
 
     changes = _compute_snapshot_changes(verdict_dict, prev_verdict)
+    eff_restatement = (
+        restatement_diff
+        if restatement_diff is not None
+        else compute_restatement_diff(
+            raw_ledger_dict,
+            prev_snapshot_map,
+            current_verdict=verdict_dict,
+        )
+    )
+    if eff_restatement is not None:
+        changes["restatement_diff"] = eff_restatement
     snapshot_id = f"{_safe_path_token(request.instrument_id)}_{request.decision_at[:10]}_{run_key[:12]}"
 
     base_md = render_verdict_markdown(verdict_dict)
@@ -562,6 +642,7 @@ __all__ = [
     "ResearchSnapshot",
     "build_research_snapshot",
     "compute_input_digest",
+    "compute_restatement_diff",
     "compute_run_key",
     "write_snapshot_atomic",
 ]

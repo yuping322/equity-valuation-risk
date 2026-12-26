@@ -168,13 +168,25 @@ def classify_price_position(c: SevenTrackCandidateInput) -> tuple[str, str]:
     pe_pct = _finite(c.pe_pct_5y)
     pb_pct = _finite(c.pb_pct_5y)
 
+    pb_erosion_conflict = (
+        pos_52 is not None
+        and pos_52 <= 0.25
+        and pb_pct is not None
+        and pb_pct >= 0.80
+        and (pe_pct is None or pe_pct < 0.80)
+    )
     high_reasons: list[str] = []
     if pos_52 is not None and pos_52 >= 0.85:
         high_reasons.append(f"52周价格分位{pos_52 * 100:.0f}%")
     if pe_pct is not None and pe_pct >= 0.80:
         high_reasons.append(f"5Y PE分位{pe_pct * 100:.0f}%")
     if pb_pct is not None and pb_pct >= 0.80:
-        high_reasons.append(f"5Y PB分位{pb_pct * 100:.0f}%")
+        if pb_erosion_conflict and pos_52 is not None:
+            high_reasons.append(
+                f"5Y PB分位{pb_pct * 100:.0f}%（⚠️ 52周低位{pos_52 * 100:.0f}%，警惕亏损侵蚀净资产导致的假高PB）"
+            )
+        else:
+            high_reasons.append(f"5Y PB分位{pb_pct * 100:.0f}%")
     if high_reasons:
         return "高位警惕", "，".join(high_reasons)
 

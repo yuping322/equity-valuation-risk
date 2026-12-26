@@ -15,7 +15,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -381,6 +381,14 @@ class ResearchEventStore:
         qualitative_facts: dict[str, Any] | None = None,
         mode: str = "full",
         max_retries: int = 3,
+        forecast_bundle: dict[str, Any] | None = None,
+        valuation_attribution: dict[str, Any] | None = None,
+        stress_test_results: Sequence[dict[str, Any]] | None = None,
+        thesis_evaluations: Sequence[dict[str, Any]] | None = None,
+        investigations: list[dict[str, Any]] | None = None,
+        restatement_diff: dict[str, Any] | None = None,
+        assumptions_version: str = "v1",
+        fixed_wacc: float | None = None,
     ) -> ProcessEventResult:
         """Process one event through preliminary / readiness / official / backfill / retry states."""
         with self._connect() as conn:
@@ -426,7 +434,9 @@ class ResearchEventStore:
                 instrument_id=instrument_id,
                 decision_at=decision_at,
                 mode="preliminary",
+                assumptions_version=assumptions_version,
                 previous_snapshot_id=baseline_id,
+                fixed_wacc=fixed_wacc,
             )
             snap = build_research_snapshot(
                 req,
@@ -435,6 +445,12 @@ class ResearchEventStore:
                 previous_snapshot=prev_payload,
                 event_key=event_key,
                 status="preliminary",
+                investigations=investigations,
+                forecast_bundle=forecast_bundle,
+                valuation_attribution=valuation_attribution,
+                stress_test_results=stress_test_results,
+                thesis_evaluations=thesis_evaluations,
+                restatement_diff=restatement_diff,
             )
             self.register_snapshot(snap, report_period=report_period, promote_official=False, event_key=event_key)
             with self._connect() as conn:
@@ -489,7 +505,9 @@ class ResearchEventStore:
                 instrument_id=instrument_id,
                 decision_at=decision_at,
                 mode=mode,
+                assumptions_version=assumptions_version,
                 previous_snapshot_id=baseline_id,
+                fixed_wacc=fixed_wacc,
             )
             snap = build_research_snapshot(
                 req,
@@ -498,6 +516,12 @@ class ResearchEventStore:
                 previous_snapshot=prev_payload,
                 event_key=event_key,
                 status=snap_status,
+                investigations=investigations,
+                forecast_bundle=forecast_bundle,
+                valuation_attribution=valuation_attribution,
+                stress_test_results=stress_test_results,
+                thesis_evaluations=thesis_evaluations,
+                restatement_diff=restatement_diff,
             )
             _, notif_created = self.register_snapshot(
                 snap,

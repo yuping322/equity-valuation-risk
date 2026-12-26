@@ -516,6 +516,21 @@ class TushareProvider:
             lt_debt = _extract_opt(bs, ("lt_borr",), field_name="long_term_debt", missing_fields=missing_fields)
             bonds = _extract_opt(bs, ("bond_payable",), field_name="bonds_payable", missing_fields=missing_fields)
             leases = _extract_opt(bs, ("lease_liab",), field_name="lease_liabilities", missing_fields=missing_fields)
+            perpetual_bonds = _extract_opt(
+                bs,
+                ("oth_eqt_tools_p_shr", "oth_eqt_tools"),
+                field_name="perpetual_bonds",
+                missing_fields=missing_fields,
+            )
+            restricted_cash_gap: float | None = None
+            restricted_cash_ratio: float | None = None
+            if (
+                "monetary_funds" not in missing_fields
+                and "cash_and_equivalents_end" not in missing_fields
+                and monetary_funds > 0
+            ):
+                restricted_cash_gap = round(max(0.0, monetary_funds - cash_end), 2)
+                restricted_cash_ratio = round(restricted_cash_gap / monetary_funds, 6)
             ar = _extract_opt(bs, ("accounts_receiv",), field_name="accounts_receivable", missing_fields=missing_fields)
             contract_assets = _extract_opt(bs, ("contract_assets",), field_name="contract_assets", missing_fields=missing_fields)
             other_rec = _extract_opt(bs, ("oth_receiv",), field_name="other_receivables", missing_fields=missing_fields)
@@ -619,7 +634,9 @@ class TushareProvider:
                     "long_term_debt": lt_debt,
                     "bonds_payable": bonds,
                     "lease_liabilities": leases,
-                    "perpetual_bonds": 0.0,
+                    "perpetual_bonds": perpetual_bonds,
+                    "restricted_cash_gap": restricted_cash_gap,
+                    "restricted_cash_ratio": restricted_cash_ratio,
                     "accounts_receivable": ar,
                     "contract_assets": contract_assets,
                     "other_receivables": other_rec,
@@ -937,6 +954,7 @@ class TushareProvider:
             "is_st": _is_st_name(name),
             "inquiry_letters": [],
             "regulatory_measures": [],
+            "inquiry_data_verified": False,
         }
 
         return {
@@ -946,6 +964,7 @@ class TushareProvider:
             "name": name,
             "market": "CN",
             "as_of": cutoff,
+            "industry": industry,
             "archetype": archetype,
             "provider": "tushare",
             "periods": periods,
@@ -959,6 +978,7 @@ class TushareProvider:
                 "strict_next_day_pit": self.strict_next_day_pit,
                 "missing_endpoints": missing_endpoints,
                 "missing_fields_by_period": missing_by_period,
+                "unverified_governance_fields": ["inquiry_letters", "regulatory_measures"],
                 "warnings": warnings,
             },
         }

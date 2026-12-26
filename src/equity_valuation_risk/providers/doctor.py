@@ -28,6 +28,7 @@ class ProviderSpec:
 
 
 PROVIDER_CATALOG: tuple[ProviderSpec, ...] = (
+    ProviderSpec("qdata", "Local PIT snapshot store (quant-data-platform read-only)", ("CN",), "QDATA_ROOT", None, False),
     ProviderSpec("tushare", "A-share fundamentals, audit, valuation, dividends, pledges, buybacks, segments", ("CN",), "TUSHARE_TOKEN", "requests", True),
     ProviderSpec("lixinger", "A/HK/US fundamentals, segments, governance, announcements", ("CN", "HK", "US"), "LIXINGER_TOKEN", "requests", True),
     ProviderSpec("eastmoney", "A-share free fallback financial statements, inquiries, lockup unlocks", ("CN",), None, "requests", False),
@@ -109,6 +110,10 @@ def _is_package_installed(pkg: str | None) -> bool:
 
 
 def _is_provider_configured(spec: ProviderSpec) -> bool:
+    if spec.name == "qdata":
+        from equity_valuation_risk.providers.factory import resolve_qdata_snapshot_dir
+
+        return resolve_qdata_snapshot_dir() is not None
     if spec.name == "lixinger":
         return bool(resolve_lixinger_token())
     if spec.env_var is None:

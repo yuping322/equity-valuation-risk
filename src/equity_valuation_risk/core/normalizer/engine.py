@@ -609,7 +609,26 @@ def normalize_ledger(
     st_debt_low = st_debt_to_cash < _LOW_ST_DEBT_TO_CASH
 
     # Determine heuristic cash penalty first
-    if implied_yield < _LOW_YIELD_THRESHOLD and st_debt_elevated:
+    finance_company_cash_surplus = (
+        raw_cash > 0.0
+        and cash_equiv > raw_cash * 1.10
+        and not st_debt_elevated
+        and (st_debt / cash_equiv) < _LOW_ST_DEBT_TO_CASH
+    )
+    if finance_company_cash_surplus:
+        heuristic_clean_cash = cash_equiv
+        heuristic_cash_penalty = raw_cash - cash_equiv
+        heuristic_cash_rationale = (
+            f"Finance-company / interbank deposit cash surplus detected "
+            f"(cash_and_equivalents_end={cash_equiv:.2f} > monetary_funds={raw_cash:.2f}, "
+            f"low ST debt {st_debt / cash_equiv:.1%}); adopted cash_and_equivalents_end as unrestricted cash base."
+        )
+        notes.append(
+            f"finance_company_cash_surplus: cash_and_equivalents_end ({cash_equiv:.2f}) exceeds "
+            f"monetary_funds ({raw_cash:.2f}) by {cash_equiv - raw_cash:.2f}; "
+            f"verify group finance-company / interbank deposit footnote."
+        )
+    elif implied_yield < _LOW_YIELD_THRESHOLD and st_debt_elevated:
         heuristic_clean_cash = min(raw_cash, cash_equiv)
         heuristic_cash_penalty = raw_cash - heuristic_clean_cash
         heuristic_cash_rationale = (
@@ -647,7 +666,12 @@ def normalize_ledger(
                 f"applied conservative 50% haircut to monetary_funds vs cash_and_equivalents gap."
             )
 
-    if raw_cash > 0.0 and avg_monetary_funds > 0.0 and implied_yield < _ANOMALOUS_LOW_YIELD_THRESHOLD:
+    if (
+        not finance_company_cash_surplus
+        and raw_cash > 0.0
+        and avg_monetary_funds > 0.0
+        and implied_yield < _ANOMALOUS_LOW_YIELD_THRESHOLD
+    ):
         notes.append(
             f"Anomalous low cash yield ({implied_yield:.2%} < 0.80%; "
             f"annualized_interest_income={annualized_interest_income:.2f}, avg_monetary_funds={avg_monetary_funds:.2f}): "
@@ -817,29 +841,43 @@ def normalize_ledger(
     op_base = raw_op_avg
     if ledger.archetype == AccountingArchetype.CYCLICAL_COMMODITY and n_win >= 3:
         op_vals = [p.operating_profit for p in window]
-        op_median = statistics.median(op_vals)
-        mid_cycle_op = min(raw_op_avg, op_median)
-        latest_op = window[-1].operating_profit
-        if latest_op > 0.0 and latest_op < mid_cycle_op * 0.75:
-            mid_cycle_op = 0.5 * (mid_cycle_op + latest_op)
-        if mid_cycle_op < raw_op_avg:
-            op_base = mid_cycle_op
-            adjustments.append(
-                AdjustmentAuditEntry(
-                    slot="op_cyclical_mid_cycle_haircut",
-                    line_item="Clean Operating Profit",
-                    raw_value=raw_op_avg,
-                    adjustment_amount=op_base - raw_op_avg,
-                    clean_value=op_base,
-                    source="heuristic",
-                    rationale=(
-                        f"Applied conservative mid-cycle baseline for CYCLICAL_COMMODITY "
-                        f"across {n_win} PIT periods (mean={raw_op_avg:.2f}, median={op_median:.2f}, "
-                        f"latest={latest_op:.2f} -> baseline={op_base:.2f}) to avoid capitalizing peak-cycle earnings."
-                    ),
-                    overridden_heuristic=False,
-                )
+        structural_expansion = (
+            n_win >= 4
+            and all(v > 0.0 for v in op_vals)
+            and all(op_vals[i] >= op_vals[i - 1] * 0.95 for i in range(1, n_win))
+            and op_vals[-1] >= op_vals[0] * 1.5
+            and window[0].revenue > 0.0
+            and window[-1].revenue >= window[0].revenue * 1.5
+        )
+        if structural_expansion:
+            notes.append(
+                "cyclical_structural_expansion: retained 5Y mean operating profit without extra "
+                "median haircut due to sustained multi-year volume/revenue expansion."
             )
+        else:
+            op_median = statistics.median(op_vals)
+            mid_cycle_op = min(raw_op_avg, op_median)
+            latest_op = window[-1].operating_profit
+            if latest_op > 0.0 and latest_op < mid_cycle_op * 0.75:
+                mid_cycle_op = 0.5 * (mid_cycle_op + latest_op)
+            if mid_cycle_op < raw_op_avg:
+                op_base = mid_cycle_op
+                adjustments.append(
+                    AdjustmentAuditEntry(
+                        slot="op_cyclical_mid_cycle_haircut",
+                        line_item="Clean Operating Profit",
+                        raw_value=raw_op_avg,
+                        adjustment_amount=op_base - raw_op_avg,
+                        clean_value=op_base,
+                        source="heuristic",
+                        rationale=(
+                            f"Applied conservative mid-cycle baseline for CYCLICAL_COMMODITY "
+                            f"across {n_win} PIT periods (mean={raw_op_avg:.2f}, median={op_median:.2f}, "
+                            f"latest={latest_op:.2f} -> baseline={op_base:.2f}) to avoid capitalizing peak-cycle earnings."
+                        ),
+                        overridden_heuristic=False,
+                    )
+                )
 
     op_after_fv = op_base - fv_strip_avg
     adjustments.append(
@@ -975,7 +1013,11 @@ def normalize_ledger(
     ]
     if capex_values:
         median_capex = statistics.median(capex_values)
-        maintenance_capex = min(median_capex, max(da_norm, median_capex * 0.7))
+        if da_norm > 0.0:
+            capex_ratio_floor = min(median_capex * 0.7, da_norm * 1.25)
+            maintenance_capex = min(median_capex, max(da_norm, capex_ratio_floor))
+        else:
+            maintenance_capex = min(median_capex, median_capex * 0.7)
         adjustments.append(
             AdjustmentAuditEntry(
                 slot="maintenance_capex",
@@ -986,7 +1028,7 @@ def normalize_ledger(
                 source="heuristic",
                 rationale=(
                     f"Deterministic maintenance capex = min(median_capex={median_capex:.2f}, "
-                    f"max(da={da_norm:.2f}, 0.7*median_capex={median_capex * 0.7:.2f}))."
+                    f"max(da={da_norm:.2f}, min(0.7*median_capex, 1.25*da)={min(median_capex * 0.7, da_norm * 1.25) if da_norm > 0.0 else median_capex * 0.7:.2f}))."
                 ),
                 overridden_heuristic=False,
             )
@@ -1008,13 +1050,20 @@ def normalize_ledger(
             )
         )
 
-    # Normalized Working Capital Drain (conservative: only positive expansion drains FCF)
+    # Normalized Net Working Capital Drain (conservative: only positive expansion drains FCF)
     if len(window) >= 2:
         wc_levels = [
-            safe_float(p.accounts_receivable, 0.0)
-            + safe_float(p.contract_assets, 0.0)
-            + safe_float(p.inventory, 0.0)
-            + safe_float(p.prepayments, 0.0)
+            (
+                safe_float(p.accounts_receivable, 0.0)
+                + safe_float(p.contract_assets, 0.0)
+                + safe_float(p.inventory, 0.0)
+                + safe_float(p.prepayments, 0.0)
+            )
+            - (
+                safe_float(p.accounts_payable, 0.0)
+                + safe_float(p.notes_payable, 0.0)
+                + safe_float(p.contract_liabilities, 0.0)
+            )
             for p in window
         ]
         wc_deltas = [

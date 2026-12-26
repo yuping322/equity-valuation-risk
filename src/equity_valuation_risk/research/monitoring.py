@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import norm_ymd, safe_int
+from equity_valuation_risk.common.numerics import finite_float, norm_ymd, safe_int
 
 import json
 import math
@@ -157,6 +157,7 @@ class ThesisRecord:
     lifecycle_state: ThesisLifecycleState = ThesisLifecycleState.ON_TRACK
     catalysts: tuple[CatalystCheckpoint, ...] = ()
     review_history: tuple[dict[str, Any], ...] = ()
+    decisions: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -170,6 +171,7 @@ class ThesisRecord:
             "indicators": [ind.to_dict() for ind in self.indicators],
             "catalysts": [cat.to_dict() for cat in self.catalysts],
             "review_history": [dict(entry) for entry in self.review_history],
+            "decisions": [dict(entry) for entry in self.decisions],
         }
 
     @classmethod
@@ -195,6 +197,7 @@ class ThesisRecord:
                 CatalystCheckpoint.from_dict(cat) for cat in payload.get("catalysts", ())
             ),
             review_history=tuple(dict(entry) for entry in payload.get("review_history", ())),
+            decisions=tuple(dict(entry) for entry in payload.get("decisions", ())),
         )
 
 
@@ -512,6 +515,254 @@ def review_thesis_state(
     }
 
 
+def extract_period_metric(
+    period: Mapping[str, Any],
+    prev_period: Mapping[str, Any] | None,
+    metric: str,
+) -> float | None:
+    """Extract a direct or derived finite metric from a financial period dict."""
+    m = str(metric or "").strip().lower()
+    if not m:
+        return None
+    direct = finite_float(period.get(m))
+    if direct is not None:
+        return direct
+
+    rev = finite_float(period.get("revenue"))
+    op = finite_float(period.get("operating_profit"))
+    if op is None:
+        op = finite_float(period.get("ebit"))
+    ni = finite_float(period.get("net_profit_parent"))
+    if ni is None:
+        ni = finite_float(period.get("net_income"))
+    ocf = finite_float(period.get("ocf"))
+    if ocf is None:
+        ocf = finite_float(period.get("operating_cash_flow"))
+    gp = finite_float(period.get("gross_profit"))
+    if gp is None and rev is not None:
+        cor = finite_float(period.get("cost_of_revenue"))
+        if cor is not None:
+            gp = rev - cor
+    eq = finite_float(period.get("parent_equity"))
+    if eq is None:
+        eq = finite_float(period.get("total_equity"))
+    ta = finite_float(period.get("total_assets"))
+    tl = finite_float(period.get("total_liabilities"))
+    capex = finite_float(period.get("capex"))
+
+    if m == "gross_margin" and gp is not None and rev is not None and rev > 0:
+        return gp / rev
+    if m in ("operating_margin", "ebit_margin") and op is not None and rev is not None and rev > 0:
+        return op / rev
+    if m == "net_margin" and ni is not None and rev is not None and rev > 0:
+        return ni / rev
+    if m == "ocf_to_ni" and ocf is not None and ni is not None and ni > 0:
+        return ocf / ni
+    if m == "roe" and ni is not None and eq is not None and eq > 0:
+        return ni / eq
+    if m == "debt_to_assets" and tl is not None and ta is not None and ta > 0:
+        return tl / ta
+    if m == "capex_to_revenue" and capex is not None and rev is not None and rev > 0:
+        return abs(capex) / rev
+    if m == "fcf" and ocf is not None and capex is not None:
+        return ocf - abs(capex)
+    if m == "revenue_yoy" and prev_period is not None and rev is not None:
+        prev_rev = finite_float(prev_period.get("revenue"))
+        if prev_rev is not None and prev_rev > 0:
+            return (rev - prev_rev) / prev_rev
+    return None
+
+
+def _normalize_period_basis(period: Mapping[str, Any]) -> str:
+    rp = str(period.get("report_period") or "")
+    pt_raw = str(period.get("period_type") or "").strip().upper()
+    if pt_raw in ("FY", "ANNUAL", "YEAR", "FULL_YEAR", "12M") or (
+        pt_raw == "" and rp.endswith("12-31")
+    ):
+        return "FY"
+    if pt_raw in ("H1", "HY", "SEMI_ANNUAL", "SEMI-ANNUAL"):
+        return "H1"
+    if pt_raw in ("Q1", "Q2", "Q3", "Q4", "SQ", "TTM", "LTM"):
+        return "TTM" if pt_raw == "LTM" else pt_raw
+    if pt_raw in ("9M",):
+        return "Q3"
+    return pt_raw or "Q"
+
+
+def extract_observations_from_ledger(
+    record: ThesisRecord,
+    ledger: Mapping[str, Any],
+    *,
+    as_of_date: str,
+) -> dict[str, list[IndicatorObservation]]:
+    """Build strictly PIT-filtered IndicatorObservation lists per indicator from a ledger."""
+    eff_cut = norm_ymd(as_of_date) if as_of_date else ""
+    raw_periods: list[dict[str, Any]] = []
+    for p in ledger.get("periods") or ():
+        if not isinstance(p, Mapping):
+            continue
+        pub_raw = str(p.get("known_at") or p.get("published_date") or "").strip()
+        if eff_cut:
+            if not pub_raw:
+                # Without disclosure metadata, fall back conservatively to report_period <= eff_cut
+                rp_cut = norm_ymd(str(p.get("report_period") or ""))
+                if not rp_cut or rp_cut > eff_cut:
+                    continue
+            else:
+                pub_cut = norm_ymd(pub_raw)
+                if not pub_cut or pub_cut > eff_cut:
+                    continue
+        raw_periods.append(dict(p))
+
+    periods = sorted(raw_periods, key=lambda x: str(x.get("report_period") or ""))
+    obs_by_id: dict[str, list[IndicatorObservation]] = {}
+    for ind in record.indicators:
+        req_basis = ind.period_basis.strip().upper()
+        ind_obs: list[IndicatorObservation] = []
+        seen_by_year_basis: dict[tuple[int, str], dict[str, Any]] = {}
+        for p in periods:
+            rp = str(p.get("report_period") or "")
+            p_basis = _normalize_period_basis(p)
+            if req_basis == "FY" and p_basis != "FY":
+                continue
+            yr = int(rp[:4]) if len(rp) >= 4 and rp[:4].isdigit() else None
+            prev_yoy = seen_by_year_basis.get((yr - 1, p_basis)) if yr is not None else None
+            val = extract_period_metric(p, prev_yoy, ind.metric)
+            ind_obs.append(
+                IndicatorObservation(
+                    period_end=rp,
+                    period_basis=p_basis,
+                    value=val,
+                    status="reported" if val is not None else "missing",
+                )
+            )
+            if yr is not None:
+                seen_by_year_basis[(yr, p_basis)] = p
+        obs_by_id[ind.indicator_id] = ind_obs
+    return obs_by_id
+
+
+def evaluate_thesis_against_ledger(
+    record: ThesisRecord,
+    ledger: Mapping[str, Any],
+    *,
+    as_of_date: str,
+    kill_switch_action: str = "PASS",
+    quarterly_drift_high_count: int = 0,
+) -> dict[str, Any]:
+    """Extract PIT observations from a ledger and evaluate the thesis lifecycle state."""
+    obs_by_id = extract_observations_from_ledger(record, ledger, as_of_date=as_of_date)
+    return review_thesis_state(
+        record,
+        obs_by_id,
+        kill_switch_action=kill_switch_action,
+        quarterly_drift_high_count=quarterly_drift_high_count,
+        as_of_date=as_of_date,
+    )
+
+
+_VALID_DECISION_ACTIONS = frozenset({"maintain", "revise", "falsified", "expired"})
+
+
+def record_thesis_decision(
+    record: ThesisRecord,
+    *,
+    action: str,
+    rationale: str,
+    decided_by: str = "researcher",
+    decided_at: str = "",
+    new_claim: str | None = None,
+    new_expires_at: str | None = None,
+    catalyst_id: str | None = None,
+    catalyst_status: str | None = None,
+    catalyst_evidence: str = "",
+) -> ThesisRecord:
+    """Append an immutable human thesis decision without overwriting prior history."""
+    eff_action = str(action or "").strip().lower()
+    if eff_action not in _VALID_DECISION_ACTIONS:
+        raise ValueError(
+            f"Unsupported thesis decision action {action!r}; "
+            f"expected one of {sorted(_VALID_DECISION_ACTIONS)}"
+        )
+    eff_rationale = str(rationale or "").strip()
+    if not eff_rationale:
+        raise ValueError("Thesis decision rationale cannot be empty.")
+
+    eff_decided_at = str(decided_at or "").strip()
+    prev_state = record.lifecycle_state
+    prev_version = record.version
+    prev_claim = record.claim
+    updated_claim = record.claim
+    updated_expires = record.expires_at
+
+    if eff_action == "maintain":
+        new_state = ThesisLifecycleState.ON_TRACK
+        new_version = prev_version
+    elif eff_action == "revise":
+        new_state = ThesisLifecycleState.ON_TRACK
+        new_version = prev_version + 1
+        if new_claim is not None and str(new_claim).strip():
+            updated_claim = str(new_claim).strip()
+        if new_expires_at is not None and str(new_expires_at).strip():
+            updated_expires = str(new_expires_at).strip()
+    else:  # falsified | expired
+        new_state = ThesisLifecycleState.FALSIFIED_DOWNGRADE
+        new_version = prev_version + 1
+
+    updated_catalysts = list(record.catalysts)
+    updated_cat_info: dict[str, str] | None = None
+    if catalyst_id is not None and str(catalyst_id).strip():
+        target_cid = str(catalyst_id).strip()
+        if catalyst_status is None or not str(catalyst_status).strip():
+            raise ValueError("catalyst_status is required when catalyst_id is provided.")
+        new_cat_status = CatalystStatus(str(catalyst_status).strip().upper())
+        found_idx: int | None = None
+        for idx, cat in enumerate(updated_catalysts):
+            if cat.catalyst_id == target_cid:
+                found_idx = idx
+                break
+        if found_idx is None:
+            raise KeyError(f"Unknown catalyst_id {target_cid!r} in thesis {record.thesis_id!r}")
+        orig_cat = updated_catalysts[found_idx]
+        updated_catalysts[found_idx] = replace(
+            orig_cat,
+            status=new_cat_status,
+            observed_date=eff_decided_at or orig_cat.observed_date,
+            evidence=catalyst_evidence or orig_cat.evidence,
+        )
+        updated_cat_info = {
+            "catalyst_id": target_cid,
+            "previous_status": orig_cat.status.value,
+            "new_status": new_cat_status.value,
+        }
+
+    decision_entry: dict[str, Any] = {
+        "decision_index": len(record.decisions) + 1,
+        "decided_at": eff_decided_at,
+        "decided_by": str(decided_by or "researcher").strip(),
+        "action": eff_action,
+        "rationale": eff_rationale,
+        "previous_state": prev_state.value,
+        "new_state": new_state.value,
+        "previous_version": prev_version,
+        "new_version": new_version,
+        "previous_claim": prev_claim,
+        "new_claim": updated_claim,
+    }
+    if updated_cat_info is not None:
+        decision_entry["catalyst_update"] = updated_cat_info
+
+    return replace(
+        record,
+        claim=updated_claim,
+        expires_at=updated_expires,
+        version=new_version,
+        lifecycle_state=new_state,
+        catalysts=tuple(updated_catalysts),
+        decisions=(*record.decisions, decision_entry),
+    )
+
+
 __all__ = [
     "CatalystCheckpoint",
     "CatalystStatus",
@@ -521,8 +772,12 @@ __all__ = [
     "ThesisIndicator",
     "ThesisLifecycleState",
     "ThesisRecord",
+    "evaluate_thesis_against_ledger",
     "evaluate_thesis_indicator",
+    "extract_observations_from_ledger",
+    "extract_period_metric",
     "load_thesis_ledger",
+    "record_thesis_decision",
     "review_thesis_state",
     "save_thesis_ledger",
 ]

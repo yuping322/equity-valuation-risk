@@ -55,6 +55,9 @@ from equity_valuation_risk.risk_monitor.orchestrator.runner import (
 )
 
 _FINANCIAL_INDUSTRIES = frozenset({"银行", "保险", "证券", "多元金融"})
+_REAL_ESTATE_INDUSTRIES = frozenset(
+    {"全国地产", "区域地产", "房产服务", "房地产", "房地产开发", "房地产服务"}
+)
 _SEASONAL_INDUSTRY_KEYWORDS: tuple[str, ...] = (
     "造船", "船舶", "军工", "国防", "航空装备", "航天",
     "游戏", "互联网", "影视", "传媒",
@@ -307,7 +310,7 @@ def _load_or_update_daily_52w_qfq(
             {"as_of": as_of_iso[:10], "days_loaded": days_loaded, "stocks": stocks_out},
         )
     return stocks_out, days_loaded
-_SNAPSHOT_CACHE_VERSION = 3
+_SNAPSHOT_CACHE_VERSION = 4
 _MIN_PE_PB_5Y_SAMPLES = 36
 _MIN_52W_DAILY_SESSIONS = 180
 _MIN_FORENSICS_CORE_POINTS = 3
@@ -340,6 +343,12 @@ def _finite_float(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return num if math.isfinite(num) else None
+
+
+def _clip_opt(val: float | None, lo: float, hi: float) -> float | None:
+    if val is None or isinstance(val, bool) or not math.isfinite(val):
+        return None
+    return max(lo, min(hi, float(val)))
 
 
 def _norm_ymd(raw: Any) -> str:
@@ -989,6 +998,117 @@ def _compute_ttm_or_annualized(
     return cur_val * _annualization_factor(cur_end), False
 
 
+def _single_quarter_dedt(
+    fi_by_se: Mapping[tuple[str, str], Mapping[str, Any]],
+    ts_code: str,
+    end_ymd: str,
+) -> float | None:
+    """Return single-quarter deducted net profit, deriving from YTD profit_dedt when needed."""
+    row = fi_by_se.get((ts_code, end_ymd)) or {}
+    q_direct = _finite_float(row.get("q_dtprofit"))
+    if q_direct is not None:
+        return q_direct
+    cur_ytd = _finite_float(row.get("profit_dedt"))
+    if cur_ytd is None or len(end_ymd) != 8:
+        return None
+    mm = end_ymd[4:6]
+    yr = end_ymd[:4]
+    if mm == "03":
+        return cur_ytd
+    prior_end = {"06": f"{yr}0331", "09": f"{yr}0630", "12": f"{yr}0930"}.get(mm)
+    if not prior_end:
+        return None
+    prev_row = fi_by_se.get((ts_code, prior_end)) or {}
+    prev_ytd = _finite_float(prev_row.get("profit_dedt"))
+    if prev_ytd is None:
+        return None
+    return cur_ytd - prev_ytd
+
+
+def _load_or_fetch_pledge_map(
+    tp: TushareProvider,
+    *,
+    as_of_iso: str,
+    latest_td: str,
+    cache_path: Path | None,
+    warnings: list[str],
+) -> dict[str, float]:
+    """Load cached market-wide equity pledge ratios or query recent weekly pledge_stat snapshot."""
+    if cache_path and cache_path.exists():
+        try:
+            raw = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("pledge_map"), dict):
+                out: dict[str, float] = {}
+                for k, v in raw["pledge_map"].items():
+                    fv = _finite_float(v)
+                    if fv is not None and 0.0 <= fv <= 100.0:
+                        out[str(k).strip().upper()] = fv
+                if out:
+                    return out
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+
+    ref_ymd = _norm_ymd(latest_td) or _norm_ymd(as_of_iso)
+    if len(ref_ymd) != 8:
+        return {}
+    try:
+        ref_dt = dt.date(int(ref_ymd[:4]), int(ref_ymd[4:6]), int(ref_ymd[6:8]))
+    except ValueError:
+        return {}
+
+    # Try weekly Friday/Sunday end dates first, then remaining days within the last 21 days.
+    all_dates = [ref_dt - dt.timedelta(days=k) for k in range(22)]
+    ordered_dates = [d for d in all_dates if d.weekday() in (4, 6)] + [
+        d for d in all_dates if d.weekday() not in (4, 6)
+    ]
+
+    last_err: str | None = None
+    matched_end_date: str | None = None
+    pledge_map: dict[str, float] = {}
+    for d in ordered_dates:
+        ed = d.strftime("%Y%m%d")
+        try:
+            rows = tp.query_table(
+                "pledge_stat",
+                {"end_date": ed},
+                fields="ts_code,end_date,pledge_ratio",
+                ttl_seconds=43200,
+            )
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)
+            break
+        if rows:
+            matched_end_date = ed
+            for r in rows:
+                tk = str(r.get("ts_code") or "").strip().upper()
+                rv = _finite_float(r.get("pledge_ratio"))
+                if tk and rv is not None and 0.0 <= rv <= 100.0:
+                    pledge_map[tk] = rv
+            if pledge_map:
+                break
+
+    if not pledge_map:
+        if last_err:
+            warnings.append(f"pledge_stat batch unavailable: {last_err}")
+        else:
+            warnings.append("pledge_stat batch returned no rows in last 21d")
+        return {}
+
+    if cache_path:
+        atomic_write_json(
+            cache_path,
+            {
+                "as_of": as_of_iso[:10],
+                "end_date": matched_end_date,
+                "count": len(pledge_map),
+                "pledge_map": pledge_map,
+            },
+            indent=None,
+            trailing_newline=False,
+        )
+    return pledge_map
+
+
 def build_ashare_market_snapshot(
     as_of: str | None = None,
     *,
@@ -996,8 +1116,10 @@ def build_ashare_market_snapshot(
     tushare_token: str | None = None,
     cache_dir: str | Path | None = None,
     exclude_financial: bool = True,
+    exclude_real_estate: bool = True,
     fetch_val_history: bool = True,
     fetch_daily_52w: bool = True,
+    fetch_pledge_stat: bool = True,
     max_monthly_fetches: int = 60,
     evaluate_evr_gates: bool = True,
     run_forensic_pre_gate: bool | None = None,
@@ -1044,8 +1166,10 @@ def build_ashare_market_snapshot(
                     and bool(meta_cached.get("evaluate_evr_gates", True)) == bool(evaluate_evr_gates)
                     and str(meta_cached.get("forensics_preset", "standard")) == str(forensics_preset)
                     and bool(meta_cached.get("exclude_financial", True)) == bool(exclude_financial)
+                    and bool(meta_cached.get("exclude_real_estate", True)) == bool(exclude_real_estate)
                     and bool(meta_cached.get("fetch_val_history", True)) == bool(fetch_val_history)
                     and bool(meta_cached.get("fetch_daily_52w", True)) == bool(fetch_daily_52w)
+                    and bool(meta_cached.get("fetch_pledge_stat", True)) == bool(fetch_pledge_stat)
                     and safe_int(meta_cached.get("max_monthly_fetches"), 60) == int(max_monthly_fetches)
                 ):
                     cands = [_candidate_from_dict(row) for row in (cached.get("candidates") or [])]
@@ -1091,6 +1215,7 @@ def build_ashare_market_snapshot(
         ttl_seconds=43200,
     )
     basic_map: dict[str, dict[str, Any]] = {}
+    excluded_real_estate_count = 0
     for r in basics:
         ts_code = str(r.get("ts_code") or "").strip().upper()
         if not ts_code:
@@ -1100,6 +1225,9 @@ def build_ashare_market_snapshot(
             continue
         ind = str(r.get("industry") or "").strip()
         if exclude_financial and ind in _FINANCIAL_INDUSTRIES:
+            continue
+        if exclude_real_estate and ind in _REAL_ESTATE_INDUSTRIES:
+            excluded_real_estate_count += 1
             continue
         basic_map[ts_code] = r
 
@@ -1117,8 +1245,10 @@ def build_ashare_market_snapshot(
             tushare_provider=tp,
             cache_dir=cache_dir,
             exclude_financial=exclude_financial,
+            exclude_real_estate=exclude_real_estate,
             fetch_val_history=fetch_val_history,
             fetch_daily_52w=fetch_daily_52w,
+            fetch_pledge_stat=fetch_pledge_stat,
             max_monthly_fetches=max_monthly_fetches,
             evaluate_evr_gates=evaluate_evr_gates,
             forensics_preset=forensics_preset,
@@ -1173,6 +1303,17 @@ def build_ashare_market_snapshot(
             warnings=warnings,
         )
 
+    pledge_map: dict[str, float] = {}
+    if fetch_pledge_stat:
+        pledge_path = (cdir / f"pledge_stat_{eff_as_of}.json") if cdir else None
+        pledge_map = _load_or_fetch_pledge_map(
+            tp,
+            as_of_iso=eff_as_of,
+            latest_td=latest_td,
+            cache_path=pledge_path,
+            warnings=warnings,
+        )
+
     # 5. Latest PIT financial statements across recent 8 candidate periods
     periods = _recent_report_periods(eff_as_of, count=8)
     fi_rows: list[dict[str, Any]] = []
@@ -1207,7 +1348,7 @@ def build_ashare_market_snapshot(
                 tp,
                 "fina_indicator_vip",
                 p,
-                "ts_code,ann_date,end_date,update_flag,profit_dedt,dt_netprofit_yoy,tr_yoy,grossprofit_margin,roic,roe,debt_to_assets,ocfps,q_dtprofit,q_dtprofit_yoy",
+                "ts_code,ann_date,end_date,update_flag,profit_dedt,dt_netprofit_yoy,tr_yoy,grossprofit_margin,roic,roe,debt_to_assets,ocfps,q_dtprofit,q_dtprofit_yoy,q_netprofit_yoy",
                 warnings,
             )
         )
@@ -1349,12 +1490,16 @@ def build_ashare_market_snapshot(
             inc_by_se, ts_code, cur_end, "revenue", alt_field="total_revenue"
         )
         ni = _finite_float(inc.get("n_income_attr_p"))
+        ni_ttm, ni_used_ttm = _compute_ttm_or_annualized(
+            inc_by_se, ts_code, cur_end, "n_income_attr_p"
+        )
         ocf = _finite_float(cf.get("n_cashflow_act"))
         ocf_ttm, ocf_used_ttm = _compute_ttm_or_annualized(
             cf_by_se, ts_code, cur_end, "n_cashflow_act"
         )
+        is_ttm_flow = (ocf_ttm is None or ocf_used_ttm) and (rev_ttm is None or rev_used_ttm)
         if ocf_ttm is not None or rev_ttm is not None:
-            if (ocf_ttm is None or ocf_used_ttm) and (rev_ttm is None or rev_used_ttm):
+            if is_ttm_flow:
                 ttm_flow_count += 1
             else:
                 annualized_fallback_count += 1
@@ -1368,7 +1513,16 @@ def build_ashare_market_snapshot(
             if (ocf_ttm is not None and mv_yuan and mv_yuan > 0)
             else None
         )
-        ocf_to_ni = (ocf / ni) if (ocf is not None and ni is not None and ni > 0) else None
+        ocf_to_ni: float | None
+        if (
+            ocf_ttm is not None
+            and ni_ttm is not None
+            and ni_ttm > 0
+            and ((ocf_used_ttm and ni_used_ttm) or cur_end.endswith("1231"))
+        ):
+            ocf_to_ni = ocf_ttm / ni_ttm
+        else:
+            ocf_to_ni = (ocf / ni) if (ocf is not None and ni is not None and ni > 0) else None
         rd_ratio_pct = (rd_exp / rev * 100.0) if (rd_exp is not None and rev is not None and rev > 0) else None
 
         cash = _finite_float(bs.get("money_cap"))
@@ -1402,6 +1556,18 @@ def build_ashare_market_snapshot(
         prev_gm = _finite_float(prev_fi.get("grossprofit_margin"))
         gm_chg_pp = (gm - prev_gm) if (gm is not None and prev_gm is not None) else None
 
+        # 4-tier single-quarter deducted net profit YoY cascade
+        q_dedt_yoy = _finite_float(fi.get("q_dtprofit_yoy"))
+        if q_dedt_yoy is None and prev_end:
+            cur_q = _single_quarter_dedt(fi_by_se, ts_code, cur_end)
+            prev_q = _single_quarter_dedt(fi_by_se, ts_code, prev_end)
+            if cur_q is not None and prev_q is not None and abs(prev_q) > 0.0:
+                is_yuan_micro_base = max(abs(cur_q), abs(prev_q)) >= 1e5 and abs(prev_q) < 1e6
+                if not is_yuan_micro_base:
+                    q_dedt_yoy = (cur_q - prev_q) / abs(prev_q) * 100.0
+        if q_dedt_yoy is None:
+            q_dedt_yoy = _finite_float(fi.get("q_netprofit_yoy"))
+
         roic = _finite_float(fi.get("roic"))
         roic_ann = roic * ann_mult if roic is not None else None
         prev_roic = _finite_float(prev_fi.get("roic"))
@@ -1424,6 +1590,15 @@ def build_ashare_market_snapshot(
             if (cl is not None and prev_cl is not None and prev_cl > 0)
             else None
         )
+
+        ext_rm_for_stock: dict[str, Any] = dict(norm_rm_features.get(ts_code) or {})
+        pledge_val = pledge_map.get(ts_code)
+        if pledge_val is not None:
+            ext_rm_for_stock.setdefault("equity_pledge_ratio_pct", pledge_val)
+            ext_rm_for_stock.setdefault("pledge_ratio_controller", round(pledge_val / 100.0, 4))
+            ext_rm_for_stock.setdefault(
+                "pledge_ratio_controlling_shareholder", round(pledge_val / 100.0, 4)
+            )
 
         # Real EVR gate evaluation (financial forensics + fundamental risk_monitor)
         fragility_score: float | None = None
@@ -1454,7 +1629,7 @@ def build_ashare_market_snapshot(
                 rm_evaluator=rm_evaluator,
                 rm_registry=rm_registry,
                 rm_rules=rm_rules,
-                external_rm_features=norm_rm_features.get(ts_code),
+                external_rm_features=ext_rm_for_stock or None,
             )
         else:
             gate_val = "NOT_EVALUATED"
@@ -1462,6 +1637,26 @@ def build_ashare_market_snapshot(
         evr_gate_breakdown[gate_val] = evr_gate_breakdown.get(gate_val, 0) + 1
         if rm_alerts:
             risk_monitor_triggered_count += 1
+
+        ann_basis_val = (
+            "FY_ACTUAL"
+            if cur_end.endswith("1231")
+            else ("TTM" if is_ttm_flow else _annualization_basis(cur_end))
+        )
+        val_hist_note = (
+            "val_history_disabled"
+            if not fetch_val_history
+            else (
+                f"5Y_monthly({val_history_months}m)"
+                if (pe_pct_5y is not None or pb_pct_5y is not None)
+                else f"insufficient_samples(<{_MIN_PE_PB_5Y_SAMPLES}m)"
+            )
+        )
+        px_52w_src = (
+            f"daily_fwd_adj({int(d52['sessions'])}d)"
+            if (pos_52w is not None and d52)
+            else ("daily_52w_disabled" if not fetch_daily_52w else "insufficient_sessions")
+        )
 
         candidates.append(
             SevenTrackCandidateInput(
@@ -1486,30 +1681,34 @@ def build_ashare_market_snapshot(
                 pb_pct_5y=pb_pct_5y,
                 ann_date=ann_iso,
                 report_period=_fmt_iso(cur_end),
-                rev_yoy_pct=_finite_float(fi.get("tr_yoy")),
+                rev_yoy_pct=_clip_opt(_finite_float(fi.get("tr_yoy")), -500.0, 500.0),
                 dedt_profit=dedt,
-                dedt_yoy_pct=dedt_yoy,
-                q_dedt_yoy_pct=_finite_float(fi.get("q_dtprofit_yoy")),
-                contract_liab_yoy_pct=cl_yoy_pct,
+                dedt_yoy_pct=_clip_opt(dedt_yoy, -500.0, 500.0),
+                q_dedt_yoy_pct=_clip_opt(q_dedt_yoy, -500.0, 500.0),
+                contract_liab_yoy_pct=_clip_opt(cl_yoy_pct, -500.0, 500.0),
                 contract_liab_to_rev=cl_to_rev,
                 ocf=ocf,
                 net_income=ni,
-                ocf_yield_pct=ocf_yield_pct,
-                ocf_to_ni=ocf_to_ni,
-                gross_margin_pct=gm,
+                ocf_yield_pct=_clip_opt(ocf_yield_pct, -100.0, 100.0),
+                ocf_to_ni=_clip_opt(ocf_to_ni, -10.0, 10.0),
+                gross_margin_pct=_clip_opt(gm, -100.0, 100.0),
                 gross_margin_chg_pp=gm_chg_pp,
                 roic_pct=roic_ann,
                 prev_roic_pct=prev_roic_ann,
                 prev_roe_ann_pct=prev_roe_ann,
                 prev_ocfps=prev_ocfps,
-                ar_yoy_pct=ar_yoy_pct,
+                ar_yoy_pct=_clip_opt(ar_yoy_pct, -500.0, 500.0),
                 ar_to_rev=ar_to_rev,
                 goodwill_to_equity=gw_to_eq,
                 debt_ratio=debt_ratio,
                 parent_equity=parent_eq,
                 net_cash=net_cash,
-                net_cash_to_mv=net_cash_to_mv,
+                net_cash_to_mv=_clip_opt(net_cash_to_mv, -5.0, 5.0),
                 rd_ratio_pct=rd_ratio_pct,
+                annualization_basis=ann_basis_val,
+                is_seasonal_industry=_is_seasonal_industry(industry),
+                val_history_note=val_hist_note,
+                price_52w_source=px_52w_src,
             )
         )
 
@@ -1529,13 +1728,48 @@ def build_ashare_market_snapshot(
             f"{annualized_fallback_count} 支标的因缺少上年度同期/年报数据，营收或现金流使用季节性简化年化。"
         )
 
+    coverage_fields = (
+        "q_dedt_yoy_pct",
+        "annualization_basis",
+        "val_history_note",
+        "price_52w_source",
+        "ocf_to_ni",
+    )
+    field_coverage_pct: dict[str, float] = {}
+    if candidates:
+        n_cands = len(candidates)
+        for fname in coverage_fields:
+            non_null = sum(1 for c in candidates if getattr(c, fname) is not None)
+            field_coverage_pct[fname] = round(non_null / n_cands * 100.0, 2)
+        if n_cands >= 50:
+            for fname in (
+                "q_dedt_yoy_pct",
+                "annualization_basis",
+                "val_history_note",
+                "price_52w_source",
+            ):
+                if field_coverage_pct.get(fname, 0.0) < 80.0:
+                    warnings.append(
+                        f"data_contract_warning: {fname} coverage dropped to "
+                        f"{field_coverage_pct[fname]:.1f}% (<80.0%); check upstream provider fields."
+                    )
+            if fetch_pledge_stat and len(pledge_map) == 0:
+                warnings.append(
+                    "data_contract_warning: pledge_stat coverage is 0 while fetch_pledge_stat=True."
+                )
+
     meta = {
         "cache_version": _SNAPSHOT_CACHE_VERSION,
         "evaluate_evr_gates": evaluate_evr_gates,
         "forensics_preset": forensics_preset,
         "exclude_financial": bool(exclude_financial),
+        "exclude_real_estate": bool(exclude_real_estate),
+        "excluded_real_estate_count": excluded_real_estate_count,
         "fetch_val_history": bool(fetch_val_history),
         "fetch_daily_52w": bool(fetch_daily_52w),
+        "fetch_pledge_stat": bool(fetch_pledge_stat),
+        "pledge_stat_covered": len(pledge_map),
+        "field_coverage_pct": field_coverage_pct,
         "max_monthly_fetches": int(max_monthly_fetches),
         "as_of": eff_as_of,
         "trade_date": latest_td,

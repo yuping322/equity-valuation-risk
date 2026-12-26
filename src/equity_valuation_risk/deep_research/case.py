@@ -199,6 +199,22 @@ class ResearchCase:
     def cyclical_norm_path(self) -> Path:
         return self.raw_valuation_dir / "cyclical_norm.json"
 
+    @property
+    def inputs_dir(self) -> Path:
+        return self.root / "inputs"
+
+    @property
+    def qualitative_facts_path(self) -> Path:
+        return self.inputs_dir / "qualitative_facts.json"
+
+    @property
+    def assumptions_path(self) -> Path:
+        return self.inputs_dir / "assumptions.json"
+
+    @property
+    def archive_dir(self) -> Path:
+        return self.root / "archive"
+
     def ensure_base_dirs(self) -> None:
         """Create base case directories without creating competitive_positioning/ prematurely."""
         for path in (

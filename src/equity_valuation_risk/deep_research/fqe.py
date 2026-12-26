@@ -1203,11 +1203,11 @@ def _compute_accrual_quality(periods: List[Dict[str, Any]]) -> float:
         return 0.5
 
     avg_accrual = sum(accrual_ratios) / len(accrual_ratios)
-    # 应计比率越低越好：
+    # 应计比率越低越好（lower-is-better）：
     #   avg_accrual <= -0.02 → score=1.0（OCF 显著超过 NI，现金质量好）
-    #   avg_accrual == 0     → score≈0.67（中性）
-    #   avg_accrual >= 0.08  → score=0.0（NI 显著超过 OCF，应计堆积）
-    score = _score_from_ratio(-avg_accrual, good=(0.02, 0.05), bad=(-0.03, 0.0))
+    #   avg_accrual == 0.00  → score=0.80（利润与现金匹配）
+    #   avg_accrual >= +0.08 → score=0.0（NI 显著超过 OCF，应计堆积）
+    score = _score_from_ratio(avg_accrual, good=(-0.05, -0.02), bad=(0.08, 0.12))
     return round(score, 4)
 
 
