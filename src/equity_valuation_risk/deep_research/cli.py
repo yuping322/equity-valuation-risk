@@ -17,7 +17,7 @@ from equity_valuation_risk.deep_research.case import init_case
 from equity_valuation_risk.deep_research.cpe import scaffold_cpe, seed_cpe_from_ledgers
 from equity_valuation_risk.deep_research.fqe import run_fqe
 from equity_valuation_risk.deep_research.qa import run_qa
-from equity_valuation_risk.common.numerics import atomic_write_json, strict_json_dumps
+from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text, strict_json_dumps
 
 
 def _load_json(path: str | Path) -> Any:
@@ -713,11 +713,11 @@ def _cmd_deep(args: list[str]) -> int:
             f"- **信息截止**：{eff_as_of} ｜ **数据源**：`{provider_used}`\n"
             f"- **说明**：自动快照构建异常（`{exc}`），请参考同目录 `ic_memo.md` 与 `qa_report.json`。\n"
         )
-    one_page_path.write_text(one_page_md, encoding="utf-8")
+    atomic_write_text(one_page_path, one_page_md)
 
     checklist_path = integrated_dir / "manual_checklist.md"
     checklist_md = _build_manual_checklist_markdown(sym, name, eff_as_of, summary, snap_dict)
-    checklist_path.write_text(checklist_md, encoding="utf-8")
+    atomic_write_text(checklist_path, checklist_md)
 
     compact = {
         "case_dir": str(case_root),
@@ -790,7 +790,7 @@ def _cmd_refresh_prices(args: list[str]) -> int:
     if ns.out:
         dest = Path(ns.out)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(res["markdown"], encoding="utf-8")
+        atomic_write_text(dest, res["markdown"])
     if ns.as_json:
         compact = {k: v for k, v in res.items() if k != "markdown"}
         print(json.dumps(compact, ensure_ascii=False, indent=2, allow_nan=False))

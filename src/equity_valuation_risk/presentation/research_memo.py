@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+
+from equity_valuation_risk.common.numerics import atomic_write_text
 from typing import Any
 
 
@@ -546,5 +548,5 @@ def render_case_memo(
     if write_file:
         dest = Path(out_path) if out_path is not None else root / "integrated" / "ic_memo.md"
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(memo_text, encoding="utf-8")
+        atomic_write_text(dest, memo_text)
     return memo_text

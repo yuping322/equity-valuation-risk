@@ -13,7 +13,7 @@ import shutil
 from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from equity_valuation_risk.common.numerics import atomic_write_json
+from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text
 
 
 def _safe_symbol(symbol: str) -> str:
@@ -39,7 +39,7 @@ def archive_case(
 
     atomic_write_json(case_dir / "input.json", input_data)
     atomic_write_json(case_dir / "valuation_summary.json", summary)
-    (case_dir / "valuation_report.md").write_text(report_md, encoding="utf-8")
+    atomic_write_text(case_dir / "valuation_report.md", report_md)
 
     if extra_files:
         for fp in extra_files:

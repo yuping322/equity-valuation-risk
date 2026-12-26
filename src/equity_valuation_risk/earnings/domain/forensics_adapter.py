@@ -134,13 +134,13 @@ class ForensicsAdapter:
         if _gw_eq is not None and _gw_eq > 0.30:
             risk_tags.append(f"高商誉({_gw_eq:.1%})")
             health_score -= 15.0
-            weight_cap = min(weight_cap, 0.05)
+            weight_cap = min(0.05, weight_cap)
 
         _inv_yoy = finite_float(ev.inventory_days_yoy)
         if _inv_yoy is not None and _inv_yoy > 0.20:
             risk_tags.append(f"存货周转恶化(+{_inv_yoy:.1%})")
             health_score -= 10.0
-            weight_cap = min(weight_cap, 0.05)
+            weight_cap = min(0.05, weight_cap)
 
         if hard_vetoed:
             return (

@@ -8,9 +8,7 @@ Markdown change report ready for scheduled delivery.
 """
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import atomic_write_text, period_sort_key
-
-from equity_valuation_risk.common.numerics import strip_exchange_suffix, atomic_write_json, safe_float
+from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text, period_sort_key, safe_float, strip_exchange_suffix
 
 import argparse
 import concurrent.futures
@@ -644,10 +642,10 @@ def _append_observation_log(
 
     obs_file = snap_path / "observation_log.md"
     if not obs_file.exists():
-        obs_file.write_text(
+        atomic_write_text(
+            obs_file,
             "# EVR 实盘观察与人工复核错题本\n\n"
             "记录每次每周例行跑批触发的**边际恶化预警**与**高赔率买点触发**，攒够 10–15 条真实复核案例后再集中校准规则。\n\n",
-            encoding="utf-8",
         )
     det = diff_result.get("deteriorated_to_reduce_veto") or []
     trig = diff_result.get("new_upside_triggers") or []

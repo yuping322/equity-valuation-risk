@@ -330,7 +330,7 @@ def evaluate_gate(
     if not periods and quant_only_gate.action == GateAction.PASS:
         quant_only_gate = GateResult(
             action=GateAction.WATCH,
-            max_weight_cap=min(quant_only_gate.max_weight_cap, 0.05),
+            max_weight_cap=min(0.05, quant_only_gate.max_weight_cap),
             fragility_score=quant_only_gate.fragility_score,
             band=quant_only_gate.band,
             veto_reasons=list(quant_only_gate.veto_reasons),
@@ -342,7 +342,7 @@ def evaluate_gate(
     if ledger.archetype == AccountingArchetype.FINANCIAL and quant_only_gate.action == GateAction.PASS:
         quant_only_gate = GateResult(
             action=quant_only_gate.action,
-            max_weight_cap=min(quant_only_gate.max_weight_cap, 0.05),
+            max_weight_cap=min(0.05, quant_only_gate.max_weight_cap),
             fragility_score=quant_only_gate.fragility_score,
             band=quant_only_gate.band,
             veto_reasons=list(quant_only_gate.veto_reasons),
@@ -360,7 +360,7 @@ def evaluate_gate(
     if ledger.archetype == AccountingArchetype.FINANCIAL and augmented_gate.action == GateAction.PASS:
         augmented_gate = GateResult(
             action=augmented_gate.action,
-            max_weight_cap=min(augmented_gate.max_weight_cap, 0.05),
+            max_weight_cap=min(0.05, augmented_gate.max_weight_cap),
             fragility_score=augmented_gate.fragility_score,
             band=augmented_gate.band,
             veto_reasons=list(augmented_gate.veto_reasons),

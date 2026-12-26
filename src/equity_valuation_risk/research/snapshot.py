@@ -14,7 +14,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
@@ -581,18 +580,14 @@ def build_research_snapshot(
 
 
 def _atomic_write_text(target: Path, text: str) -> str:
-    """Write text to a temp file, verify SHA-256 hash, and atomically rename."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    expected_hash = _sha256_text(text)
-    import threading
+    """Atomically write text via common.numerics.atomic_write_text and verify SHA-256 hash."""
+    from equity_valuation_risk.common.numerics import atomic_write_text
 
-    tmp_path = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-    tmp_path.write_text(text, encoding="utf-8")
-    actual_hash = _sha256_text(tmp_path.read_text(encoding="utf-8"))
+    expected_hash = _sha256_text(text)
+    atomic_write_text(target, text, encoding="utf-8")
+    actual_hash = _sha256_text(target.read_text(encoding="utf-8"))
     if actual_hash != expected_hash:
-        tmp_path.unlink(missing_ok=True)
         raise OSError(f"Checksum mismatch while writing {target}")
-    os.replace(tmp_path, target)
     return actual_hash
 
 

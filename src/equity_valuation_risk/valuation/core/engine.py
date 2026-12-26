@@ -20,7 +20,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
-from equity_valuation_risk.common.numerics import atomic_write_json, safe_int, sanitize_json_value
+from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text, safe_int, sanitize_json_value
 
 _CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
 
@@ -250,7 +250,7 @@ def derive_capex_pct_revenue(financials: Dict[str, Any], assumptions: Dict[str, 
     expansion_capex_pct = assumptions.get("expansion_capex_pct_revenue")
     if maintenance_capex_pct is None and expansion_capex_pct is None:
         return None
-    return max(safe_float(maintenance_capex_pct) + safe_float(expansion_capex_pct), 0.0)
+    return max(0.0, safe_float(maintenance_capex_pct) + safe_float(expansion_capex_pct))
 
 
 def derive_wacc_components(
@@ -290,11 +290,11 @@ def derive_wacc_components(
         market_cap = current_price * diluted_shares if current_price and diluted_shares else 0.0
         debt = safe_float((balance_sheet or {}).get("debt"))
         if market_cap > 0:
-            target_debt_weight = min(max(debt / (debt + market_cap), 0.0), 0.6)
+            target_debt_weight = min(0.6, max(0.0, debt / (debt + market_cap)))
         else:
             target_debt_weight = 0.18 if is_a_share else 0.2
     else:
-        target_debt_weight = min(max(safe_float(target_debt_weight), 0.0), 0.8)
+        target_debt_weight = min(0.8, max(0.0, safe_float(target_debt_weight)))
 
     cost_of_equity = risk_free_rate + beta * equity_risk_premium
     wacc = cost_of_equity * (1 - target_debt_weight) + cost_of_debt * (1 - tax_rate) * target_debt_weight
@@ -680,11 +680,11 @@ def build_projections(
     for year in range(projection_years):
         revenue = revenue_prev * (1 + revenue_growth[year])
         ebit = revenue * ebit_margin[year]
-        tax = max(ebit, 0.0) * tax_rate
+        tax = max(0.0, ebit) * tax_rate
         nopat = ebit - tax
         da = revenue * da_pct
         # Start converging smoothly from Year 1 (frac = (year + 1) / projection_years)
-        frac = (year + 1) / max(projection_years, 1)
+        frac = (year + 1) / max(1, projection_years)
         yr_capex_pct = capex_pct + (capex_end_pct - capex_pct) * frac
         capex = revenue * yr_capex_pct
         nwc = revenue * nwc_pct
@@ -761,7 +761,7 @@ def calc_dcf(
     if assumptions.get("terminal_fcf_method") == "raw":
         terminal_fcf = raw_terminal_fcf
     elif (capex_pct > da_pct * 1.15 or raw_terminal_fcf <= 0) and last_nopat > 0:
-        roic_term = max(wacc + 0.03, 0.12)
+        roic_term = max(0.12, wacc + 0.03)
         reinvest_rate = min(0.65, max(0.0, terminal_growth / roic_term))
         steady_terminal_fcf = last_nopat * (1 + terminal_growth) * (1.0 - reinvest_rate)
         terminal_fcf = max(raw_terminal_fcf, steady_terminal_fcf)
@@ -1015,8 +1015,8 @@ def calc_financials_model(inputs: Dict[str, Any], issues: Issues) -> Dict[str, A
         else:
             issues.add_warning("Financials model terminal growth too close to cost_of_equity; terminal value skipped.")
     else:
-        omega = min(max(safe_float(persistence_factor, 0.65), 0.0), 0.90)
-        denom = max(1.0 + cost_of_equity - omega, 0.15)
+        omega = min(0.90, max(0.0, safe_float(persistence_factor, 0.65)))
+        denom = max(0.15, 1.0 + cost_of_equity - omega)
         terminal_value = terminal_residual * omega / denom
         pv_terminal = terminal_value / ((1 + cost_of_equity) ** projection_years)
 
@@ -1621,7 +1621,7 @@ def main() -> int:
     md_path = output_dir / "valuation_report.md"
 
     atomic_write_json(json_path, summary)
-    md_path.write_text(report, encoding="utf-8")
+    atomic_write_text(md_path, report)
 
     print(f"Wrote: {json_path}")
     print(f"Wrote: {md_path}")
@@ -2625,7 +2625,7 @@ def run_valuation(
 
     if outdir is not None:
         atomic_write_json(outdir / "valuation_summary.json", summary)
-        (outdir / "valuation_report.md").write_text(full_report, encoding="utf-8")
+        atomic_write_text(outdir / "valuation_report.md", full_report)
 
     if archive_cases_root is not None:
         sym = meta.get("symbol") or meta.get("company") or "UNKNOWN"

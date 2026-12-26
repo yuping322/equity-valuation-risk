@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from equity_valuation_risk import __version__
-from equity_valuation_risk.common.numerics import strip_exchange_suffix
+from equity_valuation_risk.common.numerics import atomic_write_text, strip_exchange_suffix
 
 
 def _print_help() -> None:
@@ -79,7 +79,7 @@ def _write_json(payload: Any, out_path: str | Path | None) -> None:
     if out_path:
         dest = Path(out_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text, encoding="utf-8")
+        atomic_write_text(dest, text)
     else:
         print(text, end="")
 
@@ -120,7 +120,7 @@ def _dispatch_evaluate(args: list[str]) -> int:
         md_text = render_verdict_markdown(verdict)
         md_dest = Path(ns.markdown)
         md_dest.parent.mkdir(parents=True, exist_ok=True)
-        md_dest.write_text(md_text, encoding="utf-8")
+        atomic_write_text(md_dest, md_text)
 
     return 0
 
@@ -780,7 +780,7 @@ def _dispatch_review(args: list[str]) -> int:
     if ns.out:
         dest = Path(ns.out)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(md_text, encoding="utf-8")
+        atomic_write_text(dest, md_text)
     if ns.as_json:
         _write_json(checklist, None)
     else:

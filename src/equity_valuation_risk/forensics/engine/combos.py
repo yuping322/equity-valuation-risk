@@ -74,7 +74,7 @@ def compute_combo_score(
 
     if point_weights:
         total_w = sum(point_weights.get(k, 1.0) for k in point_scores)
-        base = sum(v * point_weights.get(k, 1.0) for k, v in point_scores.items()) / max(total_w, 1e-9)
+        base = sum(v * point_weights.get(k, 1.0) for k, v in point_scores.items()) / max(1e-9, total_w)
     else:
         base = sum(point_scores.values()) / len(point_scores)
 

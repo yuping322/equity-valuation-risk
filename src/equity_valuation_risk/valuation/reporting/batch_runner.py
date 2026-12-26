@@ -7,6 +7,7 @@ Produces a ranked CSV + Markdown summary table sorted by margin of safety / upsi
 from __future__ import annotations
 
 import csv
+import io
 import json
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -147,10 +148,13 @@ def run_batch(
         "upside_pct", "implied_cagr_pct", "growth_gap_pct", "hist_percentile",
         "qc_status", "error",
     ]
-    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    from equity_valuation_risk.common.numerics import atomic_write_text
+
+    csv_buf = io.StringIO()
+    writer = csv.DictWriter(csv_buf, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_write_text(csv_path, csv_buf.getvalue(), encoding="utf-8-sig")
 
     md_lines = [
         "# Batch Valuation Screening Summary",
@@ -171,6 +175,6 @@ def run_batch(
         md_lines.append(f"| {r['symbol']} | {r['company']} | {cp} | {tp} | {up} | {ic} | {gg} | {hp} | {r['qc_status']} |")
 
     md_path = outdir / "batch_valuation_summary.md"
-    md_path.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+    atomic_write_text(md_path, "\n".join(md_lines) + "\n", encoding="utf-8")
 
     return {"rows": rows, "csv_path": str(csv_path), "md_path": str(md_path)}

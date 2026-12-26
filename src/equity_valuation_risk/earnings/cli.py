@@ -36,12 +36,12 @@ def grade_from_score(score: float, status: str) -> str:
 
 
 def _emit_json(payload: Any, out_path: str | None) -> None:
-    from equity_valuation_risk.common.numerics import strict_json_dumps
+    from equity_valuation_risk.common.numerics import atomic_write_text, strict_json_dumps
     text = strict_json_dumps(payload, ensure_ascii=False, indent=2) + "\n"
     if out_path:
         dest = Path(out_path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(text, encoding="utf-8")
+        atomic_write_text(dest, text)
     else:
         print(text, end="")
 

@@ -47,7 +47,7 @@ from equity_valuation_risk.research.monitoring import (
 )
 from equity_valuation_risk.research.review import render_one_page_summary_zh
 from equity_valuation_risk.research.snapshot import compute_restatement_diff
-from equity_valuation_risk.common.numerics import atomic_write_json
+from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text
 
 _SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -1194,13 +1194,13 @@ def run_earnings_watch(
                     else f"# {sym} {rp}\n"
                 ) + drift_note + thesis_note
                 sum_file = official_dir / f"{_bare_code(sym)}_{rp}_summary.md"
-                sum_file.write_text(summary_md, encoding="utf-8")
+                atomic_write_text(sum_file, summary_md)
                 if cpath is not None:
                     try:
                         atomic_write_json(cpath / "ledger.json", ledger_dict)
                         case_int = cpath / "integrated"
                         case_int.mkdir(parents=True, exist_ok=True)
-                        (case_int / "one_page_summary.md").write_text(summary_md, encoding="utf-8")
+                        atomic_write_text(case_int / "one_page_summary.md", summary_md)
                     except OSError as exc:
                         warnings.append(f"mirror case update({sym}) failed: {exc}")
                 gate_action = str(
@@ -1246,7 +1246,7 @@ def run_earnings_watch(
             "flash_json_path": str(flash_json_path),
         }
     )
-    flash_md_path.write_text(md_text, encoding="utf-8")
+    atomic_write_text(flash_md_path, md_text)
     atomic_write_json(flash_json_path, result)
     result["markdown"] = md_text
     return result

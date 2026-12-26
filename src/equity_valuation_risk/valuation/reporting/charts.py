@@ -7,6 +7,7 @@ Visualization generator for practical valuation reports (v2):
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -70,7 +71,7 @@ def _collect_football_field_bars(summary: Dict[str, Any]) -> List[Tuple[str, flo
             if base_dcf_px > 0:
                 bars.append(("DCF Base (+/-15%)", base_dcf_px * 0.85, base_dcf_px * 1.15, base_dcf_px))
             else:
-                bars.append(("DCF Base (Distressed)", min(base_dcf_px, 0.0), max(base_dcf_px, 0.0), base_dcf_px))
+                bars.append(("DCF Base (Distressed)", min(0.0, base_dcf_px), max(0.0, base_dcf_px), base_dcf_px))
 
         # 2. WACC x g Sensitivity Range
         sens = summary.get("sensitivity", {}) or {}
@@ -179,7 +180,7 @@ def generate_football_field_chart(summary: Dict[str, Any], out_path: Path) -> Op
     all_x: List[float] = []
     for idx, (_label, lo, hi, mid) in enumerate(bars):
         color = palette[idx % len(palette)]
-        width = max(hi - lo, 0.01)
+        width = max(0.01, hi - lo)
         ax.barh(idx, width, left=lo, height=0.46, color=color, alpha=0.82, edgecolor="#1E293B", linewidth=0.6)
         if mid is not None:
             ax.plot(mid, idx, marker="D", color="#FFFFFF", markeredgecolor="#0F172A", markersize=6.5, zorder=5)
@@ -203,7 +204,7 @@ def generate_football_field_chart(summary: Dict[str, Any], out_path: Path) -> Op
 
     min_x_val = min(all_x)
     max_x_val = max(all_x)
-    span = max(max_x_val - min_x_val, 1.0)
+    span = max(1.0, max_x_val - min_x_val)
     x_min = (min_x_val - 0.12 * span) if min_x_val < 0 else max(0.0, min_x_val - 0.12 * span)
     x_max = max_x_val + 0.14 * span
     ax.set_xlim(x_min, x_max)
@@ -240,15 +241,25 @@ def generate_sensitivity_heatmap(summary: Dict[str, Any], out_path: Path) -> Opt
     plt = _configure_matplotlib()
     current_price = (summary.get("market_outputs") or {}).get("current_price") or (summary.get("market") or {}).get("current_price")
 
-    mat = np.array([[np.nan if v is None else float(v) for v in row] for row in prices], dtype=float)
-    if np.all(np.isnan(mat)):
+    def _to_finite_or_nan(v: Any) -> float:
+        if v is None or isinstance(v, bool):
+            return float("nan")
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return float("nan")
+        return fv if math.isfinite(fv) else float("nan")
+
+    mat = np.array([[_to_finite_or_nan(v) for v in row] for row in prices], dtype=float)
+    if not np.any(np.isfinite(mat)):
         return None
 
     fig, ax = plt.subplots(figsize=(7.5, 5.2), dpi=180)
     cmap = plt.cm.RdYlGn
-    if current_price and float(current_price) > 0:
-        cp = float(current_price)
-        span = max(abs(np.nanmax(mat) - cp), abs(cp - np.nanmin(mat)), cp * 0.1)
+    cp_val = _to_finite_or_nan(current_price)
+    if math.isfinite(cp_val) and cp_val > 0:
+        cp = cp_val
+        span = max(cp * 0.1, abs(float(np.nanmax(mat)) - cp), abs(cp - float(np.nanmin(mat))))
         im = ax.imshow(mat, cmap=cmap, vmin=cp - span, vmax=cp + span, aspect="auto")
     else:
         im = ax.imshow(mat, cmap=cmap, aspect="auto")

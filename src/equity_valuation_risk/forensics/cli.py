@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import io
 import json
 import sys
 from pathlib import Path
@@ -102,30 +103,33 @@ def export_batch_artifacts(gates: List[Dict[str, Any]], output_dir: Path) -> Non
         "peer_adjusted_score",
         "peer_adjusted_gate",
     ]
-    with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
-        w = csv.DictWriter(f, fieldnames=fieldnames)
-        w.writeheader()
-        for g in gates:
-            w.writerow({
-                "symbol": g.get("symbol", ""),
-                "name": g.get("name", ""),
-                "sector_profile": g.get("sector_profile", ""),
-                "gate_action": g.get("gate_action", ""),
-                "is_blacklisted": g.get("is_blacklisted", False),
-                "fragility_score": g.get("fragility_score", 0.0),
-                "band": g.get("band", ""),
-                "valuation_haircut_pct": g.get("valuation_haircut_pct", 0.0),
-                "combo_triggers": "|".join(g.get("combo_triggers") or []),
-                "veto_reasons": " | ".join(g.get("veto_reasons") or []),
-                "top_drivers": "|".join(g.get("top_drivers") or []),
-                "confidence": g.get("confidence", 0.0),
-                "report_period": g.get("report_period", ""),
-                "peer_group": (g.get("peer_context") or {}).get("peer_group", ""),
-                "peer_risk_index": (g.get("peer_context") or {}).get("peer_risk_index", ""),
-                "peer_delta": (g.get("peer_context") or {}).get("peer_delta", ""),
-                "peer_adjusted_score": g.get("peer_adjusted_score", ""),
-                "peer_adjusted_gate": g.get("peer_adjusted_gate", ""),
-            })
+    from equity_valuation_risk.common.numerics import atomic_write_text
+
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=fieldnames)
+    w.writeheader()
+    for g in gates:
+        w.writerow({
+            "symbol": g.get("symbol", ""),
+            "name": g.get("name", ""),
+            "sector_profile": g.get("sector_profile", ""),
+            "gate_action": g.get("gate_action", ""),
+            "is_blacklisted": g.get("is_blacklisted", False),
+            "fragility_score": g.get("fragility_score", 0.0),
+            "band": g.get("band", ""),
+            "valuation_haircut_pct": g.get("valuation_haircut_pct", 0.0),
+            "combo_triggers": "|".join(g.get("combo_triggers") or []),
+            "veto_reasons": " | ".join(g.get("veto_reasons") or []),
+            "top_drivers": "|".join(g.get("top_drivers") or []),
+            "confidence": g.get("confidence", 0.0),
+            "report_period": g.get("report_period", ""),
+            "peer_group": (g.get("peer_context") or {}).get("peer_group", ""),
+            "peer_risk_index": (g.get("peer_context") or {}).get("peer_risk_index", ""),
+            "peer_delta": (g.get("peer_context") or {}).get("peer_delta", ""),
+            "peer_adjusted_score": g.get("peer_adjusted_score", ""),
+            "peer_adjusted_gate": g.get("peer_adjusted_gate", ""),
+        })
+    atomic_write_text(csv_path, buf.getvalue(), encoding="utf-8-sig")
 
 
 def main(argv: Optional[List[str]] = None) -> int:

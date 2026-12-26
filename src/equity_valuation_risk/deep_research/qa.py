@@ -869,12 +869,12 @@ def _check_cpe_verdict(
     claim_fragments: Set[Tuple[str, str]] = set()
     for claim in (claims_obj or {}).get("claims", []):
         claim_fragments |= _extract_numeric_keyword_fragments(
-            strict_json_dumps(claim, ensure_ascii=False)
+            strict_json_dumps(claim, indent=None)
         )
 
     verdict_fragments: Set[Tuple[str, str]] = set()
     for idx, driver in enumerate(key_drivers):
-        driver_text = strict_json_dumps(driver, ensure_ascii=False) if isinstance(driver, dict) else str(driver)
+        driver_text = strict_json_dumps(driver, indent=None) if isinstance(driver, dict) else str(driver)
         fragments = _extract_numeric_keyword_fragments(driver_text)
         verdict_fragments |= fragments
         if fragments:

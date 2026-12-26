@@ -983,7 +983,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
             and act_nd is not None and act_nd > 0
             and act_fcf2 is not None and act_fcf2 < div_val
         ):
-            severe_div = act_fcf2 <= 0 or (act_nd / max(act_fcf2, 1.0)) > 4.0
+            severe_div = act_fcf2 <= 0 or (act_nd / max(1.0, act_fcf2)) > 4.0
             flags.append(
                 RedFlag(
                     id=f"rf_div_fcf_deficit_{div_lbl}",
@@ -1272,10 +1272,10 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
         )
     rf_rule_ids = {rf.rule_id for rf in red_flags}
     if "fq_interim_001" in rf_rule_ids:
-        cash_score = min(cash_score - 0.40, 0.55)
+        cash_score = min(0.55, cash_score - 0.40)
     elif "fq_interim_002" in rf_rule_ids:
         fq2_high = any(rf.rule_id == "fq_interim_002" and rf.severity == "high" for rf in red_flags)
-        cash_score = min(cash_score - 0.35, 0.65) if fq2_high else (cash_score - 0.15)
+        cash_score = min(0.65, cash_score - 0.35) if fq2_high else (cash_score - 0.15)
     cash_score = _clamp(cash_score, 0.0, 1.0)
 
     if equity is not None and equity <= 0:
@@ -1318,15 +1318,15 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
 
     has_high_sbc = any(r.rule_id == "fq_sbc_001" and r.severity == "high" for r in red_flags)
     if has_high_sbc:
-        cash_score = min(cash_score, 0.40)
+        cash_score = min(0.40, cash_score)
 
     # earnings_quality = 应计质量 + 现金转化 + 治理基础的加权合成
     earnings_score = _clamp(0.40 * accrual_score + 0.40 * cash_score + 0.20 * gov_score, 0.0, 1.0)
 
     # red flag penalty（上限 0.25）
     penalty = min(
-        sum(0.08 if r.severity == "high" else (0.04 if r.severity == "medium" else 0.02) for r in red_flags),
         0.25,
+        sum(0.08 if r.severity == "high" else (0.04 if r.severity == "medium" else 0.02) for r in red_flags),
     )
 
     overall = _clamp(
@@ -1335,19 +1335,19 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
     )
     # Structural caps for insolvency, dual-negative loss, stale snapshots, SBC/QoE/Financial defects
     if (equity is not None and equity <= 0) or (ni is not None and ni <= 0 and ocf is not None and ocf <= 0):
-        overall = min(overall, 0.40)
+        overall = min(0.40, overall)
     if "fq_interim_004" in rf_rule_ids:
-        overall = min(overall, 0.48)
+        overall = min(0.48, overall)
     if any(r.rule_id in {"fq_qoe_001", "fq_fin_001"} and r.severity == "high" for r in red_flags):
-        overall = min(overall, 0.55)
+        overall = min(0.55, overall)
     if has_high_sbc:
-        overall = min(overall, 0.58)
+        overall = min(0.58, overall)
     if any(r.rule_id == "fq_imp_001" and r.severity == "high" for r in red_flags):
-        overall = min(overall, 0.60)
+        overall = min(0.60, overall)
     if any(r.rule_id == "fq_dil_001" and r.severity == "high" for r in red_flags):
-        overall = min(overall, 0.62)
+        overall = min(0.62, overall)
     if "fq_stale_001" in rf_rule_ids:
-        overall = min(overall, 0.74)
+        overall = min(0.74, overall)
     if archetype == "FINANCIAL":
         interim_p = payload.get("latest_interim_period")
         fin_sources = [p for p in (interim_p, latest) if isinstance(p, dict)]
@@ -1357,9 +1357,9 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
             for k in ("cet1_ratio", "comprehensive_solvency_ratio", "comprehensive_income")
         )
         if not has_fin_metrics:
-            overall = min(overall, 0.74)
+            overall = min(0.74, overall)
     if (ni is not None and ni <= 0) or (other_ar_to_assets is not None and other_ar_to_assets > 0.15):
-        overall = min(overall, 0.60)
+        overall = min(0.60, overall)
 
     return {
         "earnings_quality": round(earnings_score, 4),

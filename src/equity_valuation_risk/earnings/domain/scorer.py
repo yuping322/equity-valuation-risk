@@ -192,7 +192,7 @@ class ExpectationGapScorer:
         use_cross_section = len(passed_items) >= 3
         if use_cross_section and self.mode == "fundamental":
             # 基本面模式下使用 log1p 压缩极端增速，既防异常值主导，又避免 >=300% 标的分数完全并列
-            gap_signal = [float(np.log1p(max(0.0, min(self._calc_gap_uncapped(x[0]), 50.0)))) for x in passed_items]
+            gap_signal = [float(np.log1p(max(0.0, min(50.0, self._calc_gap_uncapped(x[0]))))) for x in passed_items]
             z_gap = self._zscore(gap_signal)
         else:
             z_gap = self._zscore([x[4] for x in passed_items]) if use_cross_section else [0.0] * len(passed_items)

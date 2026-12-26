@@ -922,7 +922,7 @@ def build_automated_qoe_bridge(
         )
         for p in buyback_periods
     )
-    equity_floor = max(equity, 1.0)
+    equity_floor = max(1.0, equity)
     repurchase_adjusted_goodwill_mode = (
         cum_treasury_stock > 0.30 * equity_floor
         or cum_3y_buybacks > 0.30 * equity_floor

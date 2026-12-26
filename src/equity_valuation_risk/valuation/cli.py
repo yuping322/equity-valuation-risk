@@ -18,7 +18,7 @@ from equity_valuation_risk.valuation.adapters.data_builder import DataBuilder
 from equity_valuation_risk.valuation.core.engine import load_input, run_valuation
 from equity_valuation_risk.valuation.reporting.batch_runner import load_batch_targets, run_batch
 from equity_valuation_risk.valuation.reporting.snapshot import diff_snapshots
-from equity_valuation_risk.common.numerics import atomic_write_json
+from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text
 
 
 def cmd_fetch(args: argparse.Namespace) -> None:
@@ -98,7 +98,7 @@ def cmd_diff(args: argparse.Namespace) -> None:
     if args.out:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(md, encoding="utf-8")
+        atomic_write_text(out_p, md)
         atomic_write_json(out_p.with_suffix(".json"), diff_obj)
         print(f"Saved diff to {out_p}")
 

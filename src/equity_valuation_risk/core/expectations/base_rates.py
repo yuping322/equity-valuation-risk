@@ -111,7 +111,7 @@ class BaseRateDistribution:
         else:
             # Ensure left tail starts at 0.0 slightly below minimum observation
             min_val = unique_points[0][0]
-            span = max(unique_points[-1][0] - min_val, 1e-4)
+            span = max(1e-4, unique_points[-1][0] - min_val)
             left_anchor = min_val - 0.01 * span
             unique_points.insert(0, (left_anchor, 0.0))
 
@@ -508,7 +508,23 @@ class BaseRateTable:
             pts_raw = raw.get("cdf_points")
             if not isinstance(pts_raw, Sequence) or isinstance(pts_raw, (str, bytes)):
                 raise ValueError(f"Invalid cdf_points for sector {key!r}")
-            cdf_points = tuple((float(pt[0]), float(pt[1])) for pt in pts_raw)
+            parsed_pts: list[tuple[float, float]] = []
+            for pt in pts_raw:
+                if not isinstance(pt, Sequence) or isinstance(pt, (str, bytes)) or len(pt) != 2:
+                    raise ValueError(f"Invalid cdf_point {pt!r} for sector {key!r}")
+                px, py = pt[0], pt[1]
+                if (
+                    isinstance(px, bool)
+                    or isinstance(py, bool)
+                    or not isinstance(px, (int, float))
+                    or not isinstance(py, (int, float))
+                ):
+                    raise ValueError(f"Non-numeric cdf_point {pt!r} for sector {key!r}")
+                fx, fy = float(px), float(py)
+                if not (math.isfinite(fx) and math.isfinite(fy)):
+                    raise ValueError(f"Non-finite cdf_point {pt!r} for sector {key!r}")
+                parsed_pts.append((fx, fy))
+            cdf_points = tuple(parsed_pts)
             aliases_raw = raw.get("aliases") or ()
             aliases = (
                 tuple(str(a) for a in aliases_raw)
@@ -516,7 +532,12 @@ class BaseRateTable:
                 else ()
             )
             sample_size_raw = raw.get("sample_size")
-            if not isinstance(sample_size_raw, (int, float)) or isinstance(sample_size_raw, bool):
+            if (
+                not isinstance(sample_size_raw, (int, float))
+                or isinstance(sample_size_raw, bool)
+                or not math.isfinite(float(sample_size_raw))
+                or sample_size_raw < 0
+            ):
                 raise ValueError(f"Invalid sample_size for sector {key!r}")
             dist = BaseRateDistribution(
                 sector_key=str(raw.get("sector_key") or key).strip().lower(),

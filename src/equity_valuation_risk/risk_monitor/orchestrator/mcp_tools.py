@@ -34,7 +34,7 @@ def risk_monitor_scan(
         lixinger=LixingerAdapter(query_fn=(lambda ep, p: {'code': 1, 'data': []}) if offline else None),
         akshare=AkShareAdapter(enabled=not offline),
     )
-    holdings = parse_portfolio(strict_json_dumps(portfolio)) if portfolio else {}
+    holdings = parse_portfolio(strict_json_dumps(portfolio, indent=None)) if portfolio else {}
     res = orch.run(
         OrchestratorConfig(
             command="scan",

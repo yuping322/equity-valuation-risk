@@ -7,6 +7,7 @@ Providers/Screener/PIT, Risk Monitor, Earnings, Presentation, and Deep Research.
 
 from __future__ import annotations
 
+import ast
 import json
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -1510,9 +1511,11 @@ def test_synthesized_evr_hardening_and_empirical_regressions() -> None:
     assert _SNAPSHOT_CACHE_VERSION == 5
 
 
-# =============================================================================
+# ======================================================================
+
 # Round 16: Canonical Period Framework, Cross-Period Isolation & Strict JSON Guards
-# =============================================================================
+# ======================================================================
+
 
 
 def test_round16_ast_no_json_dumps_without_allow_nan_false() -> None:
@@ -1766,9 +1769,11 @@ def test_round16_market_forensics_and_quarterly_drift_tushare_tags() -> None:
     assert "alerts" in drift
 
 
-# =============================================================================
+# ======================================================================
+
 # Round 17: QoE Bridge, Case Inputs, Monitoring Cross-Period & Atomic Write Guards
-# =============================================================================
+# ======================================================================
+
 
 
 def test_round17_qoe_bridge_no_cross_period_nwc_or_ytd_buyback_summing() -> None:
@@ -1855,3 +1860,175 @@ def test_round17_case_inputs_and_monitoring_tushare_tags_same_slot_yoy() -> None
     assert len(q3_26) == 1
     assert q3_26[0].period_basis == "Q3"
     assert q3_26[0].value is not None and abs(q3_26[0].value - 0.25) < 1e-6
+
+
+def test_rule14_no_unguarded_json_dumps_or_dump_across_src() -> None:
+    """CI AST Guard Rule 14: ban ALL json.dumps/json.dump without allow_nan=False across src/."""
+    src_root = Path("src/equity_valuation_risk")
+    violations: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        rel = str(py_file)
+        if rel.endswith("common/numerics.py"):
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr in ("dumps", "dump")
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "json"
+            ):
+                allow_nan_kw = [kw for kw in node.keywords if kw.arg == "allow_nan"]
+                is_false = (
+                    len(allow_nan_kw) == 1
+                    and isinstance(allow_nan_kw[0].value, ast.Constant)
+                    and allow_nan_kw[0].value.value is False
+                )
+                if not is_false:
+                    violations.append(f"{rel}:{node.lineno}")
+    assert not violations, (
+        f"Rule 14 violations (use strict_json_dumps or allow_nan=False): {violations}"
+    )
+
+
+def test_rule15_no_non_atomic_text_writes_across_src() -> None:
+    """CI AST Guard Rule 15: ban .write_text() and text-mode open(..., 'w') outside common/numerics.py."""
+    src_root = Path("src/equity_valuation_risk")
+    violations: list[str] = []
+    write_modes = {"w", "wt", "w+", "wt+", "w+t"}
+    for py_file in sorted(src_root.rglob("*.py")):
+        rel = str(py_file)
+        if rel.endswith("common/numerics.py"):
+            continue
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "write_text":
+                violations.append(f"{rel}:{node.lineno} (.write_text)")
+                continue
+            # open(path, "w") or path.open("w")
+            is_open_builtin = isinstance(func, ast.Name) and func.id == "open"
+            is_open_method = isinstance(func, ast.Attribute) and func.attr == "open"
+            if not (is_open_builtin or is_open_method):
+                continue
+            mode_val = None
+            if is_open_builtin and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+                mode_val = node.args[1].value
+            elif is_open_method and len(node.args) >= 1 and isinstance(node.args[0], ast.Constant):
+                mode_val = node.args[0].value
+            for kw in node.keywords:
+                if kw.arg == "mode" and isinstance(kw.value, ast.Constant):
+                    mode_val = kw.value.value
+            if isinstance(mode_val, str) and mode_val in write_modes:
+                violations.append(f"{rel}:{node.lineno} (open mode={mode_val!r})")
+    assert not violations, (
+        f"Rule 15 violations (use atomic_write_text): {violations}"
+    )
+
+
+def test_rule16_no_nan_bypass_max_min_float_second_arg() -> None:
+    """CI AST Guard Rule 16: ban max(var, float_const) / min(var, float_const) NaN-bypass patterns."""
+    src_root = Path("src/equity_valuation_risk")
+    violations: list[str] = []
+
+    def _is_float_literal(n: ast.AST) -> bool:
+        if isinstance(n, ast.Constant) and isinstance(n.value, float):
+            return True
+        if (
+            isinstance(n, ast.UnaryOp)
+            and isinstance(n.op, ast.USub)
+            and isinstance(n.operand, ast.Constant)
+            and isinstance(n.operand.value, float)
+        ):
+            return True
+        return False
+
+    for py_file in sorted(src_root.rglob("*.py")):
+        rel = str(py_file)
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not (isinstance(node.func, ast.Name) and node.func.id in ("max", "min")):
+                continue
+            if len(node.args) != 2 or node.keywords:
+                continue
+            a0, a1 = node.args
+            if _is_float_literal(a1) and not _is_float_literal(a0):
+                violations.append(f"{rel}:{node.lineno} ({node.func.id}(var, float))")
+    assert not violations, (
+        f"Rule 16 violations (put float literal first to prevent NaN bypass): {violations}"
+    )
+
+
+def test_round15_16_base_rates_and_charts_nan_inf_bool_hardening(tmp_path: Path) -> None:
+    """Adversarial regression tests for BaseRateTable.from_dict and generate_sensitivity_heatmap."""
+    import pytest
+
+    from equity_valuation_risk.core.expectations.base_rates import BaseRateTable
+    from equity_valuation_risk.valuation.reporting.charts import generate_sensitivity_heatmap
+
+    # 1. BaseRateTable.from_dict strictly rejects NaN/Inf/bool/malformed cdf_points and bad sample_size
+    bad_payloads = [
+        {"distributions": {"default": {"sample_size": 100, "cdf_points": [[float("nan"), 0.5], [0.1, 0.9]]}}},
+        {"distributions": {"default": {"sample_size": 100, "cdf_points": [[0.05, float("inf")], [0.1, 0.9]]}}},
+        {"distributions": {"default": {"sample_size": 100, "cdf_points": [[True, 0.5], [0.1, 0.9]]}}},
+        {"distributions": {"default": {"sample_size": 100, "cdf_points": [[0.05, False], [0.1, 0.9]]}}},
+        {"distributions": {"default": {"sample_size": 100, "cdf_points": [[0.05]]}}},
+        {"distributions": {"default": {"sample_size": float("nan"), "cdf_points": [[0.05, 0.2], [0.2, 0.9]]}}},
+        {"distributions": {"default": {"sample_size": True, "cdf_points": [[0.05, 0.2], [0.2, 0.9]]}}},
+        {"distributions": {"default": {"sample_size": -10, "cdf_points": [[0.05, 0.2], [0.2, 0.9]]}}},
+    ]
+    for bad in bad_payloads:
+        with pytest.raises(ValueError):
+            BaseRateTable.from_dict(bad)
+
+    valid_tbl = BaseRateTable.from_dict(
+        {
+            "default_key": "default",
+            "distributions": {
+                "default": {
+                    "sector_key": "default",
+                    "display_name": "Default",
+                    "sample_size": 250,
+                    "cdf_points": [[0.0, 0.2], [0.1, 0.7], [0.2, 0.95]],
+                }
+            },
+        }
+    )
+    assert valid_tbl.distributions["default"].sample_size == 250
+
+    # 2. generate_sensitivity_heatmap handles all-Inf / bool / NaN cells without crashing
+    out_inf = tmp_path / "heatmap_all_inf.png"
+    summary_inf = {
+        "meta": {"company": "InfTest"},
+        "market_outputs": {"current_price": 10.0},
+        "sensitivity": {
+            "wacc_vs_terminal_growth": {
+                "wacc_axis": [0.08, 0.09],
+                "terminal_growth_axis": [0.02, 0.03],
+                "prices": [[float("inf"), float("-inf")], [float("nan"), True]],
+            }
+        },
+    }
+    assert generate_sensitivity_heatmap(summary_inf, out_inf) is None
+
+    out_mix = tmp_path / "heatmap_mixed.png"
+    summary_mix = {
+        "meta": {"company": "MixTest"},
+        "market_outputs": {"current_price": 10.0},
+        "sensitivity": {
+            "wacc_vs_terminal_growth": {
+                "wacc_axis": [0.08, 0.09],
+                "terminal_growth_axis": [0.02, 0.03],
+                "prices": [[12.5, float("inf")], [float("nan"), 9.5]],
+            }
+        },
+    }
+    res_mix = generate_sensitivity_heatmap(summary_mix, out_mix)
+    assert res_mix == out_mix and out_mix.exists()

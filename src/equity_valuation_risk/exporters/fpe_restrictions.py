@@ -8,6 +8,7 @@ and Parquet/CSV tables. Completely decoupled from ``core/`` internals.
 from __future__ import annotations
 
 import csv
+import io
 import dataclasses
 import hashlib
 import importlib.util
@@ -16,7 +17,7 @@ import math
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from equity_valuation_risk.common.numerics import atomic_write_json
+from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text
 
 SCHEMA_VERSION = "fpe_trading_restrictions/1.0"
 
@@ -383,12 +384,12 @@ def _has_parquet_engine() -> bool:
 
 
 def _write_rows_csv(rows: list[dict[str, Any]], out: Path) -> Path:
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=_TABLE_COLUMNS)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow(row)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=_TABLE_COLUMNS, lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow(row)
+    atomic_write_text(out, buf.getvalue(), encoding="utf-8")
     return out
 
 

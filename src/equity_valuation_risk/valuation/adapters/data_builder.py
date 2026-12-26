@@ -468,7 +468,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             yr1_margin = max(-0.02, ltm_margin * 0.25)
             target_recovery = min(0.16, max(0.06, hist_med_margin * 0.80))
             m_schedule = [round(yr1_margin + (target_recovery - yr1_margin) * (i / 4.0), 4) for i in range(5)]
-            hist_cagr = min(hist_cagr, 0.08)
+            hist_cagr = min(0.08, hist_cagr)
             modeling_notes.append(
                 f"检测到强周期/养殖低谷亏损（LTM {ltm_margin*100:.1f}%，5Y中位数 {hist_med_margin*100:.1f}%），"
                 f"采用跨周期均值回归路径（{yr1_margin*100:.1f}% -> {target_recovery*100:.1f}%）。"
@@ -477,7 +477,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             yr1_margin = max(-0.06, ltm_margin * 0.45)
             target_recovery = max(0.01, min(0.10, hist_med_margin * 0.55)) if hist_med_margin > 0.02 else 0.02
             m_schedule = [round(yr1_margin + (target_recovery - yr1_margin) * (i / 4.0), 4) for i in range(5)]
-            hist_cagr = min(hist_cagr, 0.05)
+            hist_cagr = min(0.05, hist_cagr)
             modeling_notes.append(
                 f"检测到当前 LTM 经营亏损（EBIT Margin {ltm_margin*100:.1f}%），避免直接套用历史高点中位数（{hist_med_margin*100:.1f}%），"
                 f"采用渐进修复路径（{yr1_margin*100:.1f}% -> {target_recovery*100:.1f}%）并收紧增速上限。"
@@ -580,7 +580,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
         if len(vals) >= 4:
             q1 = vals[len(vals) // 4]
             q3 = vals[(3 * len(vals)) // 4]
-            iqr = max(q3 - q1, 1e-6)
+            iqr = max(1e-6, q3 - q1)
             hi_fence = q3 + 1.5 * iqr
             lo_fence = max(0.0, q1 - 1.5 * iqr)
             trimmed = [v for v in vals if lo_fence <= v <= hi_fence]

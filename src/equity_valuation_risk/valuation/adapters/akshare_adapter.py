@@ -486,7 +486,7 @@ class AkShareAdapter:
                     mv_val = finite_float(item.get("_mv_yi"))
                     if mv_val is None or mv_val <= 0:
                         return float("inf")
-                    return abs(math.log(max(mv_val, 1e-3) / target_mv_yi))
+                    return abs(math.log(max(1e-3, mv_val) / target_mv_yi))
 
                 band_tight = [c for c in with_mv if 0.2 * target_mv_yi <= float(c["_mv_yi"]) <= 5.0 * target_mv_yi]
                 if len(band_tight) >= min_peers:

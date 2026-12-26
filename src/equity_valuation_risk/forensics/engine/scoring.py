@@ -616,9 +616,9 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
 
     severe_floor = 0.0
     if points.get("st_risk", 0.0) >= 80.0:
-        severe_floor = max(severe_floor, 75.0)
+        severe_floor = max(75.0, severe_floor)
     if len(combos) >= 2:
-        severe_floor = max(severe_floor, 72.0)
+        severe_floor = max(72.0, severe_floor)
     # Acute imminent debt-default floor (e.g. Tianqi Lithium 2019-2021H1, China Eastern extreme crunch):
     # cash/short_debt < 0.25 AND debt/assets >= 78% AND losing money / OCF stress (non-defense, non-financial)
     raw_sig = payload.get("signals") or {}
@@ -630,7 +630,7 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
             and raw_debt is not None and raw_debt >= 92.0
             and points.get("ocf_ni_risk", 0.0) >= 45.0
         ):
-            severe_floor = max(severe_floor, 70.0)
+            severe_floor = max(70.0, severe_floor)
     elif profile not in ("FINANCIAL", "DEFENSE_SEASONAL"):
         raw_ni = _num(raw_sig, "net_income_ltm")
         raw_ocf = _num(raw_sig, "ocf_ltm")
@@ -639,13 +639,13 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
             and raw_debt is not None and raw_debt >= 78.0
             and points.get("ocf_ni_risk", 0.0) >= 45.0
         ):
-            severe_floor = max(severe_floor, 70.0)
+            severe_floor = max(70.0, severe_floor)
         # Extreme balance-sheet insolvency guard (v2.6): debt >= 90% + net loss
         if raw_debt is not None and raw_debt >= 90.0 and raw_ni is not None and raw_ni < 0:
             if raw_ocf is not None and raw_ocf < 0 and raw_csd is not None and raw_csd < 0.50:
-                severe_floor = max(severe_floor, 70.0)
+                severe_floor = max(70.0, severe_floor)
             else:
-                severe_floor = max(severe_floor, 56.0)
+                severe_floor = max(56.0, severe_floor)
 
     _raw_unc = _ff((payload.get("data_quality") or {}).get("uncertainty_penalty"), 0.0)
     uncertainty_penalty = max(0.0, _raw_unc if _raw_unc is not None else 0.0)
