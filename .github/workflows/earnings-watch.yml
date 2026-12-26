@@ -2,10 +2,11 @@ name: Earnings Time-Window Watch
 
 on:
   schedule:
-    # Weekday evening fast scans: 10:00, 12:00, 14:00 UTC = 18:00, 20:00, 22:00 Beijing Time
-    - cron: "0 10,12,14 * * 1-5"
-    # Weekday pre-market full 3-statement recompute: 00:00 UTC = 08:00 Beijing Time
-    - cron: "0 0 * * 1-5"
+    # Shanghai 08 full and 18/20/22 fast. Retry each slot once, keyed by receipt.
+    - cron: "3,43 0 * * 1-5"
+    - cron: "3,43 10 * * 1-5"
+    - cron: "3,43 12 * * 1-5"
+    - cron: "3,43 14 * * 1-5"
   workflow_dispatch:
     inputs:
       stage:
@@ -37,6 +38,10 @@ concurrency:
 env:
   STATE_BRANCH: evr-state
   TZ: Asia/Shanghai
+  CRON: ${{ github.event.schedule }}
+  AS_OF: ${{ inputs.as_of }}
+  STAGE: ${{ inputs.stage }}
+  DAYS: ${{ inputs.lookback_days }}
 
 jobs:
   earnings-watch:
@@ -65,22 +70,18 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: bash scripts/evr_state_sync.sh prepare evr_state "$STATE_BRANCH"
 
+      - name: Resolve Shanghai date and check successful slot
+        id: slot
+        run: python scripts/evr_schedule.py watch
+
       - name: Determine stage and run earnings watcher
         id: watch
+        if: steps.slot.outputs.skip == 'false'
         run: |
           set -euo pipefail
           mkdir -p evr_state/earnings/reports
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            STAGE="${{ github.event.inputs.stage || 'both' }}"
-          elif [ "${{ github.event.schedule }}" = "0 0 * * 1-5" ]; then
-            STAGE="full"
-          else
-            STAGE="fast"
-          fi
-          TARGET_DATE="${{ github.event.inputs.as_of }}"
-          if [ -z "$TARGET_DATE" ]; then
-            TARGET_DATE="$(TZ=Asia/Shanghai date +%F)"
-          fi
+          STAGE="${{ steps.slot.outputs.stage }}"
+          TARGET_DATE="${{ steps.slot.outputs.target_date }}"
           echo "stage=$STAGE" >> "$GITHUB_OUTPUT"
           echo "target_date=$TARGET_DATE" >> "$GITHUB_OUTPUT"
 
@@ -91,7 +92,7 @@ jobs:
             --state-dir evr_state/earnings
             --out-dir evr_state/earnings/reports
             --watchlist config/core_watchlist.json
-            --lookback-days "${{ github.event.inputs.lookback_days || '2' }}"
+            --lookback-days "${{ steps.slot.outputs.days }}"
           )
           if [ -f evr_state/weekly/latest_snapshot.json ]; then
             ARGS+=(--pool-file evr_state/weekly/latest_snapshot.json)
@@ -105,37 +106,21 @@ jobs:
           fi
           cat /tmp/earnings_stderr.log >&2
           TARGET_FLASH_JSON="evr_state/earnings/reports/earnings_flash_${TARGET_DATE}.json"
-          if [ ! -f "$TARGET_FLASH_JSON" ]; then
-            TARGET_FLASH_JSON="$(ls -1 evr_state/earnings/reports/earnings_flash_*.json 2>/dev/null | sort | tail -n 1 || true)"
+          VERIFY=1 python scripts/evr_schedule.py watch
+          SNAP_ARG=()
+          if [ -f evr_state/weekly/latest_snapshot.json ]; then
+            SNAP_ARG=(--snapshot-json evr_state/weekly/latest_snapshot.json)
           fi
-          if [ -n "$TARGET_FLASH_JSON" ] && [ -f "$TARGET_FLASH_JSON" ]; then
-            SNAP_ARG=()
-            if [ -f evr_state/weekly/latest_snapshot.json ]; then
-              SNAP_ARG=(--snapshot-json evr_state/weekly/latest_snapshot.json)
-            fi
-            python -m equity_valuation_risk.presentation.gha_summary earnings \
-              --flash-json "$TARGET_FLASH_JSON" \
-              --flash-md /tmp/earnings_flash.md \
-              "${SNAP_ARG[@]}" \
-              --earnings-reports-dir evr_state/earnings/reports \
-              --event-store-db evr_state/earnings/index.sqlite \
-              --state-dir evr_state \
-              --out-summary "$GITHUB_STEP_SUMMARY" \
-              --repo-url "${{ github.server_url }}/${{ github.repository }}" \
-              --state-branch "$STATE_BRANCH"
-            TARGET_FLASH_JSON="$TARGET_FLASH_JSON" python - <<'PYTHON'
-          import json
-          import os
-          from pathlib import Path
-          p = Path(os.environ["TARGET_FLASH_JSON"])
-          if p.is_file():
-              warnings = json.loads(p.read_text(encoding="utf-8")).get("warnings") or []
-              if any(str(w).startswith(("tushare:", "TUSHARE_TOKEN")) for w in warnings):
-                  raise SystemExit("Incomplete Tushare coverage. Check the earnings report.")
-          PYTHON
-          else
-            cat /tmp/earnings_flash.md >> "$GITHUB_STEP_SUMMARY"
-          fi
+          python -m equity_valuation_risk.presentation.gha_summary earnings \
+            --flash-json "$TARGET_FLASH_JSON" \
+            --flash-md /tmp/earnings_flash.md \
+            "${SNAP_ARG[@]}" \
+            --earnings-reports-dir evr_state/earnings/reports \
+            --event-store-db evr_state/earnings/index.sqlite \
+            --state-dir evr_state \
+            --out-summary "$GITHUB_STEP_SUMMARY" \
+            --repo-url "${{ github.server_url }}/${{ github.repository }}" \
+            --state-branch "$STATE_BRANCH"
 
       - name: Persist earnings event store & reports to ${{ env.STATE_BRANCH }}
         if: always() && steps.watch.outcome == 'success'
@@ -143,7 +128,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           WATCH_STAGE: ${{ steps.watch.outputs.stage || 'fast' }}
         run: |
-          bash scripts/evr_state_sync.sh commit evr_state "$STATE_BRANCH" "earnings(${WATCH_STAGE}): $(TZ=Asia/Shanghai date +%F) [run ${{ github.run_id }}]"
+          bash scripts/evr_state_sync.sh commit evr_state "$STATE_BRANCH" "earnings(${WATCH_STAGE}): ${{ steps.slot.outputs.target_date }} [run ${{ github.run_id }}]"
 
       - name: Write failure diagnostic summary
         if: failure()
@@ -162,7 +147,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Send webhook notification (if configured)
-        if: always()
+        if: always() && steps.slot.outputs.skip == 'false'
         continue-on-error: true
         env:
           EVR_WEBHOOK_URL: ${{ secrets.EVR_WEBHOOK_URL }}
@@ -178,7 +163,7 @@ jobs:
           WATCH_STAGE: ${{ steps.watch.outputs.stage || 'fast' }}
         run: |
           LEVEL="info"
-          TITLE="[EVR 财报监控/${WATCH_STAGE}] $(TZ=Asia/Shanghai date +%F) (${WATCH_OUTCOME})"
+          TITLE="[EVR 财报监控/${WATCH_STAGE}] ${{ steps.slot.outputs.target_date }} (${WATCH_OUTCOME})"
           if [ "$WATCH_OUTCOME" != "success" ]; then
             LEVEL="error"
           fi
@@ -189,7 +174,7 @@ jobs:
           fi
 
       - name: Upload earnings flash & official summaries
-        if: always()
+        if: always() && steps.slot.outputs.skip == 'false'
         uses: actions/upload-artifact@v4
         with:
           name: earnings-watch-${{ github.run_id }}
