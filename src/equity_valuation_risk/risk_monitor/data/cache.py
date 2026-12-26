@@ -10,7 +10,7 @@ import threading
 import time
 from pathlib import Path
 
-from equity_valuation_risk.common.numerics import strict_json_dumps
+from equity_valuation_risk.common.numerics import finite_float, strict_json_dumps
 from typing import Any
 
 
@@ -18,7 +18,8 @@ class RateLimiter:
     """Thread-safe token-bucket rate limiter."""
 
     def __init__(self, calls_per_second: float = 5.0) -> None:
-        self.min_interval = 1.0 / max(calls_per_second, 0.1)
+        cps = finite_float(calls_per_second)
+        self.min_interval = 1.0 / max(0.1, cps if cps is not None else 5.0)
         self._lock = threading.Lock()
         self._last_ts = 0.0
 

@@ -489,7 +489,6 @@ def test_valuation_engine_and_presentation_nan_safety() -> None:
 # ---------------------------------------------------------------------------
 
 def test_round4_all_float_helpers_reject_bool_nan_inf():
-    import math
     from equity_valuation_risk.deep_research.qa import _safe_float as qa_sf
     from equity_valuation_risk.earnings.storage.lixinger_provider import _to_float as earn_lix_tf
     from equity_valuation_risk.forensics.adapters.financial_fetcher import _to_float as ff_tf

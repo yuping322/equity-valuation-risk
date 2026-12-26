@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import json
+
+from equity_valuation_risk.common.numerics import strict_json_dumps
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -529,7 +531,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 ),
             )
-            print(json.dumps(report, ensure_ascii=False, indent=2))
+            print(strict_json_dumps(report))
             return 0
 
         if not args.watchlist:
@@ -563,7 +565,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.output_format == "markdown" and not args.plan_only:
             print(render_clearance_markdown(result))
         else:
-            print(json.dumps(result, ensure_ascii=False, indent=2))
+            print(strict_json_dumps(result))
         return 0
     finally:
         cache.close()

@@ -15,8 +15,6 @@ Legacy domain subcommands (preserved for backward compatibility):
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import strip_exchange_suffix
-
 import argparse
 import inspect
 import json
@@ -26,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from equity_valuation_risk import __version__
+from equity_valuation_risk.common.numerics import strip_exchange_suffix
 
 
 def _print_help() -> None:

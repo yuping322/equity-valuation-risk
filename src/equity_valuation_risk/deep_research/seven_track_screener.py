@@ -317,6 +317,8 @@ class SevenTrackConfig:
     track_f_max_debt_ratio: float = 0.50
     track_f_max_goodwill_to_equity: float = 0.25
     track_f_max_ps: float = 15.0
+    track_f_max_pe: float = 200.0
+    track_f_min_profitable_ocf_to_ni: float = 0.0
 
     # Track K (Cyclical Bottom / Distressed Turnaround)
     track_k_max_pb: float = 1.8
@@ -325,6 +327,8 @@ class SevenTrackConfig:
     track_k_max_goodwill_to_equity: float = 0.30
     track_k_min_gm_chg_pp: float = 1.0
     track_k_min_inflection_yoy_pct: float = 15.0
+    track_k_max_pe: float = 200.0
+    track_k_min_roic_pct: float = 0.0
 
     @classmethod
     def with_turnaround(cls, **kwargs: Any) -> SevenTrackConfig:
@@ -591,6 +595,8 @@ def _eval_track_f(
     dr = _finite(c.debt_ratio)
     gw = _finite(c.goodwill_to_equity)
     ps = _finite(c.ps_ttm)
+    pe = _finite(c.pe_ttm)
+    ocf_ni = _finite(c.ocf_to_ni)
     if (
         rd is None or rd < cfg.track_f_min_rd_ratio_pct
         or gm is None or gm < cfg.track_f_min_gm_pct
@@ -601,6 +607,13 @@ def _eval_track_f(
         or dr is None or dr < 0.0 or dr > cfg.track_f_max_debt_ratio
         or (gw is not None and (gw < 0.0 or gw > cfg.track_f_max_goodwill_to_equity))
         or ps is None or cfg.track_f_max_ps <= 0.0 or not (0.0 < ps <= cfg.track_f_max_ps)
+        or (pe is not None and pe > cfg.track_f_max_pe)
+        or (
+            pe is not None
+            and pe > 0.0
+            and ocf_ni is not None
+            and ocf_ni < cfg.track_f_min_profitable_ocf_to_ni
+        )
     ):
         return None
     score = (
@@ -632,12 +645,16 @@ def _eval_track_k(
     q_dedt_yoy = _finite(c.q_dedt_yoy_pct)
     dedt_yoy = _finite(c.dedt_yoy_pct)
     rev_yoy = _finite(c.rev_yoy_pct)
+    pe = _finite(c.pe_ttm)
+    roic = _finite(c.roic_pct)
 
     # Hygiene & survival floor
     if (
         eq is None or eq <= 0.0
         or dr is None or dr < 0.0 or dr > cfg.track_k_max_debt_ratio
         or (gw is not None and (gw < 0.0 or gw > cfg.track_k_max_goodwill_to_equity))
+        or (pe is not None and pe > cfg.track_k_max_pe)
+        or (roic is not None and roic < cfg.track_k_min_roic_pct)
     ):
         return None
 

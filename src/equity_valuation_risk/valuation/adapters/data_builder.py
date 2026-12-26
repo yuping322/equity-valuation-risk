@@ -603,7 +603,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
     industry_model_type, model_weights, routing_notes = infer_industry_routing(industry_name, company_name=company_name, symbol=symbol)
     rf_spot = safe_float(bundle.get("risk_free_rate"), 0.022)
     # Use a long-term normalized risk-free floor (2.2% for CN) in perpetual DCF discounting to avoid spot deflation distortion
-    rf = max(rf_spot, 0.022) if market == "CN" else max(rf_spot, 0.030)
+    rf = max(0.022, rf_spot) if market == "CN" else max(0.030, rf_spot)
     erp = 0.060 if market == "CN" else 0.050
     beta = _infer_sector_beta(industry_name)
     total_debt_m = debt_m + lease_m

@@ -7,7 +7,13 @@ preserving complete independence of every underlying EVR module (``core``,
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import strip_exchange_suffix, atomic_write_json, safe_int
+from equity_valuation_risk.common.numerics import (
+    atomic_write_json,
+    finite_float,
+    is_cn_st_name,
+    safe_int,
+    strip_exchange_suffix,
+)
 
 import json
 import re
@@ -367,13 +373,20 @@ def ledger_to_risk_monitor_features(
     clean_name = str(canonical.name or "").strip()
     is_st_flag = bool(
         gov.is_st
-        or bool(_CN_ST_NAME_RE.search(clean_name))
+        or is_cn_st_name(clean_name)
         or "退" in clean_name
     )
 
     neg_profit_streak = 0
     for p in reversed(eval_periods):
-        eff_ni = min(p.net_profit_parent, p.deducted_net_profit) if p.deducted_net_profit != 0.0 else p.net_profit_parent
+        np_p = finite_float(p.net_profit_parent)
+        ded_p = finite_float(p.deducted_net_profit)
+        if np_p is None and ded_p is None:
+            break
+        if np_p is not None and ded_p is not None and ded_p != 0.0:
+            eff_ni = min(np_p, ded_p)
+        else:
+            eff_ni = np_p if np_p is not None else (ded_p if ded_p is not None else 0.0)
         if eff_ni < 0:
             neg_profit_streak += 1
         else:
@@ -391,70 +404,105 @@ def ledger_to_risk_monitor_features(
                 AuditOpinionType.QUALIFIED,
             )
         ),
-        "pledge_ratio_controller": _fv(round(max(gov.pledge_ratio_pct, 0.0) / 100.0, 4)),
+        "pledge_ratio_controller": _fv(
+            round(max(0.0, finite_float(gov.pledge_ratio_pct) or 0.0) / 100.0, 4)
+            if finite_float(gov.pledge_ratio_pct) is not None
+            else None
+        ),
     }
 
-    if latest.total_assets > 0:
-        features["net_assets_negative"] = _fv(bool(latest.parent_equity <= 0))
+    ta_val = finite_float(latest.total_assets)
+    peq_val = finite_float(latest.parent_equity)
+    if ta_val is not None and ta_val > 0 and peq_val is not None:
+        features["net_assets_negative"] = _fv(bool(peq_val <= 0))
 
-    if latest.revenue > 0:
-        rev_below = bool(market == "CN" and latest.revenue < 3e8)
+    rev_val = finite_float(latest.revenue)
+    if rev_val is not None and rev_val > 0:
+        rev_below = bool(market == "CN" and rev_val < 3e8)
         features["operating_revenue_below_threshold"] = _fv(rev_below)
 
-    if latest.parent_equity > 0:
-        features["goodwill_to_equity"] = _fv(round(max(latest.goodwill, 0.0) / latest.parent_equity, 4))
-    elif latest.goodwill > 0:
+    gw_val = finite_float(latest.goodwill)
+    if peq_val is not None and peq_val > 0 and gw_val is not None:
+        features["goodwill_to_equity"] = _fv(round(max(0.0, gw_val) / peq_val, 4))
+    elif gw_val is not None and gw_val > 0:
         features["goodwill_to_equity"] = _fv(1.0)
 
-    if prev is not None and abs(prev.net_profit_parent) > 0:
+    latest_np = finite_float(latest.net_profit_parent)
+    prev_np = finite_float(prev.net_profit_parent) if prev is not None else None
+    if latest_np is not None and prev_np is not None and abs(prev_np) > 0:
         features["profit_growth_yoy"] = _fv(
-            round((latest.net_profit_parent - prev.net_profit_parent) / abs(prev.net_profit_parent), 4)
+            round((latest_np - prev_np) / abs(prev_np), 4)
         )
 
-    if latest.net_profit_parent > 0:
+    ocf_val = finite_float(latest.ocf)
+    if latest_np is not None and latest_np > 0 and ocf_val is not None:
         features["cashflow_to_netprofit_ttm"] = _fv(
-            round(latest.ocf / latest.net_profit_parent, 4)
+            round(ocf_val / latest_np, 4)
         )
 
-    if gov.pledge_near_liquidation_pct > 0:
+    near_liq = finite_float(gov.pledge_near_liquidation_pct)
+    if near_liq is not None and near_liq > 0:
         features["distance_to_margin_call"] = _fv(
-            round(max(0.01, 0.12 - gov.pledge_near_liquidation_pct / 100.0), 4)
+            round(max(0.01, 0.12 - near_liq / 100.0), 4)
         )
 
     mkt = canonical.market_data
     if mkt is not None:
-        if mkt.adv_20d > 0:
-            features["avg_turnover_value_20d"] = _fv(round(mkt.adv_20d, 2))
-            features["adv20"] = _fv(round(mkt.adv_20d, 2))
-        if mkt.float_market_cap > 0:
-            features["current_float_mktcap"] = _fv(round(mkt.float_market_cap, 2))
-            if mkt.market_cap > 0:
-                features["free_float_ratio"] = _fv(round(min(1.0, mkt.float_market_cap / mkt.market_cap), 4))
-        if mkt.price_return_5d is not None:
-            features["price_return_5d"] = _fv(round(mkt.price_return_5d, 4))
-            features["pledge_warning_announcement"] = _fv(bool(gov.pledge_near_liquidation_pct > 0.0))
+        adv_20d = finite_float(mkt.adv_20d)
+        if adv_20d is not None and adv_20d > 0:
+            features["avg_turnover_value_20d"] = _fv(round(adv_20d, 2))
+            features["adv20"] = _fv(round(adv_20d, 2))
+        float_mcap = finite_float(mkt.float_market_cap)
+        mcap = finite_float(mkt.market_cap)
+        if float_mcap is not None and float_mcap > 0:
+            features["current_float_mktcap"] = _fv(round(float_mcap, 2))
+            if mcap is not None and mcap > 0:
+                features["free_float_ratio"] = _fv(round(min(1.0, float_mcap / mcap), 4))
+        pr5 = finite_float(mkt.price_return_5d)
+        if pr5 is not None:
+            features["price_return_5d"] = _fv(round(pr5, 4))
+            features["pledge_warning_announcement"] = _fv(
+                bool(near_liq is not None and near_liq > 0.0)
+            )
 
-    if gov.lockup_data_verified or gov.lockup_unlock_90d_pct > 0:
-        features["unlock_ratio_90d"] = _fv(round(max(gov.lockup_unlock_90d_pct, 0.0) / 100.0, 4))
-        features["unlock_value_to_adv20"] = _fv(round(max(gov.lockup_unlock_adv_multiple, 0.0), 4))
-        days_unlock = gov.days_to_next_unlock if gov.days_to_next_unlock is not None else (999 if gov.lockup_unlock_90d_pct <= 0 else 30)
-        features["days_to_unlock"] = _fv(int(days_unlock))
-    elif gov.lockup_unlock_adv_multiple > 0:
-        features["unlock_value_to_adv20"] = _fv(round(gov.lockup_unlock_adv_multiple, 4))
+    unlock_90 = finite_float(gov.lockup_unlock_90d_pct)
+    unlock_adv = finite_float(gov.lockup_unlock_adv_multiple)
+    if gov.lockup_data_verified or (unlock_90 is not None and unlock_90 > 0):
+        if unlock_90 is not None:
+            features["unlock_ratio_90d"] = _fv(round(max(0.0, unlock_90) / 100.0, 4))
+        if unlock_adv is not None:
+            features["unlock_value_to_adv20"] = _fv(round(max(0.0, unlock_adv), 4))
+        days_unlock = (
+            gov.days_to_next_unlock
+            if gov.days_to_next_unlock is not None
+            else (999 if (unlock_90 is None or unlock_90 <= 0) else 30)
+        )
+        days_unlock_f = finite_float(days_unlock)
+        if days_unlock_f is not None:
+            features["days_to_unlock"] = _fv(int(days_unlock_f))
+    elif unlock_adv is not None and unlock_adv > 0:
+        features["unlock_value_to_adv20"] = _fv(round(unlock_adv, 4))
 
-    if gov.holdertrade_data_verified or gov.major_holder_reduction_pct > 0:
-        red_ratio = round(max(gov.major_holder_reduction_pct, 0.0) / 100.0, 4)
-        features["planned_reduction_ratio"] = _fv(red_ratio)
-        features["major_holder_reduction_plan_ratio"] = _fv(red_ratio)
-        red_days = gov.reduction_pressure_days if gov.reduction_pressure_days is not None else 0.0
-        features["reduction_pressure_days"] = _fv(round(max(red_days, 0.0), 2))
+    holder_red = finite_float(gov.major_holder_reduction_pct)
+    if gov.holdertrade_data_verified or (holder_red is not None and holder_red > 0):
+        if holder_red is not None:
+            red_ratio = round(max(0.0, holder_red) / 100.0, 4)
+            features["planned_reduction_ratio"] = _fv(red_ratio)
+            features["major_holder_reduction_plan_ratio"] = _fv(red_ratio)
+        red_days = finite_float(gov.reduction_pressure_days)
+        features["reduction_pressure_days"] = _fv(
+            round(max(0.0, red_days if red_days is not None else 0.0), 2)
+        )
 
-    if gov.controller_stability_gap is not None:
-        features["controller_stability_gap"] = _fv(round(gov.controller_stability_gap, 4))
-    if gov.top10_holder_turnover_4q is not None:
-        features["top10_holder_turnover_4q"] = _fv(round(gov.top10_holder_turnover_4q, 4))
-    if gov.institutional_holder_ratio_change_4q is not None:
-        features["institutional_holder_ratio_change_4q"] = _fv(round(gov.institutional_holder_ratio_change_4q, 4))
+    ctrl_gap = finite_float(gov.controller_stability_gap)
+    if ctrl_gap is not None:
+        features["controller_stability_gap"] = _fv(round(ctrl_gap, 4))
+    top10_turn = finite_float(gov.top10_holder_turnover_4q)
+    if top10_turn is not None:
+        features["top10_holder_turnover_4q"] = _fv(round(top10_turn, 4))
+    inst_chg = finite_float(gov.institutional_holder_ratio_change_4q)
+    if inst_chg is not None:
+        features["institutional_holder_ratio_change_4q"] = _fv(round(inst_chg, 4))
 
     if extra_features:
         for k, v in extra_features.items():

@@ -843,7 +843,7 @@ def assemble_forensics_input(
                 signals["broker_prop_to_equity"] = round(fin_inv / eq, 3)
             agent_sec = latest.get("agent_trade_security")
             if agent_sec is not None and ta is not None and eq is not None and eq > 0:
-                signals["broker_adjusted_leverage"] = round(max(ta - agent_sec, 0.0) / eq, 3)
+                signals["broker_adjusted_leverage"] = round(max(0.0, ta - agent_sec) / eq, 3)
 
     # Automatic ST / negative-equity delisting redline detection
     clean_name = name.strip()

@@ -12,8 +12,6 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
-import numpy as np
-import pandas as pd
 
 from equity_valuation_risk.common.numerics import (
     atomic_write_json,
@@ -1280,3 +1278,233 @@ def test_round11_event_store_busy_timeout_and_cache_strict_json(tmp_path: Path):
         cache.set("k1", {"val": float("nan"), "inf": float("inf"), "ok": 1.5}, ttl_seconds=60)
         got = cache.get("k1")
         assert got == {"val": None, "inf": None, "ok": 1.5}
+
+
+def test_rule13_no_print_json_dumps_without_allow_nan_false() -> None:
+    """CI AST Guard Rule 13: ban print(json.dumps(...)) without allow_nan=False across src/."""
+    import ast
+
+    violations: list[str] = []
+    src_root = Path(__file__).resolve().parents[1] / "src" / "equity_valuation_risk"
+    for py_file in sorted(src_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            if not (isinstance(node.func, ast.Name) and node.func.id == "print"):
+                continue
+            for arg in node.args:
+                if (
+                    isinstance(arg, ast.Call)
+                    and isinstance(arg.func, ast.Attribute)
+                    and arg.func.attr == "dumps"
+                    and isinstance(arg.func.value, ast.Name)
+                    and arg.func.value.id == "json"
+                ):
+                    has_allow_nan_false = any(
+                        kw.arg == "allow_nan"
+                        and isinstance(kw.value, ast.Constant)
+                        and kw.value.value is False
+                        for kw in arg.keywords
+                    )
+                    if not has_allow_nan_false:
+                        rel = py_file.relative_to(src_root.parent)
+                        violations.append(f"{rel}:{node.lineno}")
+    assert not violations, f"Rule 13 violations (use strict_json_dumps or allow_nan=False): {violations}"
+
+
+def test_rounds_12_to_14_feature_value_rate_limiter_expectations_and_monitoring(tmp_path: Path) -> None:
+    """Verify Rounds 12-14 invariants: FeatureValue, RateLimiter, Expectations NaN/Inf, Monitoring."""
+    import math
+    import pytest
+
+    from equity_valuation_risk.core.expectations.engine import (
+        compute_transparent_wacc,
+        forward_dcf_enterprise_value,
+    )
+    from equity_valuation_risk.providers.cache import RateLimiter as ProviderRateLimiter
+    from equity_valuation_risk.research.monitoring import ThesisIndicator, ThesisRecord, save_thesis_ledger
+    from equity_valuation_risk.risk_monitor.data.cache import RateLimiter as RMRateLimiter
+    from equity_valuation_risk.risk_monitor.engine.registry import FeatureValue
+
+    # FeatureValue.__post_init__ coerces NaN/Inf floats to None + quality="missing"
+    fv_nan = FeatureValue(value=float("nan"), source="test")
+    assert fv_nan.value is None and fv_nan.quality == "missing"
+    fv_inf = FeatureValue(value=float("-inf"), source="test")
+    assert fv_inf.value is None and fv_inf.quality == "missing"
+    fv_ok = FeatureValue(value=1.25, source="test")
+    assert fv_ok.value == 1.25 and fv_ok.quality == "ok"
+
+    # RateLimiter guards against NaN/Inf calls_per_second
+    rl1 = ProviderRateLimiter(float("nan"))
+    assert math.isfinite(rl1.min_interval) and rl1.min_interval > 0.0
+    rl2 = RMRateLimiter(float("inf"))
+    assert math.isfinite(rl2.min_interval) and rl2.min_interval > 0.0
+
+    # Expectations WACC & DCF guard against NaN/Inf
+    wacc, _ = compute_transparent_wacc(float("nan"), float("inf"), float("inf"), float("inf"))
+    assert math.isfinite(wacc) and 0.06 <= wacc <= 0.14
+    with pytest.raises(ValueError):
+        forward_dcf_enterprise_value(100.0, 0.05, float("nan"), 5, 0.02)
+
+    # ThesisIndicator.from_dict rejects NaN/Inf thresholds
+    with pytest.raises(ValueError):
+        ThesisIndicator.from_dict({
+            "indicator_id": "ind1",
+            "metric": "gross_margin",
+            "period_basis": "annual",
+            "operator": "gte",
+            "threshold": float("nan"),
+        })
+
+    # save_thesis_ledger writes cleanly via atomic_write_json
+    rec = ThesisRecord(
+        thesis_id="th-1",
+        instrument_id="CN:600519",
+        claim="Test thesis",
+        owner="analyst",
+        expires_at="2027-12-25",
+    )
+    out_p = save_thesis_ledger(tmp_path, rec)
+    assert out_p.exists()
+
+
+def test_synthesized_evr_hardening_and_empirical_regressions() -> None:
+    import pytest
+
+    from equity_valuation_risk.core.expectations.engine import evaluate_expectations
+    from equity_valuation_risk.core.forecast import ScenarioForecastInput
+    from equity_valuation_risk.core.ledger import (
+        AccountingArchetype,
+        CanonicalFinancialLedger,
+        FinancialPeriod,
+        MarketSnapshot,
+    )
+    from equity_valuation_risk.core.verdict import GateAction, GateResult, NormalizedFinancials
+    from equity_valuation_risk.deep_research.seven_track_screener import (
+        SevenTrackCandidateInput,
+        SevenTrackConfig,
+        _eval_track_f,
+    )
+    from equity_valuation_risk.providers.market_snapshot import _SNAPSHOT_CACHE_VERSION
+    from equity_valuation_risk.providers.tushare_provider import _effective_control_stakes
+
+    # 1. ScenarioForecastInput rejects bool and NaN
+    valid_kwargs: dict = {
+        "scenario": "base",
+        "base_year": 2025,
+        "segments": (),
+        "opex_ratio_by_year": {2026: 0.5},
+        "tax_rate": 0.25,
+        "da_ratio_of_revenue": 0.05,
+        "total_capex_by_year": {2026: 1.0},
+        "nwc_ratio_of_revenue": 0.1,
+        "base_nwc": 0.0,
+        "base_net_debt": 0.0,
+        "diluted_shares": 100.0,
+        "wacc": 0.09,
+        "terminal_growth": 0.02,
+    }
+    ScenarioForecastInput(**valid_kwargs)
+    with pytest.raises(ValueError):
+        ScenarioForecastInput(**{**valid_kwargs, "da_ratio_of_revenue": float("nan")})
+    with pytest.raises(ValueError):
+        ScenarioForecastInput(**{**valid_kwargs, "base_net_debt": True})
+
+    # 2. _effective_control_stakes filters nominees and merges exact-ratio same-group entries
+    stakes = _effective_control_stakes([
+        ("香港中央结算有限公司", 18.0, "境外法人"),
+        ("中远海运集团有限公司", 20.0, "国有法人"),
+        ("中远海运控股子公司", 20.0, "国有法人"),
+        ("中国证券金融股份有限公司", 3.0, "国有法人"),
+    ])
+    assert stakes[0][1] == pytest.approx(40.0)
+    assert stakes[1][0] == "中国证券金融股份有限公司"
+
+    # 3. clean_roic <= 0 blocks GROWTH_PRICED_IN even with expanding FY earnings
+    ledger = CanonicalFinancialLedger(
+        instrument_id="CN:000001",
+        symbol="000001.SZ",
+        name="测试股",
+        as_of="2026-12-25",
+        archetype=AccountingArchetype.INDUSTRIAL,
+        periods=[
+            FinancialPeriod(
+                report_period="2024-12-31",
+                published_date="2025-04-01",
+                known_at="2025-04-01",
+                revenue=1000.0,
+                operating_profit=120.0,
+                net_profit_parent=100.0,
+                ocf=110.0,
+                period_type="FY",
+            ),
+            FinancialPeriod(
+                report_period="2025-12-31",
+                published_date="2026-04-01",
+                known_at="2026-04-01",
+                revenue=1500.0,
+                operating_profit=200.0,
+                net_profit_parent=160.0,
+                ocf=170.0,
+                period_type="FY",
+            ),
+        ],
+        market_data=MarketSnapshot(
+            as_of="2026-12-25",
+            price=20.0,
+            shares_outstanding=100.0,
+            market_cap=2000.0,
+            pe_ttm=10.0,
+            pb=1.1,
+            risk_free_rate_10y=0.025,
+        ),
+    )
+    norm_neg_roic = NormalizedFinancials(
+        clean_unrestricted_cash=100.0,
+        clean_debt=0.0,
+        clean_net_debt=0.0,
+        clean_tangible_equity=800.0,
+        clean_nopat=50.0,
+        clean_fcf=40.0,
+        clean_invested_capital=1000.0,
+        clean_roic=-0.02,
+        maintenance_capex=10.0,
+        adjustments=[],
+        archetype_supported=True,
+    )
+    gate_pass = GateResult(
+        action=GateAction.PASS,
+        max_weight_cap=0.10,
+        fragility_score=10.0,
+        band="LOW",
+        veto_reasons=[],
+        warnings=[],
+        triggered_rules=[],
+        combo_triggers=[],
+    )
+    ev = evaluate_expectations(ledger, norm_neg_roic, gate_pass, decision_at="2026-12-25")
+    assert ev.regime_label == "VALUE_TRAP"
+
+    # 4. Track F rejects profitable company with negative ocf_to_ni
+    cfg = SevenTrackConfig()
+    f_bad_ocf = SevenTrackCandidateInput(
+        ticker="688002.SH",
+        name="负现金流盈利科技",
+        evr_gate="PASS",
+        parent_equity=1e9,
+        debt_ratio=0.20,
+        goodwill_to_equity=0.05,
+        net_cash=3e8,
+        rd_ratio_pct=20.0,
+        gross_margin_pct=60.0,
+        gross_margin_chg_pp=1.0,
+        rev_yoy_pct=25.0,
+        ps_ttm=8.0,
+        pe_ttm=30.0,
+        ocf_to_ni=-0.5,
+    )
+    assert _eval_track_f(f_bad_ocf, cfg) is None
+
+    # 5. Snapshot cache version bumped to 5
+    assert _SNAPSHOT_CACHE_VERSION == 5

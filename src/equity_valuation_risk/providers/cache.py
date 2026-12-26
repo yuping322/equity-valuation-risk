@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 
-from equity_valuation_risk.common.numerics import strict_json_dumps
+from equity_valuation_risk.common.numerics import finite_float, strict_json_dumps
 import sqlite3
 import threading
 import time
@@ -17,7 +17,8 @@ class RateLimiter:
     """Thread-safe minimum-interval rate limiter for outbound API requests."""
 
     def __init__(self, calls_per_second: float = 5.0) -> None:
-        self.calls_per_second = max(float(calls_per_second), 0.1)
+        cps = finite_float(calls_per_second)
+        self.calls_per_second = max(0.1, cps if cps is not None else 5.0)
         self.min_interval = 1.0 / self.calls_per_second
         self._lock = threading.Lock()
         self._last_ts = 0.0

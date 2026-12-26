@@ -28,7 +28,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from equity_valuation_risk.common.numerics import safe_int, atomic_write_json
+from equity_valuation_risk.common.numerics import atomic_write_json, safe_int, strict_json_dumps
 
 _COMMON_NAME_TICKER_MAP = {
     "宁德时代": "300750",
@@ -2381,5 +2381,5 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         evr_verdict_path=args.evr_verdict,
         write_report=True,
     )
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(strict_json_dumps(report))
     return 0 if report["qa_verdict"] in ("Pass", "Pass with Issues") else 2

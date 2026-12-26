@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import csv
 import json
-import sys
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -135,7 +134,6 @@ NEW_100_POOL: List[Tuple[str, str, str]] = [
 
 def main() -> None:
     root = Path("./outputs/forensics_benchmarks")
-    val_csv = root / "downloads" / "batch_100_valuation_v4.csv"
     cache_dir = Path("/tmp/ff_cache")
     out_dir = root / "artifacts" / "file_generation" / "ttl=63d" / "output"
     inter_dir = root / "artifacts" / "file_generation" / "ttl=63d" / "intermediate" / "peer_211"

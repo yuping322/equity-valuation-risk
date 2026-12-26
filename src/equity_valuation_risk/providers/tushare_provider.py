@@ -104,6 +104,46 @@ def _fmt_ymd_iso(raw: Any) -> str:
     return s
 
 
+def _is_nominee_holder(hname: str) -> bool:
+    low = hname.lower().replace(" ", "")
+    return any(
+        tok in low
+        for tok in (
+            "hkscc",
+            "香港中央结算",
+            "中央证券登记",
+            "中国证券登记结算",
+            "中央结算",
+        )
+    )
+
+
+def _effective_control_stakes(
+    top_rows: list[tuple[str, float, str]],
+) -> list[tuple[str, float]]:
+    """Compute effective shareholder stakes for control-stability gap.
+
+    Filters omnibus/nominee clearing accounts (e.g. HKSCC) and merges
+    exact-ratio same-group parent/subsidiary entries sharing a 4-char prefix.
+    """
+    non_nom = [(n, r) for n, r, _ in top_rows if not _is_nominee_holder(n)]
+    base = non_nom if non_nom else [(n, r) for n, r, _ in top_rows]
+    merged: list[tuple[str, float]] = []
+    for hname, hr in base:
+        prefix = hname[:4] if len(hname) >= 4 else ""
+        if (
+            merged
+            and prefix
+            and merged[-1][0].startswith(prefix)
+            and abs(merged[-1][1] - hr) <= 1e-3
+        ):
+            merged[-1] = (merged[-1][0], merged[-1][1] + hr)
+        else:
+            merged.append((hname, hr))
+    merged.sort(key=lambda x: -x[1])
+    return merged
+
+
 def _is_st_name(name: str) -> bool:
     raw = str(name or "").strip()
     compact = raw.upper().replace(" ", "")
@@ -897,10 +937,13 @@ class TushareProvider:
                 return items[:10]
 
             lat_top = _clean_top10(by_end[latest_end])
-            if len(lat_top) >= 2:
-                controller_stability_gap = round(max(0.0, (lat_top[0][1] - lat_top[1][1]) / 100.0), 4)
-            elif len(lat_top) == 1:
-                controller_stability_gap = round(max(0.0, lat_top[0][1] / 100.0), 4)
+            eff_stakes = _effective_control_stakes(lat_top)
+            if len(eff_stakes) >= 2:
+                controller_stability_gap = round(
+                    max(0.0, (eff_stakes[0][1] - eff_stakes[1][1]) / 100.0), 4
+                )
+            elif len(eff_stakes) == 1:
+                controller_stability_gap = round(max(0.0, eff_stakes[0][1] / 100.0), 4)
 
             # Find reference quarter ~4 quarters (~300-450 days) prior
             lat_dt = date.fromisoformat(latest_end)

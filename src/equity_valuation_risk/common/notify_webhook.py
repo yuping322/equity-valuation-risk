@@ -14,6 +14,8 @@ import hashlib
 import hmac
 import http.client
 import json
+
+from equity_valuation_risk.common.numerics import strict_json_dumps
 import os
 import re
 import time
@@ -332,7 +334,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_chars=ns.max_chars,
         )
         if not url and not ns.dry_run:
-            print(json.dumps({"sent": False, "skipped": True, "reason": "no_webhook_configured"}, ensure_ascii=False))
+            print(strict_json_dumps({"sent": False, "skipped": True, "reason": "no_webhook_configured"}, indent=None))
             return 0
 
         if ns.dry_run:
@@ -344,7 +346,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 level=ns.level,
                 secret=secret,
             )
-            print(json.dumps({"dry_run": True, "webhook_type": preview_type, "payload": payload}, ensure_ascii=False, indent=2, allow_nan=False))
+            print(strict_json_dumps({"dry_run": True, "webhook_type": preview_type, "payload": payload}, ensure_ascii=False, indent=2))
             return 0
 
         result = send_webhook(
@@ -356,10 +358,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             level=ns.level,
         )
     except ValueError as exc:
-        print(json.dumps({"sent": False, "error": redact_secrets(str(exc))}, ensure_ascii=False))
+        print(strict_json_dumps({"sent": False, "error": redact_secrets(str(exc))}, indent=None))
         return 1 if ns.strict else 0
 
-    print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+    print(strict_json_dumps(result, ensure_ascii=False, indent=None))
     if ns.strict and not result.get("sent"):
         return 1
     return 0

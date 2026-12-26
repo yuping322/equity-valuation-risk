@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import csv
 import json
-import os
-import sys
 import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed

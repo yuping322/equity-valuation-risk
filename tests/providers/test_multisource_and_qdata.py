@@ -301,7 +301,7 @@ def test_qdata_provider_end_to_end_and_composite_enrichment(tmp_path: Path) -> N
                 "data_sources": ["eastmoney"],
             }
 
-    comp = CompositeProvider(primary=qd, fallback=_FakeGovFallback())
+    comp = CompositeProvider(primary=qd, fallback=_FakeGovFallback(), enrich_governance=True)
     merged = comp.fetch_ledger("600546.SH", as_of="2026-12-23")
     assert merged["name"] == "山煤国际"
     assert merged["governance"]["is_st"] is False
@@ -419,3 +419,132 @@ def test_b6_b7_qdata_restatement_merge_nan_safe_and_fail_closed_pit(
     assert p["revenue"] == pytest.approx(120.0)
     assert p["operating_profit"] == pytest.approx(25.0)
     assert p["published_date"] == "2026-04-28"
+
+
+def test_p1_composite_offline_no_fallback_and_rejects_live_leak_for_historical_as_of() -> None:
+    class _CompletePrimary:
+        is_available = True
+
+        def fetch_ledger(self, symbol: str, as_of: str, lookback_years: int = 5) -> dict[str, Any]:
+            return {
+                "symbol": symbol,
+                "code": "600546",
+                "name": "600546",
+                "periods": [{"report_period": "2023-12-31", "revenue": 100.0}],
+                "governance": {},
+                "market_data": {"as_of": as_of, "price": 12.50},
+                "data_sources": ["qdata"],
+                "provenance": {"warnings": []},
+            }
+
+    class _ExplodingFallback:
+        is_available = True
+
+        def fetch_ledger(self, symbol: str, as_of: str, lookback_years: int = 5) -> dict[str, Any]:
+            raise AssertionError("Fallback must not be called when primary has periods + price")
+
+    comp_offline = CompositeProvider(primary=_CompletePrimary(), fallback=_ExplodingFallback())
+    out_offline = comp_offline.fetch_ledger("600546.SH", as_of="2024-06-28")
+    assert out_offline["market_data"]["price"] == pytest.approx(12.50)
+
+    class _NoPricePrimary:
+        is_available = True
+
+        def fetch_ledger(self, symbol: str, as_of: str, lookback_years: int = 5) -> dict[str, Any]:
+            return {
+                "symbol": symbol,
+                "code": "600546",
+                "name": "600546",
+                "periods": [{"report_period": "2023-12-31", "revenue": 100.0}],
+                "governance": {},
+                "market_data": {"as_of": as_of, "price": 0.0},
+                "data_sources": ["qdata"],
+                "provenance": {"warnings": []},
+            }
+
+    class _LiveLeakFallback:
+        is_available = True
+
+        def fetch_ledger(self, symbol: str, as_of: str, lookback_years: int = 5) -> dict[str, Any]:
+            return {
+                "symbol": symbol,
+                "market_data": {"as_of": "2026-12-25", "price": 99.99},
+                "provenance": {
+                    "warnings": [
+                        "eastmoney:push2 quote reflects latest market snapshot rather than historical as_of price"
+                    ]
+                },
+                "data_sources": ["eastmoney"],
+            }
+
+    comp_guard = CompositeProvider(primary=_NoPricePrimary(), fallback=_LiveLeakFallback())
+    out_guard = comp_guard.fetch_ledger("600546.SH", as_of="2024-06-28")
+    assert out_guard["market_data"]["price"] == pytest.approx(0.0)
+    assert any("rejected live/future fallback" in w for w in out_guard["provenance"]["warnings"])
+
+
+def test_p1_qdata_bare_6digit_symbol_fallback() -> None:
+    import pandas as pd
+
+    queried: list[tuple[str, tuple[str, ...]]] = []
+
+    class _BareCodeClient:
+        resolved_snapshot_id = "snap-bare"
+
+        def query(self, q: Any) -> Any:
+            queried.append((q.dataset, tuple(q.instruments)))
+            if q.dataset == "financial_income" and tuple(q.instruments) == ("600546",):
+                df = pd.DataFrame(
+                    [
+                        {
+                            "report_date": "2025-12-31",
+                            "pub_date": "2026-04-20",
+                            "total_revenue": 250e8,
+                        }
+                    ]
+                )
+                return type("Res", (), {"data": df})()
+            return type("Res", (), {"data": pd.DataFrame()})()
+
+    qd = QDataProvider(client=_BareCodeClient())
+    ledger = qd.fetch_ledger("600546.SH", as_of="2026-05-01")
+    assert len(ledger["periods"]) == 1
+    assert ledger["periods"][0]["revenue"] == pytest.approx(250e8)
+    assert ("financial_income", ("600546.SH",)) in queried
+    assert ("financial_income", ("600546",)) in queried
+
+
+def test_p1_eastmoney_historical_pit_strips_live_pe_pb_float_mcap() -> None:
+    def _mock_json(url: str, params: dict[str, Any] | None) -> Any:
+        if "fqkline" in url:
+            return {"data": {"sh600546": {"day": [["2024-06-28", "12.00", "12.50", "12.60", "11.90", "100"]]}}}
+        if "CapitalStockStructure" in url:
+            return {"gbgc": [{"END_DATE": "2024-06-20", "TOTAL_SHARES": 2_000_000_000}]}
+        if "CompanySurvey" in url:
+            return {"jbzl": []}
+        if "push2.eastmoney.com" in url:
+            return {
+                "data": {
+                    "f43": 9999,
+                    "f58": "山煤国际",
+                    "f84": 2_000_000_000,
+                    "f116": 200_000_000_000,
+                    "f117": 180_000_000_000,
+                    "f162": 8888,
+                    "f167": 555,
+                }
+            }
+        return {"result": {"data": []}}
+
+    em = EastMoneyProvider(
+        get_json_fn=_mock_json,
+        get_text_fn=lambda url, headers: "",
+        rate_limiter=RateLimiter(1000.0),
+    )
+    ledger = em.fetch_ledger("600546.SH", "2024-06-28")
+    assert ledger["name"] == "山煤国际"
+    assert ledger["market_data"]["price"] == pytest.approx(12.50)
+    assert ledger["market_data"]["market_cap"] == pytest.approx(25_000_000_000)
+    assert ledger["market_data"]["float_market_cap"] == pytest.approx(0.0)
+    assert ledger["market_data"]["pe_ttm"] is None
+    assert ledger["market_data"]["pb"] is None

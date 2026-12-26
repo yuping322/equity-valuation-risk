@@ -147,7 +147,7 @@ class EastMoneyProvider:
                     resp = sess.get(url, params=params, timeout=self.timeout)
                     resp.raise_for_status()
                     return resp.json()
-                except Exception as exc:
+                except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                     last_err = exc
                     if attempt < self.retries - 1:
                         time.sleep(0.4 * (attempt + 1))
@@ -350,7 +350,7 @@ class EastMoneyProvider:
             res = self._get_cached_json(EMWEB_SURVEY_URL, {"code": em_code}, ttl_seconds=43200)
             jbzl = (res.get("jbzl") or [{}])[0] if isinstance(res, dict) else {}
             return jbzl if isinstance(jbzl, dict) else {}
-        except Exception as exc:
+        except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             warnings.append(f"eastmoney:CompanySurvey failed: {exc}")
             return {}
 
@@ -388,7 +388,7 @@ class EastMoneyProvider:
             data = res.get("data") if isinstance(res, dict) else None
             if not isinstance(data, dict):
                 return self._fallback_quote_snapshot(code, exchange, warnings)
-        except Exception as exc:
+        except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             warnings.append(f"eastmoney:push2 quote failed: {exc}")
             return self._fallback_quote_snapshot(code, exchange, warnings)
 
@@ -462,7 +462,7 @@ class EastMoneyProvider:
                         best_shares = sh
                 if best_shares > 0.0:
                     return best_shares
-        except Exception as exc:  # noqa: BLE001
+        except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             warnings.append(f"eastmoney:CapitalStockStructure failed: {exc}")
 
         for row in reversed(pit_merged_rows):
@@ -505,7 +505,7 @@ class EastMoneyProvider:
                         best_px = px
                 if best_px > 0.0:
                     return best_px
-        except Exception as exc:  # noqa: BLE001
+        except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             warnings.append(f"eastmoney:gtimg_kline failed: {exc}")
         return 0.0
 
@@ -532,7 +532,7 @@ class EastMoneyProvider:
             )
             data = (res.get("result") or {}).get("data") if isinstance(res, dict) else None
             return data if isinstance(data, list) else []
-        except Exception as exc:
+        except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             warnings.append(f"eastmoney:{report_name} failed: {exc}")
             return []
 
@@ -581,7 +581,7 @@ class EastMoneyProvider:
                         inc_rows.extend(ri["data"])
                 if bs_rows or inc_rows or cf_rows:
                     return inc_rows, bs_rows, cf_rows, ct
-            except Exception as exc:
+            except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                 warnings.append(f"eastmoney:emweb(companyType={ct}) failed: {exc}")
                 continue
         return [], [], [], None
@@ -628,7 +628,7 @@ class EastMoneyProvider:
                         }
                     )
             return out
-        except Exception as exc:
+        except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             warnings.append(f"eastmoney:RPT_LIFT_STAGE failed: {exc}")
             return []
 
@@ -899,7 +899,9 @@ class EastMoneyProvider:
         price = 0.0
         shares_outstanding = 0.0
         market_cap = 0.0
-        if as_of_dt < shanghai_today:
+        is_historical_pit = as_of_dt < shanghai_today
+        used_live_quote_price = False
+        if is_historical_pit:
             # Historical PIT mode: prefer dated PIT close price & shares before live quote
             price = self._fetch_pit_close_price_fallback(secucode, as_of_date, warnings)
             shares_outstanding = self._fetch_total_shares_fallback(
@@ -913,6 +915,7 @@ class EastMoneyProvider:
                     q_price = safe_float(quote.get("price"), 0.0)
                     if q_price > 0.0:
                         price = q_price
+                        used_live_quote_price = True
                         if as_of_dt < shanghai_today - timedelta(days=7):
                             warnings.append(
                                 "eastmoney:push2 quote reflects latest market snapshot rather than historical as_of price"
@@ -921,7 +924,8 @@ class EastMoneyProvider:
                     q_shares = safe_float(quote.get("shares_outstanding"), 0.0)
                     if q_shares > 0.0:
                         shares_outstanding = q_shares
-                        market_cap = safe_float(quote.get("market_cap"), 0.0)
+                        if used_live_quote_price and as_of_dt >= shanghai_today - timedelta(days=7):
+                            market_cap = safe_float(quote.get("market_cap"), 0.0)
         else:
             quote = self._fetch_quote_snapshot(code, exchange, warnings)
             if not name and quote.get("name"):
@@ -938,14 +942,17 @@ class EastMoneyProvider:
         if market_cap <= 0.0 and price > 0.0 and shares_outstanding > 0.0:
             market_cap = round(price * shares_outstanding, 2)
 
+        allow_live_multiples = (not is_historical_pit) or (
+            used_live_quote_price and as_of_dt >= shanghai_today - timedelta(days=7)
+        )
         market_data = {
             "as_of": as_of_date,
             "price": price,
             "shares_outstanding": shares_outstanding,
             "market_cap": market_cap,
-            "float_market_cap": quote.get("float_market_cap", 0.0),
-            "pe_ttm": quote.get("pe_ttm"),
-            "pb": quote.get("pb"),
+            "float_market_cap": quote.get("float_market_cap", 0.0) if allow_live_multiples else 0.0,
+            "pe_ttm": quote.get("pe_ttm") if allow_live_multiples else None,
+            "pb": quote.get("pb") if allow_live_multiples else None,
             "sw_l3_industry": industry_name,
         }
 

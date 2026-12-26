@@ -115,6 +115,7 @@ class QDataProvider:
         dataset: str,
         *,
         symbol: str,
+        alt_symbol: str = "",
         as_of_dt: date,
         start_dt: date | None = None,
         end_dt: date | None = None,
@@ -123,28 +124,30 @@ class QDataProvider:
     ) -> list[dict[str, Any]]:
         from qdata.api import DataQuery
 
-        kwargs: dict[str, Any] = {
-            "dataset": dataset,
-            "instruments": (symbol,),
-            "snapshot_id": self.snapshot_id,
-        }
-        if start_dt is not None:
-            kwargs["start"] = start_dt
-        if end_dt is not None:
-            kwargs["end"] = end_dt
-        if pit:
-            kwargs["knowledge_time"] = as_of_dt
+        candidates = (symbol, alt_symbol) if alt_symbol and alt_symbol != symbol else (symbol,)
+        for cand in candidates:
+            kwargs: dict[str, Any] = {
+                "dataset": dataset,
+                "instruments": (cand,),
+                "snapshot_id": self.snapshot_id,
+            }
+            if start_dt is not None:
+                kwargs["start"] = start_dt
+            if end_dt is not None:
+                kwargs["end"] = end_dt
+            if pit:
+                kwargs["knowledge_time"] = as_of_dt
 
-        try:
-            res = client.query(DataQuery(**kwargs))
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            warnings.append(f"qdata:{dataset} query failed: {exc}")
-            return []
+            try:
+                res = client.query(DataQuery(**kwargs))
+            except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                warnings.append(f"qdata:{dataset} query failed: {exc}")
+                return []
 
-        df = getattr(res, "data", None)
-        if df is None or getattr(df, "empty", True):
-            return []
-        return list(df.to_dict(orient="records"))
+            df = getattr(res, "data", None)
+            if df is not None and not getattr(df, "empty", True):
+                return list(df.to_dict(orient="records"))
+        return []
 
     def _keep_pit(self, pub_date: str, period_end: str, as_of: str) -> bool:
         pit_dt = pub_date or _statutory_filing_deadline(period_end)
@@ -267,15 +270,15 @@ class QDataProvider:
         warnings: list[str] = []
 
         inc_rows = self._fetch_table(
-            client, "financial_income", symbol=secucode, as_of_dt=as_of_dt,
+            client, "financial_income", symbol=secucode, alt_symbol=code, as_of_dt=as_of_dt,
             start_dt=start_dt, end_dt=as_of_dt, pit=True, warnings=warnings,
         )
         bal_rows = self._fetch_table(
-            client, "financial_balance", symbol=secucode, as_of_dt=as_of_dt,
+            client, "financial_balance", symbol=secucode, alt_symbol=code, as_of_dt=as_of_dt,
             start_dt=start_dt, end_dt=as_of_dt, pit=True, warnings=warnings,
         )
         cf_rows = self._fetch_table(
-            client, "financial_cashflow", symbol=secucode, as_of_dt=as_of_dt,
+            client, "financial_cashflow", symbol=secucode, alt_symbol=code, as_of_dt=as_of_dt,
             start_dt=start_dt, end_dt=as_of_dt, pit=True, warnings=warnings,
         )
 
@@ -321,11 +324,11 @@ class QDataProvider:
         # Market snapshot from stock_daily + stock_valuation (within 30d window ending at as_of)
         mkt_start = as_of_dt - timedelta(days=30)
         daily_rows = self._fetch_table(
-            client, "stock_daily", symbol=secucode, as_of_dt=as_of_dt,
+            client, "stock_daily", symbol=secucode, alt_symbol=code, as_of_dt=as_of_dt,
             start_dt=mkt_start, end_dt=as_of_dt, pit=False, warnings=warnings,
         )
         val_rows = self._fetch_table(
-            client, "stock_valuation", symbol=secucode, as_of_dt=as_of_dt,
+            client, "stock_valuation", symbol=secucode, alt_symbol=code, as_of_dt=as_of_dt,
             start_dt=mkt_start, end_dt=as_of_dt, pit=True, warnings=warnings,
         )
 
@@ -393,7 +396,7 @@ class CompositeProvider:
         fallback: DataProvider | None = None,
         *,
         enrich_market_data: bool = True,
-        enrich_governance: bool = True,
+        enrich_governance: bool = False,
     ) -> None:
         self.primary = primary
         self.fallback = fallback
@@ -435,13 +438,29 @@ class CompositeProvider:
                 raise primary_err
             raise RuntimeError(f"No available provider returned periods for {symbol!r} as_of={as_of!r}")
 
+        as_of_date = str(as_of).strip()[:10]
         need_mkt = self.enrich_market_data and _f0(_sf((primary_ledger.get("market_data") or {}).get("price"))) <= 0.0
         need_gov = self.enrich_governance and not primary_ledger.get("governance")
         if (need_mkt or need_gov) and self.fallback is not None and getattr(self.fallback, "is_available", True):
             try:
                 fb = self.fallback.fetch_ledger(symbol, as_of, lookback_years=lookback_years)
-                if need_mkt and _f0(_sf((fb.get("market_data") or {}).get("price"))) > 0.0:
-                    primary_ledger["market_data"] = fb["market_data"]
+                fb_mkt = fb.get("market_data") or {}
+                fb_mkt_as_of = _date_str(fb_mkt.get("as_of"))
+                fb_warns = [str(w) for w in ((fb.get("provenance") or {}).get("warnings") or [])]
+                fb_is_live_leak = any(
+                    "latest market snapshot rather than historical as_of" in w for w in fb_warns
+                ) or bool(fb_mkt_as_of and as_of_date and fb_mkt_as_of > as_of_date)
+                if need_mkt and _f0(_sf(fb_mkt.get("price"))) > 0.0:
+                    if fb_is_live_leak:
+                        prov = dict(primary_ledger.get("provenance") or {})
+                        warns = list(prov.get("warnings") or [])
+                        warns.append(
+                            f"composite:rejected live/future fallback market_data for historical as_of={as_of_date}"
+                        )
+                        prov["warnings"] = warns
+                        primary_ledger["provenance"] = prov
+                    else:
+                        primary_ledger["market_data"] = fb_mkt
                 if need_gov and fb.get("governance"):
                     primary_ledger["governance"] = fb["governance"]
                 if primary_ledger.get("name") == primary_ledger.get("code") and fb.get("name"):

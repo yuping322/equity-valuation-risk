@@ -17,6 +17,7 @@ from typing import Any
 
 from equity_valuation_risk.common.numerics import (
     atomic_write_json,
+    atomic_write_text,
     finite_float,
     strip_exchange_suffix,
 )
@@ -186,9 +187,9 @@ def refresh_case_prices(
         if update_summary:
             int_dir = cdir / "integrated"
             int_dir.mkdir(parents=True, exist_ok=True)
-            (int_dir / "one_page_summary.md").write_text(
+            atomic_write_text(
+                int_dir / "one_page_summary.md",
                 render_one_page_summary_zh(snap),
-                encoding="utf-8",
             )
 
         curr_exp = snap.verdict.get("expectations") or {}

@@ -128,6 +128,31 @@ class ScenarioForecastInput:
     non_operating_assets: float = 0.0
     assumptions: tuple[ForecastAssumption, ...] = ()
 
+    def __post_init__(self) -> None:
+        for fname in (
+            "da_ratio_of_revenue",
+            "nwc_ratio_of_revenue",
+            "base_nwc",
+            "base_net_debt",
+            "minority_interest",
+            "non_operating_assets",
+        ):
+            val = getattr(self, fname)
+            if isinstance(val, bool) or not math.isfinite(val):
+                raise ValueError(f"ScenarioForecastInput.{fname} must be finite; got {val!r}")
+        for mname in (
+            "opex_ratio_by_year",
+            "total_capex_by_year",
+            "intersegment_elimination_by_year",
+            "unallocated_revenue_by_year",
+        ):
+            mapping = getattr(self, mname)
+            for yr, val in mapping.items():
+                if isinstance(val, bool) or not math.isfinite(val):
+                    raise ValueError(
+                        f"ScenarioForecastInput.{mname}[{yr}] must be finite; got {val!r}"
+                    )
+
 
 @dataclass(frozen=True)
 class SegmentYearOutput:

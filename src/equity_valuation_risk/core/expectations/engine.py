@@ -44,20 +44,24 @@ def compute_transparent_wacc(
     market_cap: float = 0.0,
 ) -> tuple[float, str]:
     """Compute deterministic WACC without noisy CAPM Beta, clamped to [6%, 14%]."""
-    ke = rf_10y + erp
-    if clean_debt > 0.0 and market_cap > 0.0:
-        raw_debt_weight = clean_debt / (market_cap + clean_debt)
+    rf_val = rf_10y if (not isinstance(rf_10y, bool) and math.isfinite(rf_10y)) else 0.025
+    erp_val = erp if (not isinstance(erp, bool) and math.isfinite(erp)) else 0.065
+    debt_val = clean_debt if (not isinstance(clean_debt, bool) and math.isfinite(clean_debt)) else 0.0
+    mcap_val = market_cap if (not isinstance(market_cap, bool) and math.isfinite(market_cap)) else 0.0
+    ke = rf_val + erp_val
+    if debt_val > 0.0 and mcap_val > 0.0 and math.isfinite(mcap_val + debt_val):
+        raw_debt_weight = debt_val / (mcap_val + debt_val)
         debt_weight = min(MAX_DEBT_WEIGHT_ADJUSTMENT, raw_debt_weight)
-        kd_after_tax = (rf_10y + DEBT_CREDIT_SPREAD) * (1.0 - STATUTORY_TAX_RATE)
+        kd_after_tax = (rf_val + DEBT_CREDIT_SPREAD) * (1.0 - STATUTORY_TAX_RATE)
         blended = (1.0 - debt_weight) * ke + debt_weight * kd_after_tax
         wacc = max(WACC_FLOOR, min(WACC_CEILING, blended))
         note = (
-            f"WACC={wacc:.4f} (rf={rf_10y:.4f}, erp={erp:.4f}, ke={ke:.4f}, "
+            f"WACC={wacc:.4f} (rf={rf_val:.4f}, erp={erp_val:.4f}, ke={ke:.4f}, "
             f"debt_weight={debt_weight:.4f}, kd_after_tax={kd_after_tax:.4f})"
         )
     else:
         wacc = max(WACC_FLOOR, min(WACC_CEILING, ke))
-        note = f"WACC={wacc:.4f} (rf={rf_10y:.4f}, erp={erp:.4f}, unlevered)"
+        note = f"WACC={wacc:.4f} (rf={rf_val:.4f}, erp={erp_val:.4f}, unlevered)"
     return wacc, note
 
 
@@ -69,6 +73,13 @@ def forward_dcf_enterprise_value(
     terminal_growth: float = 0.02,
 ) -> float:
     """Compute forward Enterprise Value from 5Y growing FCF + Gordon terminal value."""
+    if not all(
+        not isinstance(x, bool) and math.isfinite(x)
+        for x in (base_fcf, growth_rate, wacc, terminal_growth)
+    ):
+        raise ValueError("DCF parameters (base_fcf, growth_rate, wacc, terminal_growth) must be finite")
+    if fade_years < 0:
+        raise ValueError(f"fade_years ({fade_years}) must be non-negative")
     if wacc <= terminal_growth:
         raise ValueError(f"wacc ({wacc}) must exceed terminal_growth ({terminal_growth})")
     pv = 0.0
@@ -138,18 +149,18 @@ def _compute_ar_and_inventory_excess(periods: list[FinancialPeriod]) -> tuple[fl
         return 0.0, 0.0
 
     latest = periods[-1]
-    ar = max(0.0, latest.accounts_receivable)
-    latest_inv = max(0.0, latest.inventory)
+    ar = latest.accounts_receivable if (math.isfinite(latest.accounts_receivable) and latest.accounts_receivable > 0.0) else 0.0
+    latest_inv = latest.inventory if (math.isfinite(latest.inventory) and latest.inventory > 0.0) else 0.0
     if latest_inv <= 0.0:
         return ar, 0.0
 
-    if latest.revenue <= 0.0:
+    if not math.isfinite(latest.revenue) or latest.revenue <= 0.0:
         return ar, latest_inv
 
     prior_ratios = [
-        max(0.0, p.inventory) / p.revenue
+        p.inventory / p.revenue
         for p in periods[:-1]
-        if p.revenue > 0.0 and p.inventory >= 0.0
+        if math.isfinite(p.revenue) and p.revenue > 0.0 and math.isfinite(p.inventory) and p.inventory >= 0.0
     ]
     if not prior_ratios:
         return ar, 0.0
@@ -198,7 +209,7 @@ def evaluate_expectations(
         )
 
     market = ledger.market_data
-    if market is None or market.shares_outstanding <= 0.0:
+    if market is None or not math.isfinite(market.shares_outstanding) or market.shares_outstanding <= 0.0:
         reason = "market_data is missing" if market is None else f"shares_outstanding={market.shares_outstanding} <= 0"
         notes.append(f"Expectations valuation unsupported: {reason}")
         return ExpectationsValuation(
@@ -215,9 +226,12 @@ def evaluate_expectations(
         )
 
     shares = market.shares_outstanding
-    price = market.price
-    market_cap = market.market_cap if market.market_cap > 0.0 else price * shares
-    if market.market_cap <= 0.0 and market_cap > 0.0:
+    price = market.price if math.isfinite(market.price) else 0.0
+    raw_mcap = market.market_cap if math.isfinite(market.market_cap) else 0.0
+    market_cap = raw_mcap if raw_mcap > 0.0 else price * shares
+    if not math.isfinite(market_cap):
+        market_cap = 0.0
+    if raw_mcap <= 0.0 and market_cap > 0.0:
         notes.append(f"market_cap derived from price * shares_outstanding = {market_cap:.2f}")
     if price <= 0.0 and market_cap > 0.0:
         price = market_cap / shares
@@ -231,7 +245,7 @@ def evaluate_expectations(
         blocked_metrics.extend(["implied_5y_fcf_cagr", "margin_of_safety_pct"])
 
     # Transparent deterministic WACC (or researcher-locked fixed_wacc for price-refresh invariance)
-    if fixed_wacc is not None and fixed_wacc > 0.0:
+    if fixed_wacc is not None and not isinstance(fixed_wacc, bool) and math.isfinite(fixed_wacc) and fixed_wacc > 0.0:
         wacc = max(WACC_FLOOR, min(WACC_CEILING, float(fixed_wacc)))
         wacc_note = f"WACC={wacc:.4f} (fixed researcher-confirmed discount rate)"
     else:
@@ -263,10 +277,13 @@ def evaluate_expectations(
     ar, inventory_excess = _compute_ar_and_inventory_excess(pit_periods)
     ar_haircut = AR_HAIRCUT_RATE * ar
     inv_haircut = INVENTORY_EXCESS_HAIRCUT_RATE * inventory_excess
-    raw_asset_floor = normalized.clean_tangible_equity - ar_haircut - inv_haircut
+    clean_te = normalized.clean_tangible_equity if math.isfinite(normalized.clean_tangible_equity) else 0.0
+    clean_nopat = normalized.clean_nopat if math.isfinite(normalized.clean_nopat) else 0.0
+    clean_net_debt = normalized.clean_net_debt if math.isfinite(normalized.clean_net_debt) else 0.0
+    raw_asset_floor = clean_te - ar_haircut - inv_haircut
     clean_asset_floor_per_share = max(0.0, raw_asset_floor / shares)
     notes.append(
-        f"Asset floor: tangible_equity={normalized.clean_tangible_equity:.2f} "
+        f"Asset floor: tangible_equity={clean_te:.2f} "
         f"- 15% AR ({ar_haircut:.2f}) - 20% excess_inv ({inv_haircut:.2f}) "
         f"= {raw_asset_floor:.2f} -> {clean_asset_floor_per_share:.4f}/sh"
     )
@@ -274,9 +291,9 @@ def evaluate_expectations(
     # 2. Clean EPV Floor per share & WACC sensitivity band
     wacc_low = max(0.03, wacc - WACC_BAND_DELTA)
     wacc_high = wacc + WACC_BAND_DELTA
-    epv_low = ((normalized.clean_nopat / wacc_low) - normalized.clean_net_debt) / shares
-    epv_base = ((normalized.clean_nopat / wacc) - normalized.clean_net_debt) / shares
-    epv_high = ((normalized.clean_nopat / wacc_high) - normalized.clean_net_debt) / shares
+    epv_low = ((clean_nopat / wacc_low) - clean_net_debt) / shares
+    epv_base = ((clean_nopat / wacc) - clean_net_debt) / shares
+    epv_high = ((clean_nopat / wacc_high) - clean_net_debt) / shares
     clean_epv_per_share = epv_base
     clean_epv_band = {
         "wacc_low": epv_low,
@@ -353,46 +370,77 @@ def evaluate_expectations(
         )
 
     # 5. Regime Labeling
-    pe_ttm = market.pe_ttm
-    pb = market.pb
+    pe_ttm = market.pe_ttm if (market.pe_ttm is not None and math.isfinite(market.pe_ttm)) else None
+    pb = market.pb if (market.pb is not None and math.isfinite(market.pb)) else None
     looks_cheap = (pe_ttm is not None and 0.0 < pe_ttm <= 15.0) or (
         pb is not None and 0.0 < pb <= 1.5
     )
     epv_weak = clean_epv_per_share < price * 0.6
 
+    def _period_slot(tag: str) -> str:
+        s = str(tag or "").strip().upper()
+        if len(s) >= 5 and s[-5:] in ("12-31", "09-30", "06-30", "03-31"):
+            return s[-5:]
+        if s.endswith(("1231", "0930", "0630", "0331")):
+            return f"{s[-4:-2]}-{s[-2:]}"
+        for tok in ("FY", "Q4", "Q3", "Q2", "H1", "Q1"):
+            if s.endswith(tok):
+                return "12-31" if tok in ("FY", "Q4") else tok
+        return s
+
     expanding_earnings = False
-    if len(pit_periods) >= 2:
-        latest_ni = pit_periods[-1].net_profit_parent
-        prev_ni = pit_periods[-2].net_profit_parent
-        hist_pos_ni = [p.net_profit_parent for p in pit_periods[:-1] if p.net_profit_parent > 0.0]
-        if (
-            latest_ni > 0.0
-            and prev_ni > 0.0
-            and hist_pos_ni
-            and latest_ni >= 1.25 * statistics.median(hist_pos_ni)
-            and (latest_ni - prev_ni) / prev_ni >= 0.15
-        ):
-            expanding_earnings = True
+    if clean_epv_per_share > 0.0 and len(pit_periods) >= 2:
+        latest_slot = _period_slot(pit_periods[-1].report_period)
+        same_slot_periods = [p for p in pit_periods if _period_slot(p.report_period) == latest_slot]
+        if len(same_slot_periods) >= 2:
+            latest_ni = same_slot_periods[-1].net_profit_parent
+            prev_ni = same_slot_periods[-2].net_profit_parent
+            hist_pos_ni = [
+                p.net_profit_parent
+                for p in same_slot_periods[:-1]
+                if math.isfinite(p.net_profit_parent) and p.net_profit_parent > 0.0
+            ]
+            if (
+                math.isfinite(latest_ni)
+                and math.isfinite(prev_ni)
+                and latest_ni > 0.0
+                and prev_ni > 0.0
+                and hist_pos_ni
+                and latest_ni >= 1.25 * statistics.median(hist_pos_ni)
+                and (latest_ni - prev_ni) / prev_ni >= 0.15
+            ):
+                expanding_earnings = True
+
+    economics_positive = clean_epv_per_share > 0.0 and (
+        normalized.clean_roic is None or normalized.clean_roic > 0.0
+    )
 
     if price_missing:
         regime_label = "PRICE_MISSING"
     elif gate_result.action == GateAction.VETO or (looks_cheap and gate_result.action == GateAction.REDUCE):
         regime_label = "VALUE_TRAP"
     elif looks_cheap and epv_weak:
-        if gate_result.action == GateAction.PASS and expanding_earnings:
+        if gate_result.action == GateAction.PASS and expanding_earnings and economics_positive:
             regime_label = "GROWTH_PRICED_IN"
             notes.append(
                 "Regime GROWTH_PRICED_IN: EPV trails current price due to multi-year historical averaging, "
-                "while latest earnings show strong expansion (>=1.25x historical median & >=15% YoY) with PASS gate."
+                "while latest same-period earnings show strong expansion (>=1.25x historical median & >=15% YoY) with PASS gate."
             )
         else:
             regime_label = "VALUE_TRAP"
+    elif clean_epv_per_share <= 0.0:
+        regime_label = "UNSUPPORTED"
+        notes.append(
+            f"Regime UNSUPPORTED: clean_epv_per_share ({clean_epv_per_share:.2f}) <= 0; "
+            "no-growth earnings-power floor valuation does not support this security."
+        )
     elif (
         base_rate_probability is not None
         and base_rate_probability >= 0.70
         and gate_result.action == GateAction.PASS
         and margin_of_safety_pct is not None
-        and margin_of_safety_pct > 0.0
+        and margin_of_safety_pct >= 0.15
+        and epv_high > price
     ):
         regime_label = "HIGH_CONVICTION_MOS"
     elif base_rate_probability is not None and base_rate_probability <= 0.15:

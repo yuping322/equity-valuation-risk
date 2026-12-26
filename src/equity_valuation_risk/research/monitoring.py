@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import finite_float, norm_ymd, safe_int
-
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -11,6 +9,15 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
+
+from equity_valuation_risk.common.numerics import atomic_write_json, finite_float, norm_ymd, safe_int
+
+
+def _require_finite_threshold(val: Any, field_name: str) -> float:
+    parsed = finite_float(val)
+    if parsed is None:
+        raise ValueError(f"Invalid non-finite {field_name}: {val!r}")
+    return parsed
 
 
 class ObservationOutcome(str, Enum):
@@ -117,15 +124,15 @@ class ThesisIndicator:
             metric=str(payload["metric"]),
             period_basis=str(payload["period_basis"]),
             operator=str(payload["operator"]),
-            threshold=float(payload["threshold"]),
+            threshold=_require_finite_threshold(payload["threshold"], "threshold"),
             consecutive_periods_required=safe_int(payload.get("consecutive_periods_required"), 2),
             warning_threshold=(
-                float(payload["warning_threshold"])
+                _require_finite_threshold(payload["warning_threshold"], "warning_threshold")
                 if payload.get("warning_threshold") is not None
                 else None
             ),
             upper_bound=(
-                float(payload["upper_bound"])
+                _require_finite_threshold(payload["upper_bound"], "upper_bound")
                 if payload.get("upper_bound") is not None
                 else None
             ),
@@ -323,8 +330,7 @@ def save_thesis_ledger(case_dir: str | Path, record: ThesisRecord) -> Path:
     """Persist ThesisRecord to <case_dir>/integrated/thesis_ledger.json (RFC-8259 allow_nan=False)."""
     target_path = Path(case_dir) / "integrated" / "thesis_ledger.json"
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(record.to_dict(), indent=2, ensure_ascii=False, allow_nan=False)
-    target_path.write_text(serialized + "\n", encoding="utf-8")
+    atomic_write_json(target_path, record.to_dict(), sanitize_non_finite=False)
     return target_path
 
 

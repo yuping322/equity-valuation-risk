@@ -310,7 +310,7 @@ def _load_or_update_daily_52w_qfq(
             {"as_of": as_of_iso[:10], "days_loaded": days_loaded, "stocks": stocks_out},
         )
     return stocks_out, days_loaded
-_SNAPSHOT_CACHE_VERSION = 4
+_SNAPSHOT_CACHE_VERSION = 5
 _MIN_PE_PB_5Y_SAMPLES = 36
 _MIN_52W_DAILY_SESSIONS = 180
 _MIN_FORENSICS_CORE_POINTS = 3
@@ -537,6 +537,12 @@ def _evaluate_stock_evr_gate(
                 "revenue_yoy": _finite_float((fi_r or {}).get("tr_yoy")),
                 "net_income": _finite_float((inc_r or {}).get("n_income_attr_p")),
                 "operating_cash_flow": _finite_float((cf_r or {}).get("n_cashflow_act")),
+                "capex": (
+                    abs(capex_v)
+                    if (capex_v := _finite_float((cf_r or {}).get("c_pay_acq_const_fiolta"))) is not None
+                    else None
+                ),
+                "credit_impairment_loss": _finite_float((inc_r or {}).get("credit_impair_loss")),
                 "interest_expense": _finite_float((inc_r or {}).get("int_exp")),
                 "interest_income": _finite_float((inc_r or {}).get("int_inc")),
                 "cash": _finite_float((bs_r or {}).get("money_cap")),
@@ -585,7 +591,7 @@ def _evaluate_stock_evr_gate(
             bundle,
             as_of_date=eff_as_of,
             risk_monitor_payload=rm_payload_for_forensics or None,
-            compute_trend=False,
+            compute_trend=len(fs_rows) >= 5,
         )
         points, score, details = compute_fragility_score(forensics_input)
         gate_dict = build_forensics_gate(
@@ -608,6 +614,10 @@ def _evaluate_stock_evr_gate(
             if raw_action in {"WATCH", "REDUCE"} and not gate_reasons:
                 drivers = ",".join(gate_dict.get("top_drivers") or [])
                 gate_reasons.append(f"forensics:{raw_action}(score={fragility_score:.1f},{drivers})")
+            elif raw_action == "PASS" and fragility_score >= 10.0 and not gate_reasons:
+                drivers = ",".join(gate_dict.get("top_drivers") or [])
+                if drivers:
+                    gate_reasons.append(f"forensics:note(score={fragility_score:.1f},{drivers})")
 
     # 2. Run fundamental risk_monitor rules on aligned PIT features (+ optional external features)
     code6 = ts_code.split(".")[0]
@@ -1357,7 +1367,7 @@ def build_ashare_market_snapshot(
                 tp,
                 "income_vip",
                 p,
-                "ts_code,ann_date,f_ann_date,end_date,update_flag,total_revenue,revenue,n_income_attr_p,rd_exp,int_exp,int_inc",
+                "ts_code,ann_date,f_ann_date,end_date,update_flag,total_revenue,revenue,n_income_attr_p,rd_exp,int_exp,int_inc,credit_impair_loss",
                 warnings,
             )
         )
@@ -1375,7 +1385,7 @@ def build_ashare_market_snapshot(
                 tp,
                 "cashflow_vip",
                 p,
-                "ts_code,ann_date,f_ann_date,end_date,update_flag,n_cashflow_act",
+                "ts_code,ann_date,f_ann_date,end_date,update_flag,n_cashflow_act,c_pay_acq_const_fiolta",
                 warnings,
             )
         )
@@ -1568,10 +1578,13 @@ def build_ashare_market_snapshot(
         if q_dedt_yoy is None:
             q_dedt_yoy = _finite_float(fi.get("q_netprofit_yoy"))
 
-        roic = _finite_float(fi.get("roic"))
-        roic_ann = roic * ann_mult if roic is not None else None
-        prev_roic = _finite_float(prev_fi.get("roic"))
-        prev_roic_ann = prev_roic * ann_mult if prev_roic is not None else None
+        roic_ttm_val, _ = _compute_ttm_or_annualized(fi_by_se, ts_code, cur_end, "roic")
+        roic_ann = _clip_opt(roic_ttm_val, -200.0, 200.0)
+        if prev_end:
+            prev_roic_ttm_val, _ = _compute_ttm_or_annualized(fi_by_se, ts_code, prev_end, "roic")
+            prev_roic_ann = _clip_opt(prev_roic_ttm_val, -200.0, 200.0)
+        else:
+            prev_roic_ann = None
         prev_roe = _finite_float(prev_fi.get("roe"))
         prev_roe_ann = prev_roe * ann_mult if prev_roe is not None else None
         prev_ocfps = _finite_float(prev_fi.get("ocfps"))

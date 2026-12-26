@@ -8,7 +8,6 @@ import csv
 import json
 import os
 import random
-import sys
 import time
 import zipfile
 from collections import Counter, defaultdict
@@ -251,17 +250,18 @@ def main() -> None:
             })
 
     # Pack v2.6 zip
+    pkg_root = Path(__file__).resolve().parents[2]
     zip_path = out_dir / "fundamental_forensics_v2.6_final.zip"
     exclude_dirs = {"__pycache__", ".pytest_cache", ".git"}
     cnt = 0
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for root, dirs, files in os.walk(ROOT):
+        for root, dirs, files in os.walk(pkg_root):
             dirs[:] = [d for d in dirs if d not in exclude_dirs]
             for f in sorted(files):
                 if f.endswith((".pyc", ".pyo")):
                     continue
                 fp = os.path.join(root, f)
-                zf.write(fp, os.path.relpath(fp, ROOT.parent))
+                zf.write(fp, os.path.relpath(fp, pkg_root.parent))
                 cnt += 1
 
     print(f"\nPacked {cnt} files -> {zip_path.name} ({zip_path.stat().st_size:,} bytes)")
@@ -322,7 +322,7 @@ def main() -> None:
         rv = sum(1 for x in grp if x["peer_adjusted_gate"] in ("REDUCE", "VETO"))
         print(f"  [{pg:<12}] N={len(grp):3d} | Cleanest: {c['name']}({c['peer_adjusted_score']}) | Riskiest: {k['name']}({k['peer_adjusted_score']} {k['peer_adjusted_gate']}) | R+V={rv}")
 
-    print(f"\n=== SAMPLE NEW NON-ST VETOs CAUGHT IN BATCH 3 (+500 UNSEEN STOCKS) ===")
+    print("\n=== SAMPLE NEW NON-ST VETOs CAUGHT IN BATCH 3 (+500 UNSEEN STOCKS) ===")
     b3_vetos = [r for r in non_st_vetos if r["cohort"].startswith("batch3_500")]
     print(f"  Batch 3 Non-ST VETOs: {len(b3_vetos)} / 470")
     for r in b3_vetos:

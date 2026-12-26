@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,11 @@ class FeatureValue:
     quality: str = "ok"  # ok | stale | missing | error
     estimated: bool = False
     note: str = ""
+
+    def __post_init__(self) -> None:
+        if isinstance(self.value, float) and not math.isfinite(self.value):
+            self.value = None
+            self.quality = "missing"
 
     def to_dict(self) -> dict[str, Any]:
         return {

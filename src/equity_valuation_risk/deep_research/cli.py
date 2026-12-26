@@ -17,7 +17,7 @@ from equity_valuation_risk.deep_research.case import init_case
 from equity_valuation_risk.deep_research.cpe import scaffold_cpe, seed_cpe_from_ledgers
 from equity_valuation_risk.deep_research.fqe import run_fqe
 from equity_valuation_risk.deep_research.qa import run_qa
-from equity_valuation_risk.common.numerics import atomic_write_json
+from equity_valuation_risk.common.numerics import atomic_write_json, strict_json_dumps
 
 
 def _load_json(path: str | Path) -> Any:
@@ -82,7 +82,7 @@ def _cmd_init(args: list[str]) -> int:
             company_name=ns.name,
             as_of_date=ns.as_of,
         )
-    print(json.dumps({"case_dir": str(case.root), "manifest": str(case.manifest_path)}, ensure_ascii=False, indent=2))
+    print(strict_json_dumps({"case_dir": str(case.root), "manifest": str(case.manifest_path)}))
     return 0
 
 
@@ -146,7 +146,7 @@ def _cmd_run(args: list[str]) -> int:
         "executed_modules": list(summary["modules"].keys()),
         "qa_verdict": (summary["modules"].get("qa") or {}).get("qa_verdict"),
     }
-    print(json.dumps(compact, ensure_ascii=False, indent=2))
+    print(strict_json_dumps(compact))
     if compact["qa_verdict"] == "Fail":
         return 2
     return 0
@@ -171,16 +171,14 @@ def _cmd_fqe(args: list[str]) -> int:
         res = run_fqe(input_path=ns.input, case_dir=ns.case, outdir=ns.outdir, rules_path=ns.rules)
     verdict = res["verdict"]
     print(
-        json.dumps(
+        strict_json_dumps(
             {
                 "company": verdict.get("company"),
                 "as_of_date": verdict.get("as_of_date"),
                 "grade": verdict["verdict"].get("grade"),
                 "overall": verdict["scores"].get("overall"),
                 "red_flags": len(verdict.get("red_flags") or []),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     )
     return 0
@@ -202,7 +200,7 @@ def _cmd_cpe_init(args: list[str]) -> int:
         as_of_date=ns.as_of,
         overwrite=ns.overwrite,
     )
-    print(json.dumps({k: str(v) for k, v in paths.items()}, ensure_ascii=False, indent=2))
+    print(strict_json_dumps({k: str(v) for k, v in paths.items()}))
     return 0
 
 
@@ -221,13 +219,11 @@ def _cmd_cpe_seed(args: list[str]) -> int:
         as_of_date=ns.as_of,
     )
     print(
-        json.dumps(
+        strict_json_dumps(
             {
                 "claims_path": res["claims_path"],
                 "seeded_claim_count": len(res["seeded_claims"]),
-            },
-            ensure_ascii=False,
-            indent=2,
+            }
         )
     )
     return 0
@@ -248,7 +244,7 @@ def _cmd_qa(args: list[str]) -> int:
         evr_verdict_path=ns.evr_verdict,
         write_report=True,
     )
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    print(strict_json_dumps(report))
     return 0 if report["qa_verdict"] in ("Pass", "Pass with Issues") else 2
 
 
@@ -282,7 +278,7 @@ def _cmd_memo(args: list[str]) -> int:
     if ns.stdout:
         print(memo_text, end="")
     else:
-        print(json.dumps({"ic_memo": str(dest), "char_count": len(memo_text)}, ensure_ascii=False, indent=2))
+        print(strict_json_dumps({"ic_memo": str(dest), "char_count": len(memo_text)}))
     return 0
 
 
@@ -366,7 +362,7 @@ def _cmd_red_team(args: list[str]) -> int:
         as_of_date=ns.as_of,
         overwrite=ns.overwrite,
     )
-    print(json.dumps({"memo_path": str(path)}, ensure_ascii=False, indent=2))
+    print(strict_json_dumps({"memo_path": str(path)}))
     return 0
 
 

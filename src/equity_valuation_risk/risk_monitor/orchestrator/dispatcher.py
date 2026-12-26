@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import argparse
-import json
+
+from equity_valuation_risk.common.numerics import strict_json_dumps
 from datetime import datetime, timezone
 
 from equity_valuation_risk.risk_monitor.orchestrator.report_renderer import render_clearance_markdown
@@ -88,7 +89,7 @@ def main() -> int:
     if args.output_format == "markdown" and args.execute:
         print(render_clearance_markdown(result))
     else:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
+        print(strict_json_dumps(result))
     return 0 if result.get("status") in {"plan_generated", "completed"} else 1
 
 
