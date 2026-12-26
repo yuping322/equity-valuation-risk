@@ -9,6 +9,7 @@ can be fed by MCP data pipelines or user-provided inputs.
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today
 import argparse
 import copy
 import json
@@ -16,7 +17,7 @@ import json
 import math
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
@@ -1733,7 +1734,7 @@ def _apply_final_qc_guards(
             else None
         ) or (market.get("price_date") if isinstance(market, dict) else None)
         _ref_yr_match = re.match(r"^(\d{4})", str(_ref_date_raw or "").strip())
-        _cur_yr = int(_ref_yr_match.group(1)) if _ref_yr_match else date.today().year
+        _cur_yr = int(_ref_yr_match.group(1)) if _ref_yr_match else shanghai_today().year
         if _basis_yr <= _cur_yr - 3:
             issues.add_error(
                 f"STALE_FINANCIAL_STATEMENTS: Latest financial basis ({_basis_str}) is {_cur_yr - _basis_yr} years old; "

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 from typing import Any
 
 from .scoring import SPECIALIZED_FINANCIAL_POINTS, band
@@ -55,7 +55,7 @@ def build_forensics_gate(
     cfg = PRESETS.get(preset, PRESETS["standard"])
     preset_name = preset if preset in PRESETS else "standard"
 
-    as_of = payload.get("as_of_date") or date.today().isoformat()
+    as_of = payload.get("as_of_date") or shanghai_today_iso()
     points = details["point_scores"]
     combos: list[str] = list(details["combo_triggers"])
     veto_reasons: list[str] = []

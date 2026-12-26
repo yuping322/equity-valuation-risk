@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -289,9 +290,9 @@ class LixingerEarningsProvider(MarketDataProvider):
             last_val = _to_float(row.get("上年同期值"))
             ann_raw = str(row.get("公告日期", "")).strip()[:10]
             try:
-                ann_d = date.fromisoformat(ann_raw) if ann_raw else date.today()
+                ann_d = date.fromisoformat(ann_raw) if ann_raw else shanghai_today()
             except ValueError:
-                ann_d = date.today()
+                ann_d = shanghai_today()
 
             entry = grouped.setdefault(
                 pure_code,
@@ -337,7 +338,7 @@ class LixingerEarningsProvider(MarketDataProvider):
 
             cons_np, analyst_cnt, cons_days = (None, 0, 999)
             if period.endswith("1231") and (
-                abs((date.today() - ann_d).days) <= 45
+                abs((shanghai_today() - ann_d).days) <= 45
                 or self._consensus_fetcher != self._default_fetch_consensus
             ):
                 cons_np, analyst_cnt, cons_days = self._consensus_fetcher(pure_code, report_year)

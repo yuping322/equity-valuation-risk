@@ -465,7 +465,10 @@ def _to_tz_iso(raw: str | None, *, default_date_time: str = "T15:00:00+08:00") -
     if len(text) == 10 and text[4] == "-" and text[7] == "-":
         return f"{text}{default_date_time}"
     norm = text.replace("Z", "+00:00")
-    dt_obj = datetime.fromisoformat(norm)
+    try:
+        dt_obj = datetime.fromisoformat(norm)
+    except ValueError:
+        return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     if dt_obj.tzinfo is None:
         return f"{dt_obj.isoformat()}+08:00"
     return dt_obj.isoformat()

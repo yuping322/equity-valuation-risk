@@ -6,8 +6,8 @@ seeds quantitative peer-comparison claims from EVR CanonicalFinancialLedger inpu
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import json
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -228,7 +228,7 @@ def scaffold_cpe(
     """Create contract-compliant CPE four-file scaffolding in competitive_positioning/."""
     case = ResearchCase(Path(case_dir))
     case.competitive_positioning_dir.mkdir(parents=True, exist_ok=True)
-    eff_as_of = as_of_date or date.today().isoformat()
+    eff_as_of = as_of_date or shanghai_today_iso()
     clean_ticker = str(ticker).strip()
     clean_name = str(company_name or clean_ticker).strip()
 
@@ -329,7 +329,7 @@ def seed_cpe_from_ledgers(
     """
     subject = _ensure_ledger(subject_ledger)
     peers = [_ensure_ledger(p) for p in peer_ledgers]
-    eff_as_of = as_of_date or subject.as_of or date.today().isoformat()
+    eff_as_of = as_of_date or subject.as_of or shanghai_today_iso()
 
     scaffold_cpe(
         case_dir,

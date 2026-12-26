@@ -14,10 +14,10 @@ Pure deterministic Python module:
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import json
 import math
 from collections.abc import Sequence
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -1265,7 +1265,7 @@ def evaluate_market_and_offbs_forensics(
     """Evaluate market-specific (CN/HK/US) and Off-BS/Governance forensic rules."""
     market = str(_get_attr(ledger, "market", default="CN") or "CN").strip().upper()
     effective_decision_at = (
-        decision_at or _get_attr(ledger, "as_of") or date.today().isoformat()
+        decision_at or _get_attr(ledger, "as_of") or shanghai_today_iso()
     )
     periods = _select_pit_periods(ledger, effective_decision_at)
     annual_periods = _select_annual_periods(periods)

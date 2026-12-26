@@ -2032,3 +2032,74 @@ def test_round15_16_base_rates_and_charts_nan_inf_bool_hardening(tmp_path: Path)
     }
     res_mix = generate_sensitivity_heatmap(summary_mix, out_mix)
     assert res_mix == out_mix and out_mix.exists()
+
+
+def test_prefreeze_shanghai_tz_and_safe_parse_iso_date():
+    """Verify Shanghai timezone helpers and defensive ISO date parsing."""
+    from datetime import date, datetime
+    from equity_valuation_risk.common.numerics import (
+        SHANGHAI_TZ,
+        safe_parse_iso_date,
+        shanghai_today,
+        shanghai_today_iso,
+    )
+
+    assert str(SHANGHAI_TZ) == "Asia/Shanghai"
+    today_d = shanghai_today()
+    assert isinstance(today_d, date)
+    assert shanghai_today_iso() == today_d.isoformat()
+
+    assert safe_parse_iso_date("2026-12-26") == date(2026, 12, 26)
+    assert safe_parse_iso_date("2026-12-26T18:30:00+08:00") == date(2026, 12, 26)
+    assert safe_parse_iso_date(datetime(2026, 1, 2, 12, 0)) == date(2026, 1, 2)
+    assert safe_parse_iso_date(date(2026, 1, 2)) == date(2026, 1, 2)
+    for bad in (None, True, False, "", "NaT", "none", "null", "not-a-date", "2026-13-45"):
+        assert safe_parse_iso_date(bad) is None
+
+
+def test_prefreeze_external_fromisoformat_guards():
+    """Malformed external date/timestamp strings fail cleanly instead of crashing."""
+    import pytest
+    from equity_valuation_risk.earnings.storage.local_file_provider import parse_snapshot_record
+    from equity_valuation_risk.exporters.fpe_restrictions import _to_tz_iso
+
+    # fpe_restrictions._to_tz_iso falls back to UTC ISO string on malformed timestamp
+    out = _to_tz_iso("not-a-valid-timestamp")
+    assert out.endswith("Z") and len(out) == 20
+    assert _to_tz_iso("2026-12-26") == "2026-12-26T15:00:00+08:00"
+    assert _to_tz_iso("2026-12-26T09:00:00Z") == "2026-12-26T09:00:00+00:00"
+
+    # local_file_provider raises explicit contextual ValueError on malformed dates
+    with pytest.raises(ValueError, match="notice_datetime"):
+        parse_snapshot_record({
+            "stock_code": "600519.SH",
+            "notice_datetime": "bad-dt",
+            "forecast_np_mid": 100.0,
+        })
+    with pytest.raises(ValueError, match="t0_trade_date"):
+        parse_snapshot_record({
+            "stock_code": "600519.SH",
+            "t0_trade_date": "bad-date",
+            "forecast_np_mid": 100.0,
+        })
+
+
+def test_prefreeze_ast_guard_no_naive_date_today():
+    """AST CI guard: forbid naive date.today() calls across src/equity_valuation_risk/."""
+    import ast
+    from pathlib import Path
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "equity_valuation_risk"
+    offenders: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "today"
+                and not node.args
+                and not node.keywords
+            ):
+                offenders.append(f"{py_file.relative_to(src_root)}:{node.lineno}")
+    assert not offenders, f"Found naive date.today() calls: {offenders}"

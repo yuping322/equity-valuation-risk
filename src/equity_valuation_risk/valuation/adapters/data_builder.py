@@ -13,9 +13,9 @@ Transforms raw Lixinger or AkShare bundles into a schema-validated valuation inp
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import math
 import statistics
-from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 from equity_valuation_risk.common.numerics import finite_float, first_finite, safe_float
@@ -279,7 +279,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
 
     # 1. Price & Shares
     price = latest_candle.get("close")
-    price_date = str(latest_candle.get("date", date.today().isoformat()))[:10]
+    price_date = str(latest_candle.get("date", shanghai_today_iso()))[:10]
     if price is None and fund_hist:
         price = fund_hist[-1].get("sp")
         price_date = str(fund_hist[-1].get("date", price_date))[:10]
@@ -688,7 +688,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             "company": f"{company_name} ({symbol})",
             "symbol": symbol,
             "industry": industry_name,
-            "valuation_date": date.today().isoformat(),
+            "valuation_date": shanghai_today_iso(),
             "currency": currency,
             "unit_scale": "millions",
             "listing_market": "A" if market == "CN" else market,
@@ -708,7 +708,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             "assumptions.cost_of_capital.risk_free_rate": f"{provider} 10Y Treasury ({rf*100:.2f}%)",
         },
         "source_notes": [
-            f"Auto-assembled by valuation DataBuilder v2 via {provider} on {date.today().isoformat()}.",
+            f"Auto-assembled by valuation DataBuilder v2 via {provider} on {shanghai_today_iso()}.",
             *routing_notes,
             *modeling_notes,
         ],

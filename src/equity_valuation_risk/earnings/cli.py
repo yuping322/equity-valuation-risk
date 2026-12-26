@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today
 import argparse
 import sys
 from collections.abc import Sequence
@@ -143,7 +144,7 @@ def _cmd_score(args: list[str]) -> int:
     parser.add_argument("--out", default=None, help="Optional output JSON file path")
     ns = parser.parse_args(args)
 
-    today = date.today()
+    today = shanghai_today()
     ev = EarningsEventSnapshot(
         stock_code=ns.symbol,
         stock_name=ns.name or ns.symbol,
@@ -266,7 +267,7 @@ def _cmd_rank(args: list[str]) -> int:
 
     if ns.save_dir and events:
         store = SnapshotStore(base_dir=ns.save_dir)
-        trade_d = events[0].t0_trade_date if isinstance(events[0].t0_trade_date, date) else date.today()
+        trade_d = events[0].t0_trade_date if isinstance(events[0].t0_trade_date, date) else shanghai_today()
         store.save_daily_snapshots(trade_d, events)
         store.save_daily_signals(
             trade_d,
@@ -333,7 +334,7 @@ def _cmd_scan(args: list[str]) -> int:
 
     if ns.save_dir and events:
         store = SnapshotStore(base_dir=ns.save_dir)
-        trade_d = date.today()
+        trade_d = shanghai_today()
         store.save_daily_snapshots(trade_d, events)
         store.save_daily_signals(
             trade_d,

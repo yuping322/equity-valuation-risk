@@ -13,12 +13,13 @@ Reuses the verified Valuation v4 dual-source pattern:
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today, shanghai_today_iso
 import math
 
 import json
 import re
 import time
-from datetime import date, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -199,7 +200,7 @@ class ForensicsFinancialFetcher:
             return None
         session = self._make_session()
         session.headers.update({"Content-Type": "application/json"})
-        today = date.today()
+        today = shanghai_today()
         start_s = (today - timedelta(days=365 * lookback_years)).isoformat()
         end_s = today.isoformat()
 
@@ -868,7 +869,7 @@ def assemble_forensics_input(
 
     payload: Dict[str, Any] = {
         "schema_version": "2.0.0",
-        "as_of_date": as_of_date or date.today().isoformat(),
+        "as_of_date": as_of_date or shanghai_today_iso(),
         "symbol": secucode,
         "name": name,
         "market": "CN",

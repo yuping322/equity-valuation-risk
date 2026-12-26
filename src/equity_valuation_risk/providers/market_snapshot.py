@@ -24,6 +24,7 @@ Data-integrity invariants:
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import datetime as dt
 import json
 import math
@@ -1145,7 +1146,7 @@ def build_ashare_market_snapshot(
     """
     if run_forensic_pre_gate is not None:
         evaluate_evr_gates = bool(run_forensic_pre_gate)
-    eff_as_of = (as_of or dt.date.today().isoformat())[:10]
+    eff_as_of = (as_of or shanghai_today_iso())[:10]
     cutoff_ymd = eff_as_of.replace("-", "")
     warnings: list[str] = []
 

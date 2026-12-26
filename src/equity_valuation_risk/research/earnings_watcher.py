@@ -13,6 +13,8 @@ Outputs local Markdown & JSON only:
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import safe_parse_iso_date, shanghai_today
+
 import datetime as dt
 import json
 import math
@@ -634,7 +636,7 @@ def _score_tier3_surprises(
             anchor = last_np_wan
             if anchor is None and yoy_pct is not None and yoy_pct > -99.0:
                 anchor = np_mid_wan / (1.0 + yoy_pct / 100.0)
-            ann_d = dt.date.fromisoformat(ev.ann_date[:10]) if ev.ann_date else dt.date.today()
+            ann_d = safe_parse_iso_date(ev.ann_date) or shanghai_today()
             dedt_yoy_val = _finite_float(m.get("dedt_yoy_pct"))
             snap = EarningsEventSnapshot(
                 stock_code=ev.symbol,

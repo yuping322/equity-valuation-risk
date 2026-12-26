@@ -8,9 +8,9 @@ vs actual reported financial results.
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import json
 import shutil
-from datetime import date
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text
@@ -32,7 +32,7 @@ def archive_case(
     val_date = (
         summary.get("meta", {}).get("valuation_date")
         or input_data.get("meta", {}).get("valuation_date")
-        or date.today().isoformat()
+        or shanghai_today_iso()
     )
     case_dir = cases_root / _safe_symbol(symbol) / str(val_date)
     case_dir.mkdir(parents=True, exist_ok=True)

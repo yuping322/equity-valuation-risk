@@ -12,6 +12,7 @@ Produces a concise, highly readable Chinese subjective Markdown research brief
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import datetime as dt
 import json
 import math
@@ -391,7 +392,7 @@ def run_weekly_screen(
     warnings: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Run weekly 8-track subjective screen, diff against prior week, and write Markdown/JSON/CSV."""
-    eff_as_of = (as_of or dt.date.today().isoformat())[:10]
+    eff_as_of = (as_of or shanghai_today_iso())[:10]
     out_path = Path(out_dir)
     snap_path = Path(snapshot_dir) if snapshot_dir else out_path
     out_path.mkdir(parents=True, exist_ok=True)

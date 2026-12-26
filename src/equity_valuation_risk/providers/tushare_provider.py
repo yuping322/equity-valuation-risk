@@ -15,6 +15,8 @@ Key engineering guarantees:
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import safe_parse_iso_date
+
 import math
 import os
 import re
@@ -843,7 +845,10 @@ class TushareProvider:
                 flt_d = _fmt_ymd_iso(r.get("float_date"))
                 if not flt_d or flt_d < cutoff:
                     continue
-                delta_days = (date.fromisoformat(flt_d) - cutoff_dt).days
+                flt_dt = safe_parse_iso_date(flt_d)
+                if flt_dt is None:
+                    continue
+                delta_days = (flt_dt - cutoff_dt).days
                 if delta_days > 90:
                     continue
                 ratio_val, _ = parse_optional_float(r.get("float_ratio"))
@@ -946,13 +951,17 @@ class TushareProvider:
                 controller_stability_gap = round(max(0.0, eff_stakes[0][1] / 100.0), 4)
 
             # Find reference quarter ~4 quarters (~300-450 days) prior
-            lat_dt = date.fromisoformat(latest_end)
+            lat_dt = safe_parse_iso_date(latest_end)
             ref_end = None
-            for cand_end in reversed(sorted_ends[:-1]):
-                gap_d = (lat_dt - date.fromisoformat(cand_end)).days
-                if 270 <= gap_d <= 460:
-                    ref_end = cand_end
-                    break
+            if lat_dt is not None:
+                for cand_end in reversed(sorted_ends[:-1]):
+                    cand_dt = safe_parse_iso_date(cand_end)
+                    if cand_dt is None:
+                        continue
+                    gap_d = (lat_dt - cand_dt).days
+                    if 270 <= gap_d <= 460:
+                        ref_end = cand_end
+                        break
             if ref_end is not None and lat_top:
                 ref_top = _clean_top10(by_end[ref_end])
                 if ref_top:

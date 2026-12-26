@@ -8,10 +8,10 @@ and FQE-compatible ``adjustments.json`` records.
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import math
 import statistics
 from dataclasses import dataclass, field
-from datetime import date
 from enum import Enum
 from typing import Any
 
@@ -355,7 +355,7 @@ def build_automated_qoe_bridge(
 ) -> QoEBridgeResult:
     """Run the 7-step QoE bridge and 4 real-world accounting distortion fixes."""
     canonical = _ensure_ledger(ledger)
-    eff_as_of = decision_at or canonical.as_of or date.today().isoformat()
+    eff_as_of = decision_at or canonical.as_of or shanghai_today_iso()
     periods = (
         canonical.pit_periods(eff_as_of)
         if eff_as_of

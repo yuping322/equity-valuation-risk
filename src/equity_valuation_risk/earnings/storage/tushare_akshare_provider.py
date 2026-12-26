@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today
 import os
 import time
 from datetime import date, datetime, timedelta
@@ -210,7 +211,7 @@ class TushareAkshareProvider(MarketDataProvider):
             pass
 
         # 仅在实时近端（非历史回测）时使用 AkShare 兜底，防止历史回测引入未来函数
-        if np_wan is None and abs((date.today() - ann_date).days) <= 45:
+        if np_wan is None and abs((shanghai_today() - ann_date).days) <= 45:
             try:
                 import akshare as ak
 

@@ -8,9 +8,9 @@ and valuation artifacts—free from confirmation bias.
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import json
 import math
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -301,7 +301,7 @@ def scaffold_red_team_memo(
     red_team_dir.mkdir(parents=True, exist_ok=True)
     memo_path = red_team_dir / "memo.json"
 
-    eff_as_of = as_of_date or date.today().isoformat()
+    eff_as_of = as_of_date or shanghai_today_iso()
     clean_ticker = str(ticker).strip()
     clean_name = str(company_name or clean_ticker).strip()
 

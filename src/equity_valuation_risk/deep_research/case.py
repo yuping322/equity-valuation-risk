@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import json
 import re
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -240,7 +241,7 @@ def resolve_case_dir(
     if case_dir is not None:
         return Path(case_dir).expanduser()
     root = Path(base_dir).expanduser() if base_dir is not None else default_research_dir()
-    eff_date = (as_of_date or date.today().isoformat()).replace("-", "")
+    eff_date = (as_of_date or shanghai_today_iso()).replace("-", "")
     slug = normalize_ticker_slug(ticker)
     return root / f"case_{eff_date}_{slug}"
 
@@ -262,7 +263,7 @@ def init_case(
     case_dir: str | Path | None = None,
 ) -> ResearchCase:
     """Idempotently initialize a standardized research case workspace and its manifest."""
-    eff_as_of = as_of_date or date.today().isoformat()
+    eff_as_of = as_of_date or shanghai_today_iso()
     target = resolve_case_dir(
         ticker,
         as_of_date=eff_as_of,

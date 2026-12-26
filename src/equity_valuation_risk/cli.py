@@ -15,6 +15,7 @@ Legacy domain subcommands (preserved for backward compatibility):
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import argparse
 import inspect
 import json
@@ -700,7 +701,6 @@ def _dispatch_thesis(args: list[str]) -> int:
         parser.add_argument("--catalyst-evidence", default="", help="Evidence note for catalyst status update.")
         ns = parser.parse_args(rest)
 
-        import datetime as dt
 
         from equity_valuation_risk.research.monitoring import (
             load_thesis_ledger,
@@ -710,7 +710,7 @@ def _dispatch_thesis(args: list[str]) -> int:
 
         case_dir = Path(ns.case)
         rec = load_thesis_ledger(case_dir)
-        eff_date = (ns.as_of or dt.date.today().isoformat())[:10]
+        eff_date = (ns.as_of or shanghai_today_iso())[:10]
         updated = record_thesis_decision(
             rec,
             action=ns.action,

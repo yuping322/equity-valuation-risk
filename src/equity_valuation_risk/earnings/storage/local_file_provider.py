@@ -36,7 +36,10 @@ def parse_snapshot_record(row: dict[str, Any]) -> EarningsEventSnapshot:
     if isinstance(raw_notice, datetime):
         notice_dt = raw_notice
     elif raw_notice:
-        notice_dt = datetime.fromisoformat(str(raw_notice))
+        try:
+            notice_dt = datetime.fromisoformat(str(raw_notice).strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError(f"{stock_code} notice_datetime 格式非法: {raw_notice!r}") from exc
     else:
         notice_dt = datetime(2026, 1, 15, 18, 0)
 
@@ -44,7 +47,10 @@ def parse_snapshot_record(row: dict[str, Any]) -> EarningsEventSnapshot:
     if isinstance(raw_t0, date) and not isinstance(raw_t0, datetime):
         t0_d = raw_t0
     elif raw_t0:
-        t0_d = date.fromisoformat(str(raw_t0)[:10])
+        try:
+            t0_d = date.fromisoformat(str(raw_t0).strip()[:10])
+        except ValueError as exc:
+            raise ValueError(f"{stock_code} t0_trade_date 格式非法: {raw_t0!r}") from exc
     else:
         t0_d = notice_dt.date()
 

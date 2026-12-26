@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import argparse
 import json
 import sys
@@ -548,7 +549,6 @@ def _cmd_deep(args: list[str]) -> int:
     ap.add_argument("--with-cpe", action="store_true", help="Also scaffold CPE four-file templates.")
     ns = ap.parse_args(args)
 
-    import datetime as dt
 
     from equity_valuation_risk.deep_research.bridge import run_research_workbench
     from equity_valuation_risk.deep_research.case import resolve_case_dir
@@ -571,7 +571,7 @@ def _cmd_deep(args: list[str]) -> int:
         compute_restatement_diff,
     )
 
-    eff_as_of = (ns.as_of or dt.date.today().isoformat())[:10]
+    eff_as_of = (ns.as_of or shanghai_today_iso())[:10]
     provider_used = "offline_ledger"
     if ns.ledger:
         ledger_data = _load_json(ns.ledger)

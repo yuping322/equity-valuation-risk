@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 from typing import Any, Dict, List
 
 from equity_valuation_risk.common.numerics import finite_float as _ff
@@ -133,7 +133,7 @@ MONITOR_TEMPLATES: Dict[str, Dict[str, str]] = {
 def build_red_flag_graph(payload: Dict[str, Any], score: float, details: Dict[str, Any]) -> Dict[str, Any]:
     """Dynamically assemble causal DAG of active evidence -> risk states -> valuation impact."""
     points = details["point_scores"]
-    as_of = payload.get("as_of_date") or date.today().isoformat()
+    as_of = payload.get("as_of_date") or shanghai_today_iso()
 
     nodes: List[Dict[str, Any]] = []
     edges: List[Dict[str, Any]] = []
@@ -221,7 +221,7 @@ def build_red_flag_graph(payload: Dict[str, Any], score: float, details: Dict[st
 
 
 def build_scorecard(payload: Dict[str, Any], score: float, details: Dict[str, Any]) -> Dict[str, Any]:
-    as_of = payload.get("as_of_date") or date.today().isoformat()
+    as_of = payload.get("as_of_date") or shanghai_today_iso()
     trend = payload.get("trend") or {}
 
     point_sorted = sorted(details["point_scores"].items(), key=lambda x: x[1], reverse=True)
@@ -260,7 +260,7 @@ def build_monitor_plan(
     details: Dict[str, Any],
 ) -> Dict[str, Any]:
     """Generate driver-tailored 90-day monitoring plan."""
-    as_of = payload.get("as_of_date") or date.today().isoformat()
+    as_of = payload.get("as_of_date") or shanghai_today_iso()
     points = details["point_scores"]
     point_sorted = sorted(points.items(), key=lambda x: x[1], reverse=True)
 

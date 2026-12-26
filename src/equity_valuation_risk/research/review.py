@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -353,7 +354,6 @@ def collect_review_checklist(
     persist_thesis: bool = False,
 ) -> dict[str, Any]:
     """Scan research cases and aggregate expired theses, deviations, forecast errors, and open reads."""
-    import datetime as dt
     import json
 
     from equity_valuation_risk.research.case_inputs import (
@@ -367,7 +367,7 @@ def collect_review_checklist(
         save_thesis_ledger,
     )
 
-    eff_as_of = (as_of or dt.date.today().isoformat())[:10]
+    eff_as_of = (as_of or shanghai_today_iso())[:10]
     case_paths = _discover_case_dirs(cases_dirs)
 
     theses: list[ThesisRecord] = []

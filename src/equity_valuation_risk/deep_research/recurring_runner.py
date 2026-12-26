@@ -8,6 +8,7 @@ Markdown change report ready for scheduled delivery.
 """
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today, shanghai_today_iso
 from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text, period_sort_key, safe_float, strip_exchange_suffix
 
 import argparse
@@ -300,9 +301,9 @@ def fetch_cn_latest_interims_batch(
         return {}
     if min_report_date is None:
         try:
-            ref_dt = dt.date.fromisoformat(str(as_of)[:10]) if as_of else dt.date.today()
+            ref_dt = dt.date.fromisoformat(str(as_of)[:10]) if as_of else shanghai_today()
         except ValueError:
-            ref_dt = dt.date.today()
+            ref_dt = shanghai_today()
         min_report_date = (ref_dt - dt.timedelta(days=540)).isoformat()
 
     code_to_symbol: dict[str, str] = {}
@@ -413,7 +414,7 @@ def fetch_cn_live_prices_batch(
             from equity_valuation_risk.providers.tushare_provider import TushareProvider
 
             tp = TushareProvider(token=tok, timeout=10.0, retries=1)
-            end_d = dt.date.fromisoformat(str(as_of)[:10]) if as_of else dt.date.today()
+            end_d = dt.date.fromisoformat(str(as_of)[:10]) if as_of else shanghai_today()
             start_s = (end_d - dt.timedelta(days=12)).strftime("%Y%m%d")
             end_s = end_d.strftime("%Y%m%d")
             cal_rows = tp.query_table(
@@ -839,7 +840,7 @@ def run_recurring_snapshot(
     max_workers: int = 8,
 ) -> dict[str, Any]:
     """Run full recurring snapshot, persist JSON + diff Markdown + observation log, and return structured summary."""
-    today_iso = dt.date.today().isoformat()
+    today_iso = shanghai_today_iso()
     eff_as_of = as_of or today_iso
     snap_path = Path(snapshot_dir)
     snap_path.mkdir(parents=True, exist_ok=True)

@@ -15,7 +15,8 @@ import math
 import os
 import re
 import tempfile
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
+from zoneinfo import ZoneInfo
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -467,3 +468,32 @@ def safe_int(value: Any, default: int) -> int:
     """Return an ``int`` from a finite numeric ``value``, falling back to ``default`` on ``None``/``bool``/``NaN``/``±Inf``."""
     res = finite_int(value)
     return default if res is None else res
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def shanghai_today() -> date:
+    """Return today's calendar date in Asia/Shanghai (UTC+8)."""
+    return datetime.now(SHANGHAI_TZ).date()
+
+
+def shanghai_today_iso() -> str:
+    """Return today's calendar date in Asia/Shanghai as ``YYYY-MM-DD``."""
+    return shanghai_today().isoformat()
+
+
+def safe_parse_iso_date(value: Any) -> date | None:
+    """Safely parse an ISO-like date/datetime value into a ``date`` or ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    s = str(value).strip()
+    if not s or s.lower() in {"nan", "none", "nat", "null"}:
+        return None
+    try:
+        return date.fromisoformat(s[:10])
+    except ValueError:
+        return None

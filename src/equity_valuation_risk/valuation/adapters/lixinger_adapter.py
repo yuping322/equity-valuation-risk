@@ -6,7 +6,8 @@ Supports A-share (CN) and HK companies via https://open.lixinger.com/api/.
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from equity_valuation_risk.common.numerics import shanghai_today
+from datetime import timedelta
 from typing import Any, Dict, List, Optional
 
 import requests
@@ -48,7 +49,7 @@ class LixingerAdapter:
         code = symbol.split(".")[0].strip()
         mkt = market.upper()
         prefix = "hk" if mkt == "HK" else "cn"
-        today = date.today()
+        today = shanghai_today()
         start_5y = (today - timedelta(days=365 * lookback_years)).isoformat()
         start_30d = (today - timedelta(days=30)).isoformat()
         today_s = today.isoformat()

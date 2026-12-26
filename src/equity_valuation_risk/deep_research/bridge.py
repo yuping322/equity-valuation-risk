@@ -7,6 +7,7 @@ preserving complete independence of every underlying EVR module (``core``,
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 from equity_valuation_risk.common.numerics import (
     atomic_write_json,
     finite_float,
@@ -22,7 +23,6 @@ from equity_valuation_risk.common.numerics import (
 
 import json
 import re
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -121,7 +121,7 @@ def _select_pit_periods(
     canonical: CanonicalFinancialLedger,
     decision_at: str | None = None,
 ) -> tuple[str, list[FinancialPeriod], list[FinancialPeriod]]:
-    eff_as_of = decision_at or canonical.as_of or date.today().isoformat()
+    eff_as_of = decision_at or canonical.as_of or shanghai_today_iso()
     periods = canonical.pit_periods(eff_as_of) if eff_as_of else sorted(
         canonical.periods, key=lambda p: period_sort_key(p.report_period)
     )
@@ -532,7 +532,7 @@ def run_ledger_risk_monitor(
 ) -> dict[str, Any]:
     """Evaluate active Risk Monitor rules deterministically against ledger + external features."""
     canonical = _ensure_ledger(ledger)
-    eff_as_of = decision_at or canonical.as_of or date.today().isoformat()
+    eff_as_of = decision_at or canonical.as_of or shanghai_today_iso()
     security_id = canonical.symbol or canonical.instrument_id or "UNKNOWN"
 
     registry = FeatureRegistry()
@@ -860,7 +860,7 @@ def run_research_workbench(
         as_of_date
         or (canonical.as_of if canonical is not None else None)
         or (str(fqe_payload.get("as_of_date") or "") if isinstance(fqe_payload, dict) else None)
-        or date.today().isoformat()
+        or shanghai_today_iso()
     )
 
     case: ResearchCase = init_case(

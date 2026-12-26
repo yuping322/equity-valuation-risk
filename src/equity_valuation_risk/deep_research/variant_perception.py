@@ -7,6 +7,7 @@ actionable catalyst within an 18-month window to mitigate value-trap risk.
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import math
 from datetime import date
 from pathlib import Path
@@ -113,7 +114,7 @@ def build_variant_perception(
     overwrite: bool = False,
 ) -> dict[str, Any]:
     """Construct a structured Variant Perception document and optionally persist it to ``case_dir``."""
-    eff_as_of = as_of_date or date.today().isoformat()
+    eff_as_of = as_of_date or shanghai_today_iso()
     clean_ticker = str(ticker).strip()
     clean_name = str(company_name or clean_ticker).strip()
 

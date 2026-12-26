@@ -16,11 +16,12 @@ Fixes applied in v2:
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today, shanghai_today_iso
 import json
 import math
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 import requests
@@ -102,7 +103,7 @@ class AkShareAdapter:
         """Fetch live price, total_shares, total_mv_yi, pe_ttm, pb for A-share symbols via Tencent quote API."""
         session = self._make_session()
         out: Dict[str, Dict[str, Any]] = {}
-        today_str = date.today().isoformat()
+        today_str = shanghai_today_iso()
         normalized = [_normalize_cn_code(s) for s in symbols if s]
 
         for i in range(0, len(normalized), 50):
@@ -156,7 +157,7 @@ class AkShareAdapter:
 
     def fetch_risk_free_rate(self) -> float:
         """Fetch latest 10Y China Government Bond yield (cached per day)."""
-        today = date.today()
+        today = shanghai_today()
         today_iso = today.isoformat()
         if self._cached_rf_date == today_iso and self._cached_rf_rate is not None:
             return self._cached_rf_rate

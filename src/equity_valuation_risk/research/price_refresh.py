@@ -8,8 +8,8 @@ implied 5Y FCF CAGR, persists a new immutable snapshot, and refreshes
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today_iso
 import copy
-import datetime as dt
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -86,7 +86,7 @@ def refresh_case_prices(
     update_summary: bool = True,
 ) -> dict[str, Any]:
     """Refresh market price across research cases in ``price_refresh`` mode (locked WACC)."""
-    eff_as_of = (as_of or dt.date.today().isoformat())[:10]
+    eff_as_of = (as_of or shanghai_today_iso())[:10]
     discovered = _discover_case_dirs(case_dirs)
     refreshed: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []

@@ -18,12 +18,12 @@ Zero-token production adapter powered by free EastMoney APIs (with Tencent quote
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import shanghai_today, shanghai_today_iso
 import json
 import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
 from pathlib import Path
 from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
@@ -415,7 +415,7 @@ class EastMoneyGlobalAdapter:
 
     def fetch_fx_rates(self) -> Dict[str, float]:
         """Fetch live FX rates from EastMoney push2 (cached per day)."""
-        today_iso = date.today().isoformat()
+        today_iso = shanghai_today_iso()
         if self._cached_fx_date == today_iso and self._cached_fx_rates is not None:
             return dict(self._cached_fx_rates)
 
@@ -455,7 +455,7 @@ class EastMoneyGlobalAdapter:
 
     def fetch_risk_free_rate(self, market: str = "US") -> float:
         """Fetch latest 10Y US Treasury yield (used for US & USD-pegged HK), cached per day."""
-        today_iso = date.today().isoformat()
+        today_iso = shanghai_today_iso()
         if self._cached_rf_date == today_iso and self._cached_rf_rate is not None:
             return self._cached_rf_rate
 
@@ -549,7 +549,7 @@ class EastMoneyGlobalAdapter:
         else:
             raise ValueError(f"Unsupported market '{market}'. Expected 'HK' or 'US'.")
 
-        today_str = date.today().isoformat()
+        today_str = shanghai_today_iso()
         try:
             j = self._get_json(
                 session,
@@ -749,7 +749,7 @@ class EastMoneyGlobalAdapter:
         """
         secucode = f"{code}.HK"
         n_years = max(6, lookback_years + 2)
-        cutoff_year = date.today().year - n_years
+        cutoff_year = shanghai_today().year - n_years
         flt_ann = f'(SECUCODE="{secucode}")(DATE_TYPE_CODE="001")(REPORT_DATE>=\'{cutoff_year}-01-01\')'
 
         with ThreadPoolExecutor(max_workers=4) as ex:
@@ -887,7 +887,7 @@ class EastMoneyGlobalAdapter:
         Returns (fs_rows, report_currency, fetch_mode, fx_mult, inferred_industry, latest_basic_eps).
         """
         n_years = max(6, lookback_years + 2)
-        cutoff_year = date.today().year - n_years
+        cutoff_year = shanghai_today().year - n_years
         flt_ann = f'(SECURITY_CODE="{sym}")(DATE_TYPE_CODE="001")(REPORT_DATE>=\'{cutoff_year}-01-01\')'
 
         with ThreadPoolExecutor(max_workers=4) as ex:
@@ -1391,7 +1391,7 @@ class EastMoneyGlobalAdapter:
         (+ batch Tencent quotes for US), completely avoiding per-stock push2 rate-limiting.
         """
         mkt = market.upper()
-        today_iso = date.today().isoformat()
+        today_iso = shanghai_today_iso()
         cache_key = (mkt, today_iso)
         with _PEER_POOL_LOCK:
             if cache_key in self._peer_pool_cache:
@@ -1505,7 +1505,7 @@ class EastMoneyGlobalAdapter:
     ) -> Optional[Dict[str, Any]]:
         """Fetch the latest interim/quarterly summary row newer than latest_annual_date (HK/US)."""
         mkt = market.upper()
-        cutoff = latest_annual_date[:10] if latest_annual_date else f"{date.today().year - 1}-12-31"
+        cutoff = latest_annual_date[:10] if latest_annual_date else f"{shanghai_today().year - 1}-12-31"
         try:
             sess = self._make_session()
             if mkt == "HK":
@@ -1704,7 +1704,7 @@ class EastMoneyGlobalAdapter:
 
         latest_candle: Dict[str, Any] = {}
         if q.get("price") is not None and float(q["price"]) > 0:
-            latest_candle = {"date": q.get("price_date") or date.today().isoformat(), "close": float(q["price"])}
+            latest_candle = {"date": q.get("price_date") or shanghai_today_iso(), "close": float(q["price"])}
         else:
             fetch_warnings.append("Missing latest price from quote endpoint.")
 
