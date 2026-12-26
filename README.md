@@ -42,6 +42,10 @@ pip install -e ".[all]"
 - `EVR_STATE_DIR`：自定义风控状态数据库目录（默认 `~/.local/state/equity-valuation-risk`）
 - `EVR_RESEARCH_DIR`：自定义深度研究 Case 目录（默认当前目录下 `research_cases/`）
 
+使用本地 qdata v2 时，将 `QDATA_ROOT` 设为包含 `snapshots/` 和 `canonical/` 的库根目录。
+支持 `--qdata-dir` 的命令也可直接传入该目录或其 `snapshots/` 子目录。
+显式参数优先，其次依次读取 `EVR_QDATA_SNAPSHOT_DIR`、`QDATA_SNAPSHOT_DIR`、`QDATA_ROOT`。
+
 ### 2. 常用命令（日常只需记住 5 条主命令）
 
 ```bash

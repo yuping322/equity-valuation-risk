@@ -469,3 +469,60 @@ def test_seven_track_rejects_extreme_pe_and_negative_roic() -> None:
         roic_pct=-2.5,
     )
     assert _eval_track_k(k_neg_roic, cfg) is None
+
+
+def test_golden_qdata_root_selects_portable_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolve the auto chain and read a fixture close without relying on a local index."""
+    pytest.importorskip("qdata")
+    import pandas as pd
+    from qdata.ingestion import IngestionService
+    from equity_valuation_risk.providers.factory import build_ledger_provider
+
+    raw, _ = _load_golden("600519.SH")
+    market = raw["market_data"]
+    day = market["as_of"]
+    service = IngestionService(tmp_path)
+    service.register_contracts()
+    version = service.materializer.materialize(
+        "stock_daily",
+        day[:4],
+        pd.DataFrame(
+            [
+                {
+                    "symbol": raw["symbol"],
+                    "date": pd.Timestamp(day),
+                    "close": market["price"],
+                    "adjust": "none",
+                }
+            ]
+        ),
+    )
+    sid = service.catalog.create_snapshot(
+        [
+            {
+                "dataset": "stock_daily",
+                "partition_value": day[:4],
+                "version_id": version["version_id"],
+                "path": version["path"],
+            }
+        ]
+    )
+    (tmp_path / "catalog").rename(tmp_path / "offline-catalog")
+    monkeypatch.delenv("EVR_QDATA_SNAPSHOT_DIR", raising=False)
+    monkeypatch.delenv("QDATA_SNAPSHOT_DIR", raising=False)
+    monkeypatch.setenv("QDATA_ROOT", str(tmp_path))
+    _, chain = build_ledger_provider("auto", tushare_token="")
+    assert chain == "qdata+eastmoney"
+    provider, _ = build_ledger_provider("qdata")
+    ledger = provider.fetch_ledger(raw["symbol"], as_of=day)
+    assert ledger["provenance"]["snapshot_id"] == sid
+    assert ledger["market_data"]["price"] == pytest.approx(market["price"])
+    assert not (tmp_path / "catalog").exists()
+    # A pointer to a missing manifest must invalidate even a previously opened client.
+    (tmp_path / "snapshots" / "CURRENT").write_text("snap_missing\n", encoding="utf-8")
+    assert not provider.is_available
+    assert not provider.is_available
+    _, fallback = build_ledger_provider("auto", tushare_token="")
+    assert fallback == "eastmoney"

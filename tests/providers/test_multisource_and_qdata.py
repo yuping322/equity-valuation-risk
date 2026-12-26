@@ -14,6 +14,7 @@ from equity_valuation_risk.providers import (
     EastMoneyProvider,
     QDataProvider,
     RateLimiter,
+    build_ledger_provider,
 )
 
 
@@ -266,8 +267,21 @@ def test_qdata_provider_end_to_end_and_composite_enrichment(tmp_path: Path) -> N
     r2 = svc.run(plan_mkt)
     assert r2.snapshot_id is not None
 
-    qd = QDataProvider(snapshot_dir=tmp_path)
+    # Verify the original local catalog path, then restore only portable files.
+    assert QDataProvider(snapshot_dir=tmp_path).is_available
+
+    (tmp_path / "catalog").rename(tmp_path / "offline-catalog")
+    qd, _ = build_ledger_provider("qdata", qdata_snapshot_dir=tmp_path)
     assert qd.is_available is True
+    assert QDataProvider(snapshot_dir=tmp_path / "snapshots").is_available
+    pinned, _ = build_ledger_provider(
+        "qdata", qdata_snapshot_dir=tmp_path / "snapshots", qdata_snapshot_id=r1.snapshot_id
+    )
+    assert pinned.is_available
+    assert pinned.fetch_ledger("600546.SH", as_of="2026-12-23")["provenance"]["snapshot_id"] == r1.snapshot_id
+    missing = QDataProvider(snapshot_dir=tmp_path, snapshot_id="snap_missing")
+    assert not missing.is_available
+    assert not missing.is_available  # A cached client must not change this result.
 
     # Strict PIT: before pub_date 2026-04-20, 2025-12-31 report must NOT leak
     ledger_early = qd.fetch_ledger("600546.SH", as_of="2026-04-15")
@@ -287,6 +301,7 @@ def test_qdata_provider_end_to_end_and_composite_enrichment(tmp_path: Path) -> N
     assert ledger["market_data"]["price"] == pytest.approx(11.22)
     assert ledger["market_data"]["market_cap"] == pytest.approx(222.43e8)
     assert ledger["provenance"]["provider"] == "qdata"
+    assert ledger["provenance"]["snapshot_id"] == r2.snapshot_id
 
     # CompositeProvider enriches governance from fallback while preserving qdata financials
     class _FakeGovFallback:

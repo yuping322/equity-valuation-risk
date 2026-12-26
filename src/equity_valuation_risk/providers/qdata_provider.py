@@ -19,6 +19,14 @@ from .protocol import (
 )
 
 
+def _qdata_root(directory: str | Path) -> Path:
+    """Accept the lake root or its manifests folder. open_client adds snapshots/ itself."""
+    path = Path(directory).expanduser()
+    if path.name == "snapshots" and not (path / "snapshots").is_dir():
+        return path.parent
+    return path
+
+
 def _sf(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
@@ -77,11 +85,12 @@ class QDataProvider:
         strict_next_day_pit: bool = False,
         client: Any | None = None,
     ) -> None:
-        self.snapshot_dir = Path(snapshot_dir) if snapshot_dir is not None else None
+        self.snapshot_dir = _qdata_root(snapshot_dir) if snapshot_dir is not None else None
         self.dsn = dsn
         self.snapshot_id = snapshot_id
         self.strict_next_day_pit = strict_next_day_pit
         self._client = client
+        self._injected_client = client is not None
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -101,13 +110,15 @@ class QDataProvider:
 
     @property
     def is_available(self) -> bool:
-        if self._client is not None:
+        if self._injected_client:
             return True
-        if self.snapshot_dir is None or not self.snapshot_dir.exists():
+        if self.snapshot_dir is None or not self.snapshot_dir.is_dir():
             return False
         try:
             client = self._get_client()
-            return bool(getattr(client, "resolved_snapshot_id", None))
+            # A cached client can lack CURRENT. A pinned ID can also be absent.
+            sid = client.resolved_snapshot_id
+            return bool(sid and client.catalog.snapshot_exists(sid))
         except (OSError, RuntimeError, ValueError, ImportError, KeyError):
             return False
 

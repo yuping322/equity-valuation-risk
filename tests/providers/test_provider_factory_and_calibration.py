@@ -23,14 +23,17 @@ from equity_valuation_risk.providers.tushare_provider import TushareProvider
 def test_provider_factory_modes_and_doctor_qdata(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     snap_root = tmp_path / "qdata_root"
     (snap_root / "snapshots").mkdir(parents=True)
+    monkeypatch.delenv("EVR_QDATA_SNAPSHOT_DIR", raising=False)
+    monkeypatch.delenv("QDATA_SNAPSHOT_DIR", raising=False)
     monkeypatch.setenv("QDATA_ROOT", str(snap_root))
     monkeypatch.delenv("TUSHARE_TOKEN", raising=False)
 
-    assert resolve_qdata_snapshot_dir() == snap_root / "snapshots"
+    assert resolve_qdata_snapshot_dir() == snap_root
 
     qd, qd_name = build_ledger_provider("qdata")
     assert isinstance(qd, QDataProvider)
     assert qd_name == "qdata"
+    assert qd.snapshot_dir == snap_root
 
     ts, ts_name = build_ledger_provider("tushare", tushare_token="tok")
     assert isinstance(ts, TushareProvider)
@@ -48,6 +51,24 @@ def test_provider_factory_modes_and_doctor_qdata(monkeypatch: pytest.MonkeyPatch
     doc = run_provider_doctor(check_network=False)
     by_name = {p.name: p for p in doc.providers}
     assert by_name["qdata"].configured is True
+
+
+def test_qdata_root_precedence_and_legacy_paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # A lake can itself be named snapshots.
+    root = tmp_path / "snapshots"
+    manifests = root / "snapshots"
+    manifests.mkdir(parents=True)
+    monkeypatch.setenv("QDATA_ROOT", str(tmp_path / "other"))
+    monkeypatch.setenv("QDATA_SNAPSHOT_DIR", str(manifests))
+    monkeypatch.delenv("EVR_QDATA_SNAPSHOT_DIR", raising=False)
+    assert resolve_qdata_snapshot_dir() == root
+    monkeypatch.setenv("EVR_QDATA_SNAPSHOT_DIR", str(tmp_path / "evr"))
+    assert resolve_qdata_snapshot_dir() == tmp_path / "evr"
+    for supplied in (root, manifests):
+        assert resolve_qdata_snapshot_dir(supplied) == root
+        provider, _ = build_ledger_provider("qdata", qdata_snapshot_dir=supplied)
+        assert provider.snapshot_dir == root
+        assert QDataProvider(snapshot_dir=supplied).snapshot_dir == root
 
 
 def test_tushare_provider_extracts_perpetual_bonds_cash_gap_and_unverified_gov_flag() -> None:

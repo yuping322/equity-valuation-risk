@@ -7,30 +7,18 @@ from pathlib import Path
 from typing import Any
 
 from .eastmoney_provider import EastMoneyProvider
-from .qdata_provider import CompositeProvider, QDataProvider
+from .qdata_provider import CompositeProvider, QDataProvider, _qdata_root
 from .tushare_provider import TushareProvider
 
 
 def resolve_qdata_snapshot_dir(explicit_dir: str | Path | None = None) -> Path | None:
-    """Resolve an existing or configured ``qdata`` snapshot directory path."""
-    candidates: list[str | Path] = []
+    """Resolve the qdata lake root, preferring an explicit path over environment settings."""
     if explicit_dir is not None and str(explicit_dir).strip():
-        candidates.append(explicit_dir)
+        return _qdata_root(explicit_dir)
     for env_key in ("EVR_QDATA_SNAPSHOT_DIR", "QDATA_SNAPSHOT_DIR", "QDATA_ROOT"):
         val = os.getenv(env_key, "").strip()
         if val:
-            candidates.append(val)
-
-    for raw in candidates:
-        p = Path(raw).expanduser()
-        if not str(p):
-            continue
-        snap_sub = p / "snapshots"
-        if snap_sub.is_dir():
-            return snap_sub
-        if p.exists():
-            return p
-        return p
+            return _qdata_root(val)
     return None
 
 
