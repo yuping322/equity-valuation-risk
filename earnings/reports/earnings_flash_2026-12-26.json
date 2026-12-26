@@ -2,104 +2,12 @@
   "schema_version": "evr.earnings_watcher.v1",
   "as_of": "2026-12-26",
   "stage": "both",
-  "new_events_count": 4,
-  "skipped_duplicates": 1,
+  "new_events_count": 0,
+  "skipped_duplicates": 5,
   "official_summaries_count": 0,
   "waiting_data_count": 0,
   "warnings": [],
-  "new_events": [
-    {
-      "event_key": "ts:forecast:688815.SH:2026-12-31:2026-12-24",
-      "symbol": "688815.SH",
-      "name": "N羲禾",
-      "report_period": "2026-12-31",
-      "event_type": "earnings_preannouncement",
-      "ann_date": "2026-12-24",
-      "tier": "TIER3_MARKET",
-      "headline": "2026-12-31 预增：预计2026年1-12月归属于上市公司股东的净利润盈利:63,198.3万元至77,242.37万元,同比上年增长:26",
-      "metrics": {
-        "forecast_type": "预增",
-        "net_profit_mid_wan": 70220.33,
-        "net_profit_yoy_pct": 300.0,
-        "last_parent_net_wan": 17554.99,
-        "expectation_gap_score": 52.32,
-        "gap_magnitude_pct": 300.0
-      },
-      "price_context": {
-        "price": 263.5,
-        "pe_ttm": 72.51,
-        "pb": 23.58,
-        "dv_ttm_pct": null,
-        "mv_yi": 343.0,
-        "price_position": "合理区",
-        "price_position_detail": "PE 72.5x / PB 23.58x"
-      },
-      "source": "tushare:forecast"
-    },
-    {
-      "event_key": "ts:periodic:301685.SZ:2024-12-31:2026-12-23",
-      "symbol": "301685.SZ",
-      "name": "301685.SZ",
-      "report_period": "2024-12-31",
-      "event_type": "periodic_report",
-      "ann_date": "2026-12-23",
-      "tier": "TIER3_MARKET",
-      "headline": "2024-12-31 正式财报已披露",
-      "metrics": {
-        "revenue_yoy_pct": 99.768,
-        "dedt_profit": 88781100.0,
-        "dedt_yoy_pct": 266.7974,
-        "roe_pct": 34.0296,
-        "gross_margin_pct": 24.7886,
-        "ocfps": 0.33,
-        "eps": 0.85
-      },
-      "price_context": {},
-      "source": "tushare:fina_indicator"
-    },
-    {
-      "event_key": "ts:periodic:301685.SZ:2025-12-31:2026-12-23",
-      "symbol": "301685.SZ",
-      "name": "301685.SZ",
-      "report_period": "2025-12-31",
-      "event_type": "periodic_report",
-      "ann_date": "2026-12-23",
-      "tier": "TIER3_MARKET",
-      "headline": "2025-12-31 正式财报已披露",
-      "metrics": {
-        "revenue_yoy_pct": 88.2692,
-        "dedt_profit": 129301100.0,
-        "dedt_yoy_pct": 45.6403,
-        "roe_pct": 32.1456,
-        "gross_margin_pct": 19.2123,
-        "ocfps": 1.12,
-        "eps": 1.2
-      },
-      "price_context": {},
-      "source": "tushare:fina_indicator"
-    },
-    {
-      "event_key": "ts:periodic:301685.SZ:2026-09-30:2026-12-23",
-      "symbol": "301685.SZ",
-      "name": "301685.SZ",
-      "report_period": "2026-09-30",
-      "event_type": "periodic_report",
-      "ann_date": "2026-12-23",
-      "tier": "TIER3_MARKET",
-      "headline": "2026-09-30 正式财报已披露",
-      "metrics": {
-        "revenue_yoy_pct": 26.8027,
-        "dedt_profit": 120336500.0,
-        "dedt_yoy_pct": 36.4903,
-        "roe_pct": 20.4139,
-        "gross_margin_pct": 20.4655,
-        "ocfps": 0.8538,
-        "eps": 1.03
-      },
-      "price_context": {},
-      "source": "tushare:fina_indicator"
-    }
-  ],
+  "new_events": [],
   "official_summaries": [],
   "waiting_data": [],
   "flash_markdown_path": "evr_state/earnings/reports/earnings_flash_2026-12-26.md",
