@@ -483,8 +483,17 @@ def test_p1_composite_offline_no_fallback_and_rejects_live_leak_for_historical_a
     assert any("rejected live/future fallback" in w for w in out_guard["provenance"]["warnings"])
 
 
-def test_p1_qdata_bare_6digit_symbol_fallback() -> None:
+def test_p1_qdata_bare_6digit_symbol_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from importlib.util import find_spec
+    from types import SimpleNamespace
+
     import pandas as pd
+
+    # The injected client consumes only query attributes. Exercise the same
+    # fallback assertions in standalone EVR CI and with the optional real SDK.
+    if find_spec("qdata") is None:
+        monkeypatch.setitem(sys.modules, "qdata.api", SimpleNamespace(DataQuery=SimpleNamespace))
 
     queried: list[tuple[str, tuple[str, ...]]] = []
 
