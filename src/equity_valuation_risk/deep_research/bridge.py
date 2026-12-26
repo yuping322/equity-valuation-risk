@@ -10,8 +10,13 @@ from __future__ import annotations
 from equity_valuation_risk.common.numerics import (
     atomic_write_json,
     finite_float,
+    infer_period_slot,
     is_cn_st_name,
-    safe_int,
+    normalize_period_tag,
+    period_annualize_factor,
+    period_sort_key,
+    select_annual_periods,
+    select_same_slot_periods,
     strip_exchange_suffix,
 )
 
@@ -118,37 +123,13 @@ def _select_pit_periods(
 ) -> tuple[str, list[FinancialPeriod], list[FinancialPeriod]]:
     eff_as_of = decision_at or canonical.as_of or date.today().isoformat()
     periods = canonical.pit_periods(eff_as_of) if eff_as_of else sorted(
-        canonical.periods, key=lambda p: p.report_period
+        canonical.periods, key=lambda p: period_sort_key(p.report_period)
     )
     if not periods:
         raise ValueError(
             f"No PIT-eligible financial periods found for {canonical.symbol} as of {eff_as_of}"
         )
-    _INTERIM_TYPES = {"interim", "quarterly", "q1", "q2", "q3", "h1", "semi_annual", "9m"}
-    annual_periods = [
-        p for p in periods
-        if str(getattr(p, "period_type", "") or "").strip().lower() not in _INTERIM_TYPES
-        and (
-            str(p.report_period).endswith("-12-31")
-            or (
-                (safe_int(getattr(p, "fiscal_year_end_month", 12), 12) or 12) != 12
-                and len(str(p.report_period)) >= 7
-                and str(p.report_period)[5:7] == f"{int(getattr(p, 'fiscal_year_end_month', 12)):02d}"
-            )
-        )
-    ]
-    if len(annual_periods) < 2:
-        # Fallback for non-December FY HK/US ledgers whose annual periods lack explicit period_type='annual'
-        non_interim = [
-            p for p in periods
-            if str(getattr(p, "period_type", "") or "").strip().lower() not in _INTERIM_TYPES
-            and (
-                str(getattr(p, "period_type", "") or "").strip() != ""
-                or not str(p.report_period).endswith(("-03-31", "-06-30", "-09-30"))
-            )
-        ]
-        if len(non_interim) >= 2:
-            annual_periods = non_interim
+    annual_periods = select_annual_periods(periods)
     return eff_as_of, periods, annual_periods
 
 
@@ -215,7 +196,7 @@ def ledger_to_fqe_facts(
     latest_interim_dict: dict[str, Any] | None = None
     latest_single_q_dict: dict[str, Any] | None = None
     if annual_only and len(annual_periods) >= 2:
-        if periods[-1].report_period > annual_periods[-1].report_period:
+        if period_sort_key(periods[-1].report_period) > period_sort_key(annual_periods[-1].report_period):
             lat_int = periods[-1]
             latest_interim_dict = _period_to_fqe_dict(lat_int)
             # Compute YTD AR / Inventory change vs latest full fiscal year
@@ -225,11 +206,10 @@ def ledger_to_fqe_facts(
                     (lat_int.accounts_receivable - fy_ref.accounts_receivable) / fy_ref.accounts_receivable * 100.0, 2
                 )
             # Annualized AR/Revenue ratio for interim working-capital materiality gating
-            rp_str = str(lat_int.report_period)
-            ann_factor = (
-                4.0 if rp_str.endswith("-03-31")
-                else (2.0 if rp_str.endswith("-06-30")
-                      else (4.0 / 3.0 if rp_str.endswith("-09-30") else 1.0))
+            ann_factor = period_annualize_factor(
+                getattr(lat_int, "period_type", ""),
+                lat_int.report_period,
+                getattr(lat_int, "fiscal_year_end_month", 12),
             )
             if lat_int.revenue > 0 and lat_int.accounts_receivable >= 0:
                 latest_interim_dict["ar_to_ann_rev_pct"] = round(
@@ -249,29 +229,37 @@ def ledger_to_fqe_facts(
                         (int_payables - fy_payables) / fy_payables * 100.0, 2
                     )
             # Derive standalone single-quarter delta (Q1 standalone, Q2=H1-Q1, Q3=9M-H1)
-            rp = str(lat_int.report_period)
-            if rp.endswith("-03-31"):
+            rp_raw = str(lat_int.report_period)
+            rp_norm = normalize_period_tag(rp_raw)
+            lat_slot = infer_period_slot(
+                getattr(lat_int, "period_type", ""),
+                rp_raw,
+                getattr(lat_int, "fiscal_year_end_month", 12),
+            )
+            if lat_slot == "Q1":
                 latest_single_q_dict = {
-                    "period": f"{rp[:4]}Q1",
-                    "report_period": rp,
+                    "period": f"{rp_norm[:4]}Q1",
+                    "report_period": rp_raw,
                     "revenue": lat_int.revenue,
                     "net_income": lat_int.net_profit_parent,
                     "operating_cash_flow": lat_int.ocf,
                 }
             else:
                 prev_target = (
-                    f"{rp[:4]}-06-30" if rp.endswith("-09-30")
-                    else (f"{rp[:4]}-03-31" if rp.endswith("-06-30") else None)
+                    f"{rp_norm[:4]}-06-30" if lat_slot == "Q3"
+                    else (f"{rp_norm[:4]}-03-31" if lat_slot == "H1" else None)
                 )
                 if prev_target:
-                    prev_same_yr = [p for p in periods if str(p.report_period) == prev_target]
+                    prev_same_yr = [
+                        p for p in periods if normalize_period_tag(p.report_period) == prev_target
+                    ]
                     if prev_same_yr:
                         p0 = prev_same_yr[-1]
-                        q_label = f"{rp[:4]}Q3" if rp.endswith("-09-30") else f"{rp[:4]}Q2"
+                        q_label = f"{rp_norm[:4]}Q3" if lat_slot == "Q3" else f"{rp_norm[:4]}Q2"
                         latest_single_q_dict = {
                             "period": q_label,
-                            "report_period": rp,
-                            "prior_period": prev_target,
+                            "report_period": rp_raw,
+                            "prior_period": str(p0.report_period),
                             "revenue": round(lat_int.revenue - p0.revenue, 2),
                             "net_income": round(lat_int.net_profit_parent - p0.net_profit_parent, 2),
                             "operating_cash_flow": round(lat_int.ocf - p0.ocf, 2),
@@ -355,9 +343,19 @@ def ledger_to_risk_monitor_features(
     """Derive deterministic Risk Monitor features from a PIT ``CanonicalFinancialLedger``."""
     canonical = _ensure_ledger(ledger)
     eff_as_of, periods, annual_periods = _select_pit_periods(canonical, decision_at)
-    eval_periods = annual_periods if annual_periods else periods
-    latest = eval_periods[-1]
-    prev = eval_periods[-2] if len(eval_periods) >= 2 else None
+    if len(annual_periods) >= 2:
+        eval_periods = annual_periods
+        latest = eval_periods[-1]
+        prev = eval_periods[-2]
+    elif annual_periods:
+        eval_periods = annual_periods
+        latest = eval_periods[-1]
+        prev = None
+    else:
+        same_slot = select_same_slot_periods(periods, periods[-1])
+        eval_periods = same_slot if same_slot else [periods[-1]]
+        latest = eval_periods[-1]
+        prev = eval_periods[-2] if len(eval_periods) >= 2 else None
     gov = canonical.governance
     src = "EVR CanonicalFinancialLedger"
     market = _infer_market_from_symbol(canonical.symbol, canonical.instrument_id)
@@ -418,7 +416,20 @@ def ledger_to_risk_monitor_features(
 
     rev_val = finite_float(latest.revenue)
     if rev_val is not None and rev_val > 0:
-        rev_below = bool(market == "CN" and rev_val < 3e8)
+        rev_ann = rev_val * period_annualize_factor(
+            getattr(latest, "period_type", ""),
+            latest.report_period,
+            getattr(latest, "fiscal_year_end_month", 12),
+        )
+        sym_up = str(canonical.symbol or canonical.instrument_id or "").strip().upper()
+        digits = "".join(ch for ch in sym_up.split(".")[0] if ch.isdigit())
+        if sym_up.endswith(".BJ") or (len(digits) == 6 and digits.startswith(("43", "83", "87", "92"))):
+            cn_rev_floor = 5e7
+        elif len(digits) == 6 and digits.startswith(("300", "301", "688", "689")):
+            cn_rev_floor = 1e8
+        else:
+            cn_rev_floor = 3e8
+        rev_below = bool(market == "CN" and rev_ann < cn_rev_floor)
         features["operating_revenue_below_threshold"] = _fv(rev_below)
 
     gw_val = finite_float(latest.goodwill)
@@ -618,9 +629,16 @@ def ledger_to_forensics_payload(
     """Convert an EVR ``CanonicalFinancialLedger`` into a Fundamental Forensics v2.0 payload."""
     canonical = _ensure_ledger(ledger)
     eff_as_of, periods, annual_periods = _select_pit_periods(canonical, decision_at)
-    eval_periods = annual_periods if len(annual_periods) >= 2 else periods
-    latest = eval_periods[-1]
-    prev = eval_periods[-2] if len(eval_periods) >= 2 else None
+    prev: FinancialPeriod | None
+    if len(annual_periods) >= 2:
+        eval_periods = annual_periods
+        latest = eval_periods[-1]
+        prev = eval_periods[-2]
+    else:
+        same_slot = select_same_slot_periods(periods, periods[-1])
+        eval_periods = same_slot if same_slot else [periods[-1]]
+        latest = eval_periods[-1]
+        prev = eval_periods[-2] if len(eval_periods) >= 2 else None
     gov = canonical.governance
 
     archetype_map = {

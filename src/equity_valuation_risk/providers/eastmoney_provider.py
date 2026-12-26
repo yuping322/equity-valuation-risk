@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import infer_period_slot
+
 import math
 import re
 import time
@@ -693,6 +695,9 @@ class EastMoneyProvider:
         return {
             # CanonicalFinancialLedger / FinancialPeriod fields
             "report_period": period_end,
+            "period_type": (
+                _pt if (_pt := infer_period_slot("", period_end)) != "UNKNOWN" else "FY"
+            ),
             "published_date": published_date,
             "known_at": known_at,
             "revenue": _f0(_g("TOTAL_OPERATE_INCOME", "OPERATE_INCOME")),

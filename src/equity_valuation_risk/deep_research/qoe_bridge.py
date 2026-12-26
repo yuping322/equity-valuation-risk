@@ -15,6 +15,7 @@ from datetime import date
 from enum import Enum
 from typing import Any
 
+from equity_valuation_risk.common.numerics import period_sort_key
 from equity_valuation_risk.core.ledger import (
     CanonicalFinancialLedger,
     FinancialPeriod,
@@ -354,7 +355,7 @@ def build_automated_qoe_bridge(
     periods = (
         canonical.pit_periods(eff_as_of)
         if eff_as_of
-        else sorted(canonical.periods, key=lambda p: p.report_period)
+        else sorted(canonical.periods, key=lambda p: period_sort_key(p.report_period))
     )
     if not periods:
         raise ValueError(

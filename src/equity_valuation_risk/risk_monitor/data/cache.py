@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import sanitize_json_value
+
 import hashlib
 import json
 import sqlite3
@@ -58,7 +60,7 @@ class TTLCache:
 
     @staticmethod
     def make_key(namespace: str, params: dict[str, Any]) -> str:
-        raw = json.dumps({"ns": namespace, "p": params}, sort_keys=True, ensure_ascii=False, default=str)
+        raw = json.dumps(sanitize_json_value({"ns": namespace, "p": params}), sort_keys=True, ensure_ascii=False, allow_nan=False, default=str)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def get(self, key: str) -> Any | None:

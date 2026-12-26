@@ -1508,3 +1508,259 @@ def test_synthesized_evr_hardening_and_empirical_regressions() -> None:
 
     # 5. Snapshot cache version bumped to 5
     assert _SNAPSHOT_CACHE_VERSION == 5
+
+
+# =============================================================================
+# Round 16: Canonical Period Framework, Cross-Period Isolation & Strict JSON Guards
+# =============================================================================
+
+
+def test_round16_ast_no_json_dumps_without_allow_nan_false() -> None:
+    """Every json.dumps() call in src/equity_valuation_risk/ must specify allow_nan=False."""
+    import ast
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "equity_valuation_risk"
+    violations: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                if (
+                    isinstance(fn, ast.Attribute)
+                    and fn.attr == "dumps"
+                    and isinstance(fn.value, ast.Name)
+                    and fn.value.id == "json"
+                ):
+                    kw_map = {kw.arg: kw.value for kw in node.keywords}
+                    an = kw_map.get("allow_nan")
+                    if not (isinstance(an, ast.Constant) and an.value is False):
+                        violations.append(f"{py_file.relative_to(src_root)}:{node.lineno}")
+    assert not violations, f"json.dumps() without allow_nan=False found: {violations}"
+
+
+def test_round16_ast_no_bare_dec31_or_lexicographic_period_sort() -> None:
+    """core/ and deep_research/ must use canonical period helpers instead of bare -12-31 or raw report_period sorts."""
+    import re
+
+    src_root = Path(__file__).resolve().parents[1] / "src" / "equity_valuation_risk"
+    rx_dec31 = re.compile(r'endswith\(["\']-12-31["\']\)')
+    rx_lex_sort = re.compile(r'sort(?:ed)?\([^)]*(?:p\.report_period|get\("report_period"\)[^)]*\))')
+    dec31_violations: list[str] = []
+    sort_violations: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        rel = str(py_file.relative_to(src_root))
+        lines = py_file.read_text(encoding="utf-8").splitlines()
+        for lineno, line in enumerate(lines, 1):
+            if rel.startswith(("core/", "deep_research/")) and rx_dec31.search(line):
+                dec31_violations.append(f"{rel}:{lineno}: {line.strip()}")
+            if (
+                rx_lex_sort.search(line)
+                and "period_sort_key" not in line
+                and "normalize_period_end" not in line
+                and "_infer_period_end_and_basis" not in line
+            ):
+                sort_violations.append(f"{rel}:{lineno}: {line.strip()}")
+    assert not dec31_violations, f"Bare endswith('-12-31') found: {dec31_violations}"
+    assert not sort_violations, f"Raw lexicographic report_period sort found: {sort_violations}"
+
+
+def test_round16_pit_periods_chronological_sort_tushare_tags() -> None:
+    """CanonicalFinancialLedger.pit_periods() must sort YYYYQ1 < YYYYH1 < YYYYQ3 < YYYYFY chronologically."""
+    from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
+
+    shuffled = [
+        FinancialPeriod(report_period="2025FY", published_date="2026-03-30", known_at="2026-03-30"),
+        FinancialPeriod(report_period="2025Q3", published_date="2025-10-28", known_at="2025-10-28"),
+        FinancialPeriod(report_period="2025Q1", published_date="2025-04-28", known_at="2025-04-28"),
+        FinancialPeriod(report_period="2025H1", published_date="2025-08-25", known_at="2025-08-25"),
+        FinancialPeriod(report_period="2026Q1", published_date="2026-04-28", known_at="2026-04-28"),
+    ]
+    ledger = CanonicalFinancialLedger(
+        instrument_id="600001.SH",
+        symbol="600001.SH",
+        name="SortCo",
+        as_of="2026-12-25",
+        periods=shuffled,
+    )
+    ordered = [p.report_period for p in ledger.pit_periods()]
+    assert ordered == ["2025Q1", "2025H1", "2025Q3", "2025FY", "2026Q1"]
+    assert [p.period_type for p in ledger.pit_periods()] == ["Q1", "H1", "Q3", "FY", "Q1"]
+
+
+def test_round16_gate_no_cross_period_mixing_and_st_redline_on_fy_tags() -> None:
+    """Gate rules must not mix YTD/FY periods and must detect consecutive FY losses on YYYYFY tags."""
+    from equity_valuation_risk.core.gate.rules import (
+        evaluate_balance_sheet_st_redline,
+        evaluate_cash_debt_paradox,
+        evaluate_profit_ocf_scissors,
+    )
+    from equity_valuation_risk.core.ledger import AccountingArchetype, FinancialPeriod, GovernanceSnapshot
+
+    # 1. Profit-OCF scissors: healthy company with 2025FY + 2026Q1 must NOT trigger false 3M-vs-12M scissors
+    fy24 = FinancialPeriod(
+        report_period="2024FY", published_date="2025-03-30", known_at="2025-03-30",
+        revenue=100e8, deducted_net_profit=10e8, ocf=11e8, accounts_receivable=10e8, inventory=10e8,
+    )
+    fy25 = FinancialPeriod(
+        report_period="2025FY", published_date="2026-03-30", known_at="2026-03-30",
+        revenue=110e8, deducted_net_profit=11e8, ocf=12e8, accounts_receivable=11e8, inventory=11e8,
+    )
+    q1_26 = FinancialPeriod(
+        report_period="2026Q1", published_date="2026-04-28", known_at="2026-04-28",
+        revenue=28e8, deducted_net_profit=2.8e8, ocf=0.5e8, accounts_receivable=11.5e8, inventory=11.5e8,
+    )
+    scissors_res = evaluate_profit_ocf_scissors([fy24, fy25, q1_26], AccountingArchetype.INDUSTRIAL)
+    assert scissors_res.triggered is False
+
+    # 2. Balance-sheet ST redline: consecutive YYYYFY losses + severe equity erosion MUST trigger
+    loss_24 = FinancialPeriod(
+        report_period="2024FY", published_date="2025-04-28", known_at="2025-04-28",
+        revenue=50e8, net_profit_parent=-8e8, ocf=-5e8, total_assets=100e8, total_liabilities=70e8, parent_equity=30e8,
+    )
+    loss_25 = FinancialPeriod(
+        report_period="2025FY", published_date="2026-04-28", known_at="2026-04-28",
+        revenue=25e8, net_profit_parent=-12e8, ocf=-6e8, total_assets=85e8, total_liabilities=70e8, parent_equity=15e8,
+    )
+    st_res = evaluate_balance_sheet_st_redline([loss_24, loss_25], GovernanceSnapshot(), AccountingArchetype.INDUSTRIAL)
+    assert st_res.triggered is True
+    assert st_res.metrics.get("consecutive_fy_loss") is True
+
+    # 3. Cash-debt paradox: 2026Q3 uses 2025FY beginning-of-year cash rather than 2026H1
+    p_fy25 = FinancialPeriod(
+        report_period="2025FY", published_date="2026-03-30", known_at="2026-03-30",
+        monetary_funds=100e8, cash_and_equivalents_end=95e8, total_assets=200e8, interest_income=2.5e8,
+    )
+    p_h126 = FinancialPeriod(
+        report_period="2026H1", published_date="2026-08-25", known_at="2026-08-25",
+        monetary_funds=400e8, cash_and_equivalents_end=390e8, total_assets=500e8, interest_income=1.5e8,
+    )
+    p_q326 = FinancialPeriod(
+        report_period="2026Q3", published_date="2026-10-28", known_at="2026-10-28",
+        monetary_funds=100e8, cash_and_equivalents_end=95e8, total_assets=200e8,
+        short_term_debt=60e8, interest_income=1.5e8,
+    )
+    cdp_res = evaluate_cash_debt_paradox([p_fy25, p_h126, p_q326], AccountingArchetype.INDUSTRIAL)
+    # Using prior FY25 cash (100e8), avg cash = 100e8, annualized interest = 2.0e8 -> yield 2.0% (healthy, not paradox)
+    assert cdp_res.triggered is False
+
+
+def test_round16_normalizer_tushare_interim_yield_and_fallback() -> None:
+    """Normalizer must recognize YYYYQ3 tags for interest annualization and YYYYFY fallback."""
+    from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
+    from equity_valuation_risk.core.normalizer.engine import normalize_ledger
+
+    fy24 = FinancialPeriod(
+        report_period="2024FY", published_date="2025-03-30", known_at="2025-03-30",
+        monetary_funds=40e8, cash_and_equivalents_end=39e8, interest_income=1.6e8,
+        short_term_debt=15e8, total_assets=150e8, parent_equity=80e8, revenue=100e8,
+        operating_profit=15e8, net_profit_parent=12e8, ocf=14e8, capex=3e8,
+    )
+    fy25 = FinancialPeriod(
+        report_period="2025FY", published_date="2026-03-30", known_at="2026-03-30",
+        monetary_funds=42e8, cash_and_equivalents_end=40e8, interest_income=1.7e8,
+        short_term_debt=25e8, total_assets=160e8, parent_equity=90e8, revenue=110e8,
+        operating_profit=17e8, net_profit_parent=14e8, ocf=16e8, capex=3e8,
+    )
+    q3_26 = FinancialPeriod(
+        report_period="2026Q3", published_date="2026-10-28", known_at="2026-10-28",
+        monetary_funds=38e8, cash_and_equivalents_end=35e8, interest_income=0.0,
+        short_term_debt=24e8, total_assets=165e8, parent_equity=95e8, revenue=85e8,
+        operating_profit=13e8, net_profit_parent=11e8, ocf=12e8, capex=2e8,
+    )
+    led = CanonicalFinancialLedger(
+        instrument_id="300373.SZ", symbol="300373.SZ", name="TushareInterimCo",
+        as_of="2026-12-25", periods=[fy24, fy25, q3_26],
+    )
+    res = normalize_ledger(led, decision_at="2026-12-25")
+    assert any("interim_interest_income_omitted" in n and "2025FY" in n for n in res.notes)
+
+
+def test_round16_bridge_no_cross_period_yoy_and_board_revenue_threshold() -> None:
+    """Bridge must not compute 9M-vs-6M YoY for newly listed stocks and must enforce board-aware revenue floors."""
+    from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
+    from equity_valuation_risk.deep_research.bridge import (
+        ledger_to_forensics_payload,
+        ledger_to_fqe_facts,
+        ledger_to_risk_monitor_features,
+    )
+
+    # Newly listed BSE stock (830001.BJ): 1 FY (2025FY) + 2 interims (2026H1, 2026Q3), revenue 0.8e8 (> 0.5e8 BSE floor)
+    led_bse = CanonicalFinancialLedger(
+        instrument_id="830001.BJ", symbol="830001.BJ", name="北交测试", as_of="2026-12-25",
+        periods=[
+            FinancialPeriod(
+                report_period="2025FY", published_date="2026-03-30", known_at="2026-03-30",
+                revenue=0.8e8, net_profit_parent=0.1e8, ocf=0.12e8, total_assets=3e8, parent_equity=2e8,
+                accounts_receivable=0.1e8, inventory=0.1e8,
+            ),
+            FinancialPeriod(
+                report_period="2026H1", published_date="2026-08-25", known_at="2026-08-25",
+                revenue=0.45e8, net_profit_parent=0.06e8, ocf=0.07e8, total_assets=3.2e8, parent_equity=2.1e8,
+                accounts_receivable=0.12e8, inventory=0.11e8,
+            ),
+            FinancialPeriod(
+                report_period="2026Q3", published_date="2026-10-28", known_at="2026-10-28",
+                revenue=0.70e8, net_profit_parent=0.09e8, ocf=0.10e8, total_assets=3.4e8, parent_equity=2.2e8,
+                accounts_receivable=0.13e8, inventory=0.12e8,
+            ),
+        ],
+    )
+    rm = ledger_to_risk_monitor_features(led_bse, decision_at="2026-12-25")
+    assert rm["operating_revenue_below_threshold"].value is False
+    assert "profit_growth_yoy" not in rm
+
+    fp = ledger_to_forensics_payload(led_bse, decision_at="2026-12-25")
+    assert fp["signals"].get("ar_growth_minus_rev_growth") is None
+    assert fp["signals"].get("inv_growth_minus_rev_growth") is None
+
+    # Full 2-FY + H1 + Q3 Tushare ledger: single-quarter decomposition must work on YYYYQ3 / YYYYH1
+    led_full = CanonicalFinancialLedger(
+        instrument_id="600519.SH", symbol="600519.SH", name="单季拆分测试", as_of="2026-12-25",
+        periods=[
+            FinancialPeriod(
+                report_period="2024FY", published_date="2025-03-30", known_at="2025-03-30",
+                revenue=100e8, net_profit_parent=20e8, ocf=22e8, total_assets=200e8, parent_equity=150e8,
+            ),
+            FinancialPeriod(
+                report_period="2025FY", published_date="2026-03-30", known_at="2026-03-30",
+                revenue=110e8, net_profit_parent=22e8, ocf=24e8, total_assets=220e8, parent_equity=165e8,
+            ),
+            FinancialPeriod(
+                report_period="2026H1", published_date="2026-08-25", known_at="2026-08-25",
+                revenue=55e8, net_profit_parent=11e8, ocf=12e8, total_assets=230e8, parent_equity=170e8,
+            ),
+            FinancialPeriod(
+                report_period="2026Q3", published_date="2026-10-28", known_at="2026-10-28",
+                revenue=85e8, net_profit_parent=17e8, ocf=18e8, total_assets=240e8, parent_equity=175e8,
+            ),
+        ],
+    )
+    facts = ledger_to_fqe_facts(led_full, decision_at="2026-12-25")
+    assert "latest_single_quarter" in facts
+    assert facts["latest_single_quarter"]["period"] == "2026Q3"
+    assert abs(facts["latest_single_quarter"]["revenue"] - 30e8) < 1e-2
+
+
+def test_round16_market_forensics_and_quarterly_drift_tushare_tags() -> None:
+    """market_forensics and quarterly_drift must recognize YYYYFY / YYYYQ3 Tushare period tags."""
+    from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
+    from equity_valuation_risk.deep_research.market_forensics import _select_annual_periods
+    from equity_valuation_risk.deep_research.quarterly_drift import extract_quarterly_drift_from_ledger
+
+    periods = [
+        FinancialPeriod(report_period="2024FY", published_date="2025-03-30", known_at="2025-03-30", revenue=100e8, net_profit_parent=10e8, operating_profit=12e8),
+        FinancialPeriod(report_period="2025Q3", published_date="2025-10-28", known_at="2025-10-28", revenue=80e8, net_profit_parent=8e8, operating_profit=9.6e8),
+        FinancialPeriod(report_period="2025FY", published_date="2026-03-30", known_at="2026-03-30", revenue=110e8, net_profit_parent=11e8, operating_profit=13.2e8),
+        FinancialPeriod(report_period="2026Q3", published_date="2026-10-28", known_at="2026-10-28", revenue=90e8, net_profit_parent=9.6e8, operating_profit=11.5e8),
+    ]
+    annuals = _select_annual_periods(periods)
+    assert [p.report_period for p in annuals] == ["2024FY", "2025FY"]
+
+    led = CanonicalFinancialLedger(
+        instrument_id="600001.SH", symbol="600001.SH", name="DriftTagCo",
+        as_of="2026-12-25", periods=periods,
+    )
+    drift = extract_quarterly_drift_from_ledger(led, decision_at="2026-12-25")
+    assert isinstance(drift, dict)
+    assert "alerts" in drift

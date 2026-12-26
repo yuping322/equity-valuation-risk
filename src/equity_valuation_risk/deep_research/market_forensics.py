@@ -26,6 +26,11 @@ from equity_valuation_risk.core.capital_allocation.dividend_quality import (
     AnnualCapitalFlowPoint,
     evaluate_dividend_quality,
 )
+from equity_valuation_risk.common.numerics import (
+    period_sort_key,
+    select_annual_periods,
+    select_same_slot_periods,
+)
 from equity_valuation_risk.core.ledger import (
     CanonicalFinancialLedger,
     is_pit_available,
@@ -212,16 +217,21 @@ def _select_pit_periods(ledger: Any, decision_at: str | None) -> list[Any]:
         if effective_as_of and known_at and not is_pit_available(known_at, str(effective_as_of)):
             continue
         eligible.append(p)
-    return sorted(eligible, key=lambda p: str(_get_attr(p, "report_period", "period", default="")))
+    return sorted(
+        eligible,
+        key=lambda p: period_sort_key(_get_attr(p, "report_period", "period", default="")),
+    )
 
 
 def _select_annual_periods(periods: Sequence[Any]) -> list[Any]:
-    annual = [
-        p
-        for p in periods
-        if str(_get_attr(p, "report_period", "period", default="")).endswith("-12-31")
-    ]
-    return annual if len(annual) >= 2 else list(periods)
+    annual = select_annual_periods(periods)
+    if len(annual) >= 2:
+        return annual
+    if periods:
+        same_slot = select_same_slot_periods(periods, periods[-1])
+        if len(same_slot) >= 2:
+            return same_slot
+    return annual
 
 
 def _make_flag(

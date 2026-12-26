@@ -1,11 +1,72 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from enum import Enum
 from typing import Any
 
+
+
+
+_LEDGER_PERIOD_LABEL_RE = re.compile(r"^(\d{4})[-_/]?(Q[1-4]|H1|HY|9M|FY)$", re.IGNORECASE)
+_LEDGER_SUFFIX_TO_MD: dict[str, str] = {
+    "Q1": "03-31",
+    "Q2": "06-30",
+    "H1": "06-30",
+    "HY": "06-30",
+    "Q3": "09-30",
+    "9M": "09-30",
+    "Q4": "12-31",
+    "FY": "12-31",
+}
+_LEDGER_INTERIM_SUFFIXES: dict[str, str] = {
+    "Q1": "Q1",
+    "Q2": "H1",
+    "H1": "H1",
+    "HY": "H1",
+    "Q3": "Q3",
+    "9M": "Q3",
+}
+
+
+def period_sort_key(report_period: Any) -> str:
+    """Return a chronologically sortable YYYY-MM-DD key for any report period label."""
+    raw = str(report_period or "").strip()
+    if not raw:
+        return ""
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        return raw[:10]
+    if len(raw) == 8 and raw.isdigit():
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+    if len(raw) == 4 and raw.isdigit():
+        return f"{raw}-12-31"
+    m = _LEDGER_PERIOD_LABEL_RE.match(raw)
+    if m:
+        md = _LEDGER_SUFFIX_TO_MD.get(m.group(2).upper())
+        if md:
+            return f"{m.group(1)}-{md}"
+    return raw
+
+
+def _infer_default_period_type(report_period: str, fiscal_year_end_month: int) -> str:
+    """Infer Q1/H1/Q3/FY when period_type is omitted or defaulted to FY on an explicit interim tag."""
+    rp = str(report_period or "").strip()
+    m = _LEDGER_PERIOD_LABEL_RE.match(rp)
+    if m:
+        suf = m.group(2).upper()
+        if suf in _LEDGER_INTERIM_SUFFIXES:
+            return _LEDGER_INTERIM_SUFFIXES[suf]
+        return "FY"
+    norm = period_sort_key(rp)
+    if norm.endswith("-03-31") and fiscal_year_end_month != 3:
+        return "Q1"
+    if norm.endswith("-06-30") and fiscal_year_end_month != 6:
+        return "H1"
+    if norm.endswith("-09-30") and fiscal_year_end_month != 9:
+        return "Q3"
+    return "FY"
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
     if value is None or isinstance(value, bool):
@@ -180,10 +241,16 @@ class FinancialPeriod:
         self.published_date = "" if self.published_date is None else str(self.published_date)
         self.known_at = "" if self.known_at is None else str(self.known_at)
         self.restatement_reason = "" if self.restatement_reason is None else str(self.restatement_reason)
-        raw_period_type = "" if self.period_type is None else str(self.period_type).strip()
-        self.period_type = raw_period_type if raw_period_type else "FY"
         fye_month = _safe_int(self.fiscal_year_end_month, 12)
         self.fiscal_year_end_month = fye_month if 1 <= fye_month <= 12 else 12
+        raw_period_type = "" if self.period_type is None else str(self.period_type).strip()
+        if not raw_period_type:
+            self.period_type = _infer_default_period_type(self.report_period, self.fiscal_year_end_month)
+        elif raw_period_type.upper() == "FY":
+            inferred = _infer_default_period_type(self.report_period, self.fiscal_year_end_month)
+            self.period_type = inferred if inferred in {"Q1", "H1", "Q3"} else raw_period_type
+        else:
+            self.period_type = raw_period_type
         self.audit_opinion = _coerce_enum(
             self.audit_opinion,
             AuditOpinionType,
@@ -426,7 +493,7 @@ class CanonicalFinancialLedger:
             p for p in self.periods
             if p.known_at and is_pit_available(p.known_at, effective_as_of)
         ]
-        return sorted(eligible, key=lambda p: p.report_period)
+        return sorted(eligible, key=lambda p: period_sort_key(p.report_period))
 
     def to_dict(self) -> dict[str, Any]:
         return {

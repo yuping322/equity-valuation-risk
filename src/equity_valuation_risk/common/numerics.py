@@ -16,6 +16,7 @@ import os
 import re
 import tempfile
 from datetime import datetime, timezone
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -98,35 +99,225 @@ def parse_update_flag(value: Any, default: int = 0) -> int:
     return int(f)
 
 
+_PERIOD_LABEL_RE = re.compile(r"^(\d{4})[-_/]?(Q[1-4]|H1|HY|9M|FY)$", re.IGNORECASE)
+_PERIOD_SUFFIX_TO_MD: dict[str, str] = {
+    "Q1": "03-31",
+    "Q2": "06-30",
+    "H1": "06-30",
+    "HY": "06-30",
+    "Q3": "09-30",
+    "9M": "09-30",
+    "Q4": "12-31",
+    "FY": "12-31",
+}
+_ANNUAL_PERIOD_TYPES: frozenset[str] = frozenset({"FY", "ANNUAL", "YEAR", "FULL_YEAR", "12M"})
+_INTERIM_SLOT_MAP: dict[str, str] = {
+    "Q1": "Q1",
+    "Q2": "H1",
+    "H1": "H1",
+    "HY": "H1",
+    "SEMIANNUAL": "H1",
+    "SEMI_ANNUAL": "H1",
+    "SEMI-ANNUAL": "H1",
+    "Q3": "Q3",
+    "9M": "Q3",
+}
+_NON_ANNUAL_PERIOD_TYPES: frozenset[str] = frozenset({
+    "Q1", "Q2", "Q3", "Q4", "H1", "HY", "INTERIM", "QUARTERLY",
+    "SEMIANNUAL", "SEMI_ANNUAL", "SEMI-ANNUAL", "9M", "TTM", "LTM",
+})
+
+
+def normalize_period_tag(report_period: Any) -> str:
+    """Normalize period tags (``2025FY``, ``2026Q3``, ``20260930``, ``2025``) to ``YYYY-MM-DD``."""
+    raw = str(report_period or "").strip()
+    if not raw:
+        return ""
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        return raw[:10]
+    if len(raw) == 8 and raw.isdigit():
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+    if len(raw) == 4 and raw.isdigit():
+        return f"{raw}-12-31"
+    m = _PERIOD_LABEL_RE.match(raw)
+    if m:
+        year, suffix = m.group(1), m.group(2).upper()
+        md = _PERIOD_SUFFIX_TO_MD.get(suffix)
+        if md:
+            return f"{year}-{md}"
+    return raw
+
+
+def period_sort_key(report_period: Any) -> str:
+    """Return a chronologically sortable key (``YYYY-MM-DD``) for any report period tag."""
+    return normalize_period_tag(report_period)
+
+
+def infer_period_slot(
+    period_type: Any,
+    report_period: Any = None,
+    fiscal_year_end_month: int = 12,
+) -> str:
+    """Classify a financial period into canonical slot: ``Q1``, ``H1``, ``Q3``, ``FY``, or ``UNKNOWN``."""
+    pt = str(period_type or "").strip().upper()
+    rp = str(report_period or "").strip()
+    rp_upper = rp.upper()
+    fye_m = max(1, min(12, safe_int(fiscal_year_end_month, 12)))
+
+    # 1. Explicit interim period_type always wins
+    if pt in _INTERIM_SLOT_MAP:
+        return _INTERIM_SLOT_MAP[pt]
+    if pt in _NON_ANNUAL_PERIOD_TYPES:
+        norm = normalize_period_tag(rp)
+        if norm.endswith("-03-31"):
+            return "Q1"
+        if norm.endswith("-06-30"):
+            return "H1"
+        if norm.endswith("-09-30"):
+            return "Q3"
+        return "UNKNOWN"
+
+    # 2. Explicit interim label suffix in report_period (e.g. 2026Q1 / 2026H1 / 2026Q3)
+    #    overrides default FinancialPeriod.period_type="FY"
+    m = _PERIOD_LABEL_RE.match(rp)
+    if m:
+        suffix = m.group(2).upper()
+        if suffix in _INTERIM_SLOT_MAP:
+            return _INTERIM_SLOT_MAP[suffix]
+        if suffix in {"FY", "Q4"}:
+            return "FY"
+
+    # 2b. Calendar quarter-end dates (-03-31 / -06-30 / -09-30) with default period_type="FY"
+    #     and fye_m != month represent interim YTD periods, not annual reports.
+    norm = normalize_period_tag(rp)
+    if pt in {"", "FY"}:
+        if norm.endswith("-03-31") and fye_m != 3:
+            return "Q1"
+        if norm.endswith("-06-30") and fye_m != 6:
+            return "H1"
+        if norm.endswith("-09-30") and fye_m != 9:
+            return "Q3"
+
+    # 3. Explicit annual period_type (preserving non-Dec FYE dates such as Apple 2024-09-28)
+    if pt in _ANNUAL_PERIOD_TYPES:
+        return "FY"
+
+    # 4. Infer from report_period date when period_type is absent
+    if not rp:
+        return "UNKNOWN"
+    if rp_upper.endswith("FY") or (len(rp) == 4 and rp.isdigit()):
+        return "FY"
+    norm = normalize_period_tag(rp)
+    if norm.endswith("-12-31"):
+        return "FY"
+    parts = norm[:10].split("-")
+    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
+        month = int(parts[1])
+        day = int(parts[2])
+        if month == fye_m and day >= 24:
+            return "FY"
+        next_m = (fye_m % 12) + 1
+        if month == next_m and day <= 7:
+            return "FY"
+        if norm.endswith("-03-31"):
+            return "Q1"
+        if norm.endswith("-06-30"):
+            return "H1"
+        if norm.endswith("-09-30"):
+            return "Q3"
+    return "UNKNOWN"
+
+
 def is_annual_period_tag(
     period_type: Any,
     report_period: Any = None,
     fiscal_year_end_month: int = 12,
 ) -> bool:
     """Return True if a period represents a full fiscal year (FY/annual or FYE month)."""
-    pt = str(period_type or "").strip().upper()
-    if pt:
-        if pt in {"FY", "ANNUAL", "YEAR", "FULL_YEAR", "12M"}:
-            return True
-        if pt in {"Q1", "Q2", "Q3", "Q4", "H1", "HY", "INTERIM", "SEMIANNUAL", "9M", "TTM", "LTM"}:
-            return False
-    rp = str(report_period or "").strip()
-    if not rp:
-        return False
-    if rp.endswith("-12-31"):
-        return True
-    parts = rp[:10].split("-")
-    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
-        month = int(parts[1])
-        day = int(parts[2])
-        fye_m = max(1, min(12, int(fiscal_year_end_month)))
-        # Exact FYE month or 52/53-week spillover into first 7 days of next month
-        if month == fye_m and day >= 24:
-            return True
-        next_m = (fye_m % 12) + 1
-        if month == next_m and day <= 7:
-            return True
-    return False
+    return infer_period_slot(period_type, report_period, fiscal_year_end_month) == "FY"
+
+
+def period_annualize_factor(
+    period_type: Any,
+    report_period: Any = None,
+    fiscal_year_end_month: int = 12,
+) -> float:
+    """Return YTD linear annualization multiplier (Q1=4.0, H1=2.0, Q3=4/3, FY=1.0)."""
+    slot = infer_period_slot(period_type, report_period, fiscal_year_end_month)
+    if slot == "Q1":
+        return 4.0
+    if slot == "H1":
+        return 2.0
+    if slot == "Q3":
+        return 4.0 / 3.0
+    return 1.0
+
+
+def _period_field(period: Any, *names: str, default: Any = None) -> Any:
+    for name in names:
+        if isinstance(period, dict):
+            val = period.get(name)
+        else:
+            val = getattr(period, name, None)
+        if val is not None:
+            return val
+    return default
+
+
+def select_annual_periods(periods: Sequence[Any]) -> list[Any]:
+    """Return chronologically sorted full-year (FY) periods from ``periods``."""
+    out = [
+        p
+        for p in periods
+        if is_annual_period_tag(
+            _period_field(p, "period_type", "basis", default=""),
+            _period_field(p, "report_period", "period", default=""),
+            safe_int(_period_field(p, "fiscal_year_end_month", default=12), 12),
+        )
+    ]
+    return sorted(
+        out,
+        key=lambda p: period_sort_key(_period_field(p, "report_period", "period", default="")),
+    )
+
+
+def select_same_slot_periods(periods: Sequence[Any], target: Any) -> list[Any]:
+    """Return chronologically sorted periods sharing the same calendar slot (Q1/H1/Q3/FY) as ``target``."""
+    target_slot = infer_period_slot(
+        _period_field(target, "period_type", "basis", default=""),
+        _period_field(target, "report_period", "period", default=""),
+        safe_int(_period_field(target, "fiscal_year_end_month", default=12), 12),
+    )
+    if target_slot == "UNKNOWN":
+        return []
+    out = [
+        p
+        for p in periods
+        if infer_period_slot(
+            _period_field(p, "period_type", "basis", default=""),
+            _period_field(p, "report_period", "period", default=""),
+            safe_int(_period_field(p, "fiscal_year_end_month", default=12), 12),
+        )
+        == target_slot
+    ]
+    return sorted(
+        out,
+        key=lambda p: period_sort_key(_period_field(p, "report_period", "period", default="")),
+    )
+
+
+def select_prior_fy_period(periods: Sequence[Any], latest: Any) -> Any | None:
+    """Return the latest full-year period strictly preceding ``latest`` (beginning-of-year balance sheet)."""
+    latest_key = period_sort_key(_period_field(latest, "report_period", "period", default=""))
+    if not latest_key:
+        return None
+    annuals = select_annual_periods(periods)
+    prior = [
+        p
+        for p in annuals
+        if period_sort_key(_period_field(p, "report_period", "period", default="")) < latest_key
+    ]
+    return prior[-1] if prior else None
 
 
 def strip_exchange_suffix(symbol: Any) -> str:

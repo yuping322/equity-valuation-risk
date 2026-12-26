@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import infer_period_slot
+
 import math
 from datetime import date, timedelta
 from pathlib import Path
@@ -204,6 +206,9 @@ class QDataProvider:
 
         return {
             "report_period": period_end,
+            "period_type": (
+                _pt if (_pt := infer_period_slot("", period_end)) != "UNKNOWN" else "FY"
+            ),
             "published_date": pub_date,
             "known_at": known_at,
             "revenue": _f0(revenue),

@@ -637,11 +637,7 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
             i_rev = interim.get("revenue")
             if _is_fin_num(i_ar) and _is_fin_num(i_rev) and i_rev > 0:
                 p_str = str(i_per or "")
-                ann_mult = (
-                    4.0 if p_str.endswith("-03-31")
-                    else (2.0 if p_str.endswith("-06-30")
-                          else (4.0 / 3.0 if p_str.endswith("-09-30") else 1.0))
-                )
+                ann_mult = _annualize_factor(p_str) or 1.0
                 ar_to_ann_rev = float(i_ar) / (float(i_rev) * ann_mult) * 100.0
         # Materiality gate: suppress small-base AR noise when AR / annualized revenue < 10%
         ar_material = ar_to_ann_rev is None or ar_to_ann_rev >= 10.0
@@ -707,10 +703,25 @@ def _compute_red_flags(payload: Dict[str, Any], rules: Dict[str, Any]) -> List["
         if _is_fin_num(sq_ni) and _is_fin_num(sq_ocf) and sq_ni > 0:
             sq_ratio = sq_ocf / sq_ni
             if sq_ratio < 0.35:
+                # Calibrate severity by cumulative YTD cash conversion: if YTD OCF/NI remains
+                # healthy (>= 0.85x), treat a single-quarter dip as medium working-capital timing
+                # rather than a high-severity cash cliff.
+                has_wc_surge = any(rf.rule_id == "fq_interim_003" for rf in flags)
+                ytd_healthy = False
+                if not has_wc_surge and isinstance(interim, dict):
+                    i_ni_ytd = interim.get("net_income")
+                    i_ocf_ytd = interim.get("operating_cash_flow")
+                    if (
+                        _is_fin_num(i_ni_ytd)
+                        and _is_fin_num(i_ocf_ytd)
+                        and i_ni_ytd > 0
+                        and (i_ocf_ytd / i_ni_ytd) >= 0.85
+                    ):
+                        ytd_healthy = True
                 flags.append(
                     RedFlag(
                         id=f"rf_single_q_ocf_cliff_{sq_per}",
-                        severity="high",
+                        severity="medium" if ytd_healthy else "high",
                         category="cash_flow",
                         title="最新单季经营现金流断崖（单季 OCF/NI < 0.35x）",
                         description=(
@@ -1262,7 +1273,8 @@ def _compute_scores(payload: Dict[str, Any], red_flags: List[RedFlag]) -> Dict[s
     if "fq_interim_001" in rf_rule_ids:
         cash_score = min(cash_score - 0.40, 0.55)
     elif "fq_interim_002" in rf_rule_ids:
-        cash_score = min(cash_score - 0.35, 0.65)
+        fq2_high = any(rf.rule_id == "fq_interim_002" and rf.severity == "high" for rf in red_flags)
+        cash_score = min(cash_score - 0.35, 0.65) if fq2_high else (cash_score - 0.15)
     cash_score = _clamp(cash_score, 0.0, 1.0)
 
     if equity is not None and equity <= 0:

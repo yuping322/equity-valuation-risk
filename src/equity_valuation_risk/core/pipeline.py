@@ -12,7 +12,7 @@ from typing import Any
 from equity_valuation_risk.core.expectations.base_rates import BaseRateTable
 from equity_valuation_risk.core.expectations.engine import evaluate_expectations
 from equity_valuation_risk.core.gate.engine import evaluate_gate
-from equity_valuation_risk.core.ledger import CanonicalFinancialLedger
+from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, period_sort_key
 from equity_valuation_risk.core.normalizer.engine import normalize_ledger
 from equity_valuation_risk.core.verdict import FundamentalVerdict
 
@@ -71,7 +71,7 @@ def evaluate_ledger(
     pit_periods = (
         canonical.pit_periods(eff_decision_at)
         if eff_decision_at
-        else sorted(canonical.periods, key=lambda p: p.report_period)
+        else sorted(canonical.periods, key=lambda p: period_sort_key(p.report_period))
     )
     latest_report_period = pit_periods[-1].report_period if pit_periods else None
 

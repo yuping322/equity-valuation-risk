@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import period_sort_key
+
 from equity_valuation_risk.common.numerics import strip_exchange_suffix
 
 import math
@@ -136,7 +138,7 @@ def _select_pit_latest_period(ledger: Any, seq: list[Any], as_of: str) -> Any | 
         eligible.append(item)
     if not eligible:
         return None
-    eligible.sort(key=lambda p: str(_get_field(p, "report_period", default="")))
+    eligible.sort(key=lambda p: period_sort_key(_get_field(p, "report_period", default="")))
     return eligible[-1]
 
 

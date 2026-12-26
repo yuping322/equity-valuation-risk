@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import period_sort_key
+
 import json
 import math
 from collections.abc import Mapping, Sequence
@@ -620,7 +622,7 @@ def extract_observations_from_ledger(
                     continue
         raw_periods.append(dict(p))
 
-    periods = sorted(raw_periods, key=lambda x: str(x.get("report_period") or ""))
+    periods = sorted(raw_periods, key=lambda x: period_sort_key(x.get("report_period")))
     obs_by_id: dict[str, list[IndicatorObservation]] = {}
     for ind in record.indicators:
         req_basis = ind.period_basis.strip().upper()

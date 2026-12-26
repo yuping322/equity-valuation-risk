@@ -4,6 +4,14 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+from equity_valuation_risk.common.numerics import (
+    infer_period_slot,
+    period_annualize_factor,
+    period_sort_key,
+    select_annual_periods,
+    select_prior_fy_period,
+    select_same_slot_periods,
+)
 from equity_valuation_risk.core.ledger import (
     AccountingArchetype,
     AuditOpinionType,
@@ -123,7 +131,15 @@ def evaluate_cash_debt_paradox(
         return RuleOutcome(rule_id=RULE_CASH_DEBT_PARADOX, triggered=False)
 
     latest = periods[-1]
-    prev = periods[-2] if len(periods) >= 2 else None
+    latest_slot = infer_period_slot(
+        getattr(latest, "period_type", ""),
+        getattr(latest, "report_period", ""),
+        getattr(latest, "fiscal_year_end_month", 12),
+    )
+    if latest_slot in {"Q1", "H1", "Q3"}:
+        prev = select_prior_fy_period(periods, latest) or (periods[-2] if len(periods) >= 2 else None)
+    else:
+        prev = periods[-2] if len(periods) >= 2 else None
 
     monetary_funds = float(latest.monetary_funds)
     total_assets = float(latest.total_assets)
@@ -140,16 +156,11 @@ def evaluate_cash_debt_paradox(
     else:
         avg_monetary_funds = monetary_funds
 
-    pt_upper = str(getattr(latest, "period_type", "FY") or "FY").strip().upper()
-    rp_str = str(getattr(latest, "report_period", "") or "").strip().upper()
-    if pt_upper == "Q1" or rp_str.endswith(("Q1", "-03-31", "0331")):
-        ytd_annualize = 4.0
-    elif pt_upper in {"H1", "Q2"} or rp_str.endswith(("H1", "Q2", "-06-30", "0630")):
-        ytd_annualize = 2.0
-    elif pt_upper == "Q3" or rp_str.endswith(("Q3", "-09-30", "0930")):
-        ytd_annualize = 4.0 / 3.0
-    else:
-        ytd_annualize = 1.0
+    ytd_annualize = period_annualize_factor(
+        getattr(latest, "period_type", ""),
+        getattr(latest, "report_period", ""),
+        getattr(latest, "fiscal_year_end_month", 12),
+    )
 
     annualized_interest = float(latest.interest_income) * ytd_annualize
     implied_yield = annualized_interest / avg_monetary_funds if avg_monetary_funds > 0.0 else 0.0
@@ -237,9 +248,16 @@ def evaluate_profit_ocf_scissors(
     if _is_financial_archetype(archetype) or len(periods) < 2:
         return RuleOutcome(rule_id=RULE_PROFIT_OCF_SCISSORS, triggered=False)
 
-    window = periods[-3:] if len(periods) >= 3 else periods[-2:]
-    curr = periods[-1]
-    prev = periods[-2]
+    annual_periods = select_annual_periods(periods)
+    if len(annual_periods) >= 2:
+        comparable = annual_periods
+    else:
+        comparable = select_same_slot_periods(periods, periods[-1])
+        if len(comparable) < 2:
+            return RuleOutcome(rule_id=RULE_PROFIT_OCF_SCISSORS, triggered=False)
+    window = comparable[-3:] if len(comparable) >= 3 else comparable[-2:]
+    curr = comparable[-1]
+    prev = comparable[-2]
 
     curr_dnp = float(curr.deducted_net_profit)
     if curr_dnp <= 0.0:
@@ -562,10 +580,12 @@ def evaluate_balance_sheet_st_redline(
                 warnings.append(msg)
 
             # Non-ST distressed multi-year loss + rapid parent equity erosion / revenue collapse
-            fy_periods = [p for p in periods if str(p.report_period).strip().endswith("-12-31")]
+            fy_periods = select_annual_periods(periods)
             if len(fy_periods) >= 2:
                 fy_prev, fy_curr = fy_periods[-2], fy_periods[-1]
-                latest_is_newer_interim = str(latest.report_period).strip() > str(fy_curr.report_period).strip()
+                latest_is_newer_interim = (
+                    period_sort_key(latest.report_period) > period_sort_key(fy_curr.report_period)
+                )
                 consec_2y_loss = (
                     float(fy_prev.net_profit_parent) < 0.0
                     and float(fy_curr.net_profit_parent) < 0.0

@@ -8,6 +8,8 @@ Markdown change report ready for scheduled delivery.
 """
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import period_sort_key
+
 from equity_valuation_risk.common.numerics import strip_exchange_suffix, atomic_write_json, safe_float
 
 import argparse
@@ -545,7 +547,7 @@ def _evaluate_mid_cycle_warning(
             p for p in raw_periods
             if str(p.get("published_date") or p.get("known_at") or p.get("report_period") or "")[:10] <= eff_cut
         ]
-    periods = sorted(raw_periods, key=lambda x: str(x.get("report_period") or ""))
+    periods = sorted(raw_periods, key=lambda x: period_sort_key(x.get("report_period")))
     annuals = [
         p
         for p in periods

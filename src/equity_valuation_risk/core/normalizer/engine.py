@@ -6,6 +6,13 @@ import statistics
 from typing import Any
 
 from equity_valuation_risk.common.numerics import finite_float, safe_float
+from equity_valuation_risk.common.numerics import (
+    infer_period_slot,
+    is_annual_period_tag,
+    period_annualize_factor,
+    period_sort_key,
+    select_prior_fy_period,
+)
 from equity_valuation_risk.core.ledger import (
     AccountingArchetype,
     CanonicalFinancialLedger,
@@ -477,7 +484,7 @@ def normalize_ledger(
     if effective_as_of:
         periods = ledger.pit_periods(effective_as_of)
     else:
-        periods = sorted(ledger.periods, key=lambda p: p.report_period)
+        periods = sorted(ledger.periods, key=lambda p: period_sort_key(p.report_period))
 
     # Archetype routing: financial institutions skip industrial net-debt/FCF normalization
     if ledger.archetype == AccountingArchetype.FINANCIAL:
@@ -547,33 +554,52 @@ def normalize_ledger(
     # ------------------------------------------------------------------
     raw_cash = max(0.0, latest.monetary_funds)
     cash_equiv = max(0.0, latest.cash_and_equivalents_end)
-    _chron_periods = sorted(periods, key=lambda p: _infer_period_end_and_basis(p.report_period)[0] or "")
-    if len(_chron_periods) >= 2:
-        avg_monetary_funds = (max(0.0, _chron_periods[-2].monetary_funds) + raw_cash) / 2.0
+    _chron_periods = sorted(periods, key=lambda p: period_sort_key(p.report_period))
+    latest_rp = str(latest.report_period or "")
+    latest_slot = infer_period_slot(
+        getattr(latest, "period_type", ""),
+        latest_rp,
+        getattr(latest, "fiscal_year_end_month", 12),
+    )
+    is_interim_latest = latest_slot in {"Q1", "H1", "Q3"}
+    if is_interim_latest:
+        _beg_p = select_prior_fy_period(_chron_periods, latest) or (
+            _chron_periods[-2] if len(_chron_periods) >= 2 else None
+        )
+    else:
+        _beg_p = _chron_periods[-2] if len(_chron_periods) >= 2 else None
+    if _beg_p is not None and max(0.0, _beg_p.monetary_funds) > 0.0:
+        avg_monetary_funds = (max(0.0, _beg_p.monetary_funds) + raw_cash) / 2.0
     else:
         avg_monetary_funds = raw_cash
-    latest_rp = str(latest.report_period or "")
-    is_interim_latest = latest_rp.endswith(("-03-31", "-06-30", "-09-30"))
-    yield_ann_factor = (
-        4.0 if latest_rp.endswith("-03-31")
-        else (2.0 if latest_rp.endswith("-06-30")
-              else (4.0 / 3.0 if latest_rp.endswith("-09-30") else 1.0))
+    yield_ann_factor = period_annualize_factor(
+        getattr(latest, "period_type", ""),
+        latest_rp,
+        getattr(latest, "fiscal_year_end_month", 12),
     )
     annualized_interest_income = abs(latest.interest_income) * yield_ann_factor
     yield_avg_cash = avg_monetary_funds
     if is_interim_latest and annualized_interest_income == 0.0:
         annual_candidates = [
-            p for p in periods[:-1]
-            if str(p.report_period or "").endswith("-12-31")
+            p for p in _chron_periods[:-1]
+            if is_annual_period_tag(
+                getattr(p, "period_type", ""),
+                p.report_period,
+                getattr(p, "fiscal_year_end_month", 12),
+            )
             and abs(p.interest_income) > 0.0
             and max(0.0, p.monetary_funds) > 0.0
         ]
         if annual_candidates:
             fy_p = annual_candidates[-1]
-            fy_idx = periods.index(fy_p)
+            fy_idx = _chron_periods.index(fy_p)
             prev_fy_candidates = [
-                p for p in periods[:fy_idx]
-                if str(p.report_period or "").endswith("-12-31")
+                p for p in _chron_periods[:fy_idx]
+                if is_annual_period_tag(
+                    getattr(p, "period_type", ""),
+                    p.report_period,
+                    getattr(p, "fiscal_year_end_month", 12),
+                )
                 and max(0.0, p.monetary_funds) > 0.0
             ]
             fy_cash = max(0.0, fy_p.monetary_funds)

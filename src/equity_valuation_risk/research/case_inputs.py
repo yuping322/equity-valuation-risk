@@ -8,6 +8,8 @@ Loads optional per-case JSON contracts without introducing any LLM or network co
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import period_sort_key
+
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -269,7 +271,7 @@ def _pit_periods_from_ledger(ledger: Mapping[str, Any], decision_at: str) -> lis
             if not cmp_key or cmp_key > eff_cut:
                 continue
         out.append(dict(p))
-    out.sort(key=lambda x: str(x.get("report_period") or ""))
+    out.sort(key=lambda x: period_sort_key(x.get("report_period")))
     return out
 
 

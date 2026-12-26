@@ -1566,9 +1566,13 @@ def extract_quarterly_drift_from_ledger(
     ytd_ni_yoy: float | None = None
     if periods:
         latest_p = periods[-1]
-        if latest_p.report_period.endswith(("-06-30", "-09-30")):
-            prior_key = _prior_year_period_end(latest_p.report_period)
-            prior_p = next((p for p in periods if p.report_period == prior_key), None)
+        latest_norm = normalize_period_end(latest_p.report_period)
+        if latest_norm.endswith(("-06-30", "-09-30")):
+            prior_key = _prior_year_period_end(latest_norm)
+            prior_p = next(
+                (p for p in periods if normalize_period_end(p.report_period) == prior_key),
+                None,
+            )
             if prior_p is not None and prior_p.net_profit_parent > 0:
                 ytd_ni_yoy = (latest_p.net_profit_parent / prior_p.net_profit_parent) - 1.0
 

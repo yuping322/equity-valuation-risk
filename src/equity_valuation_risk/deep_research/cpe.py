@@ -11,6 +11,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from equity_valuation_risk.common.numerics import period_sort_key
 from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
 from equity_valuation_risk.deep_research.case import ResearchCase, record_module_status
 from equity_valuation_risk.common.numerics import atomic_write_json
@@ -30,7 +31,7 @@ def _latest_pit_period(ledger: CanonicalFinancialLedger, as_of: str | None) -> F
     if as_of:
         eligible = ledger.pit_periods(as_of)
     else:
-        eligible = sorted(ledger.periods, key=lambda p: p.report_period)
+        eligible = sorted(ledger.periods, key=lambda p: period_sort_key(p.report_period))
     return eligible[-1] if eligible else None
 
 

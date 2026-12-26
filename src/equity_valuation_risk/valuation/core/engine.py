@@ -10,7 +10,9 @@ can be fed by MCP data pipelines or user-provided inputs.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
+
 import math
 import re
 from dataclasses import dataclass, field
@@ -157,7 +159,7 @@ def compute_irr(cash_flows: List[float]) -> Optional[float]:
 
 
 def deep_merge(base: Dict[str, Any], overrides: Dict[str, Any]) -> Dict[str, Any]:
-    merged = json.loads(json.dumps(base))
+    merged = copy.deepcopy(sanitize_json_value(base))
     for key, value in overrides.items():
         if isinstance(value, dict) and isinstance(merged.get(key), dict):
             merged[key] = deep_merge(merged[key], value)
@@ -337,7 +339,7 @@ def normalize_inputs(
     ebitda_adjustment = base_ebitda_adjustment + qoe_summary["ebitda_adjustment"]
     net_income_adjustment = base_net_income_adjustment + qoe_summary["net_income_adjustment"]
 
-    normalized_financials = json.loads(json.dumps(financials or {}))
+    normalized_financials = copy.deepcopy(sanitize_json_value(financials or {}))
     normalized_financials["revenue"] = reported_revenue - revenue_adjustment
     normalized_financials["ebit"] = reported_ebit - ebit_adjustment
     normalized_financials["ebitda"] = reported_ebitda - ebitda_adjustment
@@ -381,7 +383,7 @@ def normalize_inputs(
     non_operating_assets_adjustment = safe_float(adjustments.get("non_operating_assets_adjustment"))
     minority_interest_adjustment = safe_float(adjustments.get("minority_interest_adjustment"))
 
-    normalized_balance_sheet = json.loads(json.dumps(balance_sheet or {}))
+    normalized_balance_sheet = copy.deepcopy(sanitize_json_value(balance_sheet or {}))
     normalized_balance_sheet["cash"] = safe_float(balance_sheet.get("cash")) - restricted_cash
     normalized_balance_sheet["debt"] = safe_float(balance_sheet.get("debt")) + lease_liabilities + debt_like_items
     normalized_balance_sheet["minority_interest"] = safe_float(balance_sheet.get("minority_interest")) + minority_interest_adjustment
@@ -405,7 +407,7 @@ def normalize_inputs(
     ) if basic_shares else reported_diluted_shares
     diluted_shares = max(reported_diluted_shares, bridged_diluted_shares)
 
-    normalized_shares = json.loads(json.dumps(shares or {}))
+    normalized_shares = copy.deepcopy(sanitize_json_value(shares or {}))
     normalized_shares["basic"] = basic_shares
     normalized_shares["diluted"] = diluted_shares
 
@@ -483,7 +485,7 @@ def apply_assumption_engine(
     assumptions: Dict[str, Any],
     issues: Issues,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
-    assumptions = json.loads(json.dumps(assumptions or {}))
+    assumptions = copy.deepcopy(sanitize_json_value(assumptions or {}))
     notes: Dict[str, Any] = {}
 
     derived_capex_pct = derive_capex_pct_revenue(financials, assumptions)
@@ -1656,7 +1658,7 @@ def _apply_limited_history_growth_cap(
     if raw_g is None:
         return scenarios
 
-    updated_scenarios = json.loads(json.dumps(scenarios or {}))
+    updated_scenarios = copy.deepcopy(sanitize_json_value(scenarios or {}))
     if isinstance(raw_g, list):
         if not raw_g:
             return updated_scenarios

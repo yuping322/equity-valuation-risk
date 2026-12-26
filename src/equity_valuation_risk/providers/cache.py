@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import sanitize_json_value
+
 import hashlib
 import json
 
@@ -63,10 +65,11 @@ class TTLCache:
     def make_key(namespace: str, params: dict[str, Any]) -> str:
         """Return a deterministic SHA-256 hex digest for ``(namespace, params)``."""
         raw = json.dumps(
-            {"ns": namespace, "p": params},
+            sanitize_json_value({"ns": namespace, "p": params}),
             sort_keys=True,
             ensure_ascii=False,
             separators=(",", ":"),
+            allow_nan=False,
             default=str,
         )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()

@@ -1451,7 +1451,6 @@ def build_ashare_market_snapshot(
         aligned_anns = [str(tbl["_ann"]) for tbl in (fi, inc, bs, cf) if tbl and tbl.get("_ann")]
         ann_iso = _fmt_iso(max(aligned_anns)) if aligned_anns else None
         prev_end = f"{int(cur_end[:4]) - 1}{cur_end[4:8]}" if len(cur_end) == 8 and cur_end[:4].isdigit() else ""
-        ann_mult = _annualization_factor(cur_end)
 
         name = str(basic.get("name") or ts_code)
         industry = str(basic.get("industry") or "")
@@ -1585,8 +1584,11 @@ def build_ashare_market_snapshot(
             prev_roic_ann = _clip_opt(prev_roic_ttm_val, -200.0, 200.0)
         else:
             prev_roic_ann = None
-        prev_roe = _finite_float(prev_fi.get("roe"))
-        prev_roe_ann = prev_roe * ann_mult if prev_roe is not None else None
+        if prev_end:
+            prev_roe_ttm_val, _ = _compute_ttm_or_annualized(fi_by_se, ts_code, prev_end, "roe")
+            prev_roe_ann = _clip_opt(prev_roe_ttm_val, -200.0, 200.0)
+        else:
+            prev_roe_ann = None
         prev_ocfps = _finite_float(prev_fi.get("ocfps"))
 
         prev_ar = _finite_float(prev_bs.get("accounts_receiv"))
