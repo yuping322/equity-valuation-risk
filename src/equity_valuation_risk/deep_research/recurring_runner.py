@@ -8,7 +8,7 @@ Markdown change report ready for scheduled delivery.
 """
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import period_sort_key
+from equity_valuation_risk.common.numerics import atomic_write_text, period_sort_key
 
 from equity_valuation_risk.common.numerics import strip_exchange_suffix, atomic_write_json, safe_float
 
@@ -1070,8 +1070,7 @@ def run_recurring_snapshot(
             should_update_latest = True
     if should_update_latest:
         atomic_write_json(latest_file, snapshot_payload)
-    with open(diff_file, "w", encoding="utf-8") as f:
-        f.write(diff_md)
+    atomic_write_text(diff_file, diff_md)
 
     return {
         "as_of": eff_as_of,

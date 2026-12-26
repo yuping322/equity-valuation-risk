@@ -8,7 +8,11 @@ Loads optional per-case JSON contracts without introducing any LLM or network co
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import period_sort_key
+from equity_valuation_risk.common.numerics import (
+    infer_period_slot,
+    normalize_period_tag,
+    period_sort_key,
+)
 
 import json
 from collections.abc import Mapping, Sequence
@@ -267,7 +271,7 @@ def _pit_periods_from_ledger(ledger: Mapping[str, Any], decision_at: str) -> lis
             continue
         pub_raw = str(p.get("known_at") or p.get("published_date") or "").strip()
         if eff_cut:
-            cmp_key = norm_ymd(pub_raw) if pub_raw else norm_ymd(str(p.get("report_period") or ""))
+            cmp_key = norm_ymd(pub_raw) if pub_raw else norm_ymd(normalize_period_tag(p.get("report_period")))
             if not cmp_key or cmp_key > eff_cut:
                 continue
         out.append(dict(p))
@@ -283,15 +287,19 @@ def build_locked_forecast_comparisons(
 ) -> list[LockedForecastComparison]:
     """Compare locked pre-disclosure forecasts against PIT actuals from a ledger."""
     periods = _pit_periods_from_ledger(ledger, decision_at)
-    by_period: dict[str, dict[str, Any]] = {
-        str(p.get("report_period") or ""): p for p in periods if p.get("report_period")
-    }
-    by_year_fy: dict[int, dict[str, Any]] = {}
+    by_period: dict[str, dict[str, Any]] = {}
+    by_year_slot: dict[tuple[int, str], dict[str, Any]] = {}
     for p in periods:
-        rp = str(p.get("report_period") or "")
-        pt = str(p.get("period_type") or "").strip().upper()
-        if (pt in ("FY", "ANNUAL") or rp.endswith("-12-31")) and len(rp) >= 4 and rp[:4].isdigit():
-            by_year_fy[int(rp[:4])] = p
+        rp = str(p.get("report_period") or "").strip()
+        if not rp:
+            continue
+        norm_rp = normalize_period_tag(rp)
+        by_period[rp] = p
+        if norm_rp:
+            by_period[norm_rp] = p
+        slot = infer_period_slot(p.get("period_type"), rp)
+        if len(norm_rp) >= 4 and norm_rp[:4].isdigit() and slot != "UNKNOWN":
+            by_year_slot[(int(norm_rp[:4]), slot)] = p
 
     out: list[LockedForecastComparison] = []
     for spec in locked_specs:
@@ -303,11 +311,13 @@ def build_locked_forecast_comparisons(
             continue
         actual = finite_float(spec.get("actual_value"))
         if actual is None:
-            period_row = by_period.get(rp)
+            norm_spec_rp = normalize_period_tag(rp)
+            period_row = by_period.get(rp) or by_period.get(norm_spec_rp)
             if period_row is None:
                 continue
-            yr = int(rp[:4]) if len(rp) >= 4 and rp[:4].isdigit() else None
-            prev_row = by_year_fy.get(yr - 1) if yr is not None else None
+            slot = infer_period_slot(period_row.get("period_type"), period_row.get("report_period"))
+            yr = int(norm_spec_rp[:4]) if len(norm_spec_rp) >= 4 and norm_spec_rp[:4].isdigit() else None
+            prev_row = by_year_slot.get((yr - 1, slot)) if (yr is not None and slot != "UNKNOWN") else None
             actual = extract_period_metric(period_row, prev_row, metric)
             if actual is None:
                 continue

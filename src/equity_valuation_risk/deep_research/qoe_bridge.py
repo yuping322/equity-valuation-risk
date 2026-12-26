@@ -15,7 +15,11 @@ from datetime import date
 from enum import Enum
 from typing import Any
 
-from equity_valuation_risk.common.numerics import period_sort_key
+from equity_valuation_risk.common.numerics import (
+    period_sort_key,
+    select_annual_periods,
+    select_same_slot_periods,
+)
 from equity_valuation_risk.core.ledger import (
     CanonicalFinancialLedger,
     FinancialPeriod,
@@ -362,7 +366,7 @@ def build_automated_qoe_bridge(
             f"No PIT-eligible financial periods found for {canonical.symbol} as of {eff_as_of}"
         )
 
-    annual_periods = [p for p in periods if _is_annual_period(p)]
+    annual_periods = select_annual_periods(periods)
     if len(annual_periods) >= 2:
         periods = annual_periods
 
@@ -876,16 +880,22 @@ def build_automated_qoe_bridge(
     explicit_delta_nwc = _get_optional_attr(latest, "normalized_delta_nwc", "delta_nwc")
     if explicit_delta_nwc is not None:
         normalized_delta_nwc = explicit_delta_nwc
-    elif len(periods) >= 2:
-        nwc_window = periods[-4:]
-        deltas = [
-            _period_nwc(nwc_window[i]) - _period_nwc(nwc_window[i - 1])
-            for i in range(1, len(nwc_window))
-        ]
-        normalized_delta_nwc = sum(deltas) / len(deltas)
     else:
-        normalized_delta_nwc = 0.0
-        data_gaps.append("Single period available; normalized_delta_nwc defaulted to 0.0")
+        nwc_comparable = (
+            annual_periods
+            if len(annual_periods) >= 2
+            else select_same_slot_periods(periods, latest)
+        )
+        if len(nwc_comparable) >= 2:
+            nwc_window = nwc_comparable[-4:]
+            deltas = [
+                _period_nwc(nwc_window[i]) - _period_nwc(nwc_window[i - 1])
+                for i in range(1, len(nwc_window))
+            ]
+            normalized_delta_nwc = sum(deltas) / len(deltas)
+        else:
+            normalized_delta_nwc = 0.0
+            data_gaps.append("Insufficient comparable periods; normalized_delta_nwc defaulted to 0.0")
 
     true_owner_earnings = (
         normalized_core_ni + latest.da - maintenance_capex - normalized_delta_nwc
@@ -899,6 +909,7 @@ def build_automated_qoe_bridge(
     cum_treasury_stock = abs(
         _get_float_attr(latest, "cumulative_treasury_stock", default=0.0)
     )
+    buyback_periods = annual_periods[-3:] if annual_periods else [latest]
     cum_3y_buybacks = sum(
         abs(
             _get_float_attr(
@@ -909,7 +920,7 @@ def build_automated_qoe_bridge(
                 default=0.0,
             )
         )
-        for p in periods[-3:]
+        for p in buyback_periods
     )
     equity_floor = max(equity, 1.0)
     repurchase_adjusted_goodwill_mode = (

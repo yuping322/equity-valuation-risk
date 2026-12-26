@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import period_sort_key
+from equity_valuation_risk.common.numerics import (
+    infer_period_slot,
+    normalize_period_tag,
+    period_sort_key,
+)
 
 import json
 import math
@@ -584,16 +588,11 @@ def extract_period_metric(
 def _normalize_period_basis(period: Mapping[str, Any]) -> str:
     rp = str(period.get("report_period") or "")
     pt_raw = str(period.get("period_type") or "").strip().upper()
-    if pt_raw in ("FY", "ANNUAL", "YEAR", "FULL_YEAR", "12M") or (
-        pt_raw == "" and rp.endswith("12-31")
-    ):
-        return "FY"
-    if pt_raw in ("H1", "HY", "SEMI_ANNUAL", "SEMI-ANNUAL"):
-        return "H1"
-    if pt_raw in ("Q1", "Q2", "Q3", "Q4", "SQ", "TTM", "LTM"):
+    if pt_raw in ("SQ", "TTM", "LTM"):
         return "TTM" if pt_raw == "LTM" else pt_raw
-    if pt_raw in ("9M",):
-        return "Q3"
+    slot = infer_period_slot(pt_raw, rp)
+    if slot != "UNKNOWN":
+        return slot
     return pt_raw or "Q"
 
 
@@ -613,7 +612,7 @@ def extract_observations_from_ledger(
         if eff_cut:
             if not pub_raw:
                 # Without disclosure metadata, fall back conservatively to report_period <= eff_cut
-                rp_cut = norm_ymd(str(p.get("report_period") or ""))
+                rp_cut = norm_ymd(normalize_period_tag(p.get("report_period")))
                 if not rp_cut or rp_cut > eff_cut:
                     continue
             else:

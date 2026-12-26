@@ -7,6 +7,7 @@ LLM-free Python engine module.
 from __future__ import annotations
 
 from equity_valuation_risk.common.numerics import (
+    atomic_write_text,
     atomic_write_json,
     finite_float as _common_finite_float,
     safe_float,
@@ -1571,9 +1572,9 @@ def run_fqe(
     atomic_write_json(out_red_flags, result["red_flags"])
     atomic_write_json(out_verdict, result["verdict"])
     evidence_lines = result["evidence_lines"]
-    out_evidence.write_text(
+    atomic_write_text(
+        out_evidence,
         "\n".join(evidence_lines) + ("\n" if evidence_lines else ""),
-        encoding="utf-8",
     )
 
     if case_dir is not None:

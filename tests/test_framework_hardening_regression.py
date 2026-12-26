@@ -1552,7 +1552,7 @@ def test_round16_ast_no_bare_dec31_or_lexicographic_period_sort() -> None:
         rel = str(py_file.relative_to(src_root))
         lines = py_file.read_text(encoding="utf-8").splitlines()
         for lineno, line in enumerate(lines, 1):
-            if rel.startswith(("core/", "deep_research/")) and rx_dec31.search(line):
+            if rel.startswith(("core/", "deep_research/", "research/")) and rx_dec31.search(line):
                 dec31_violations.append(f"{rel}:{lineno}: {line.strip()}")
             if (
                 rx_lex_sort.search(line)
@@ -1764,3 +1764,94 @@ def test_round16_market_forensics_and_quarterly_drift_tushare_tags() -> None:
     drift = extract_quarterly_drift_from_ledger(led, decision_at="2026-12-25")
     assert isinstance(drift, dict)
     assert "alerts" in drift
+
+
+# =============================================================================
+# Round 17: QoE Bridge, Case Inputs, Monitoring Cross-Period & Atomic Write Guards
+# =============================================================================
+
+
+def test_round17_qoe_bridge_no_cross_period_nwc_or_ytd_buyback_summing() -> None:
+    """QoE bridge must not diff NWC across FY->H1->Q3 or sum overlapping YTD buybacks when <2 FY exist."""
+    from equity_valuation_risk.core.ledger import CanonicalFinancialLedger, FinancialPeriod
+    from equity_valuation_risk.deep_research.qoe_bridge import build_automated_qoe_bridge
+
+    led = CanonicalFinancialLedger(
+        instrument_id="600001.SH",
+        symbol="600001.SH",
+        name="NewIPO",
+        as_of="2026-12-25",
+        periods=[
+            FinancialPeriod(
+                report_period="2025FY", published_date="2026-03-30", known_at="2026-03-30",
+                revenue=100e8, operating_profit=15e8, net_profit_parent=12e8, ocf=13e8,
+                capex=2e8, da=2e8, accounts_receivable=10e8, inventory=10e8, accounts_payable=5e8,
+                total_assets=120e8, parent_equity=60e8, share_repurchase_spend=5e8,
+            ),
+            FinancialPeriod(
+                report_period="2026H1", published_date="2026-08-25", known_at="2026-08-25",
+                revenue=50e8, operating_profit=7.5e8, net_profit_parent=6e8, ocf=6.5e8,
+                capex=1e8, da=1e8, accounts_receivable=20e8, inventory=20e8, accounts_payable=5e8,
+                total_assets=125e8, parent_equity=63e8, share_repurchase_spend=10e8,
+            ),
+            FinancialPeriod(
+                report_period="2026Q3", published_date="2026-10-28", known_at="2026-10-28",
+                revenue=75e8, operating_profit=11e8, net_profit_parent=9e8, ocf=9.5e8,
+                capex=1.5e8, da=1.5e8, accounts_receivable=30e8, inventory=30e8, accounts_payable=5e8,
+                total_assets=130e8, parent_equity=66e8, share_repurchase_spend=15e8,
+            ),
+        ],
+    )
+    res = build_automated_qoe_bridge(led, decision_at="2026-12-25")
+    # Only 1 FY and 1 Q3 exist -> no comparable multi-year NWC window -> normalized_delta_nwc must be 0.0
+    assert res.normalized_delta_nwc == 0.0
+    # 3Y buybacks must use annual_periods (5e8), NOT 5+10+15=30e8 (>30% of equity)
+    assert res.repurchase_adjusted_goodwill_mode is False
+
+
+def test_round17_case_inputs_and_monitoring_tushare_tags_same_slot_yoy() -> None:
+    """case_inputs and monitoring must resolve YYYYQ3/YYYYFY tags and compute same-slot YoY."""
+    from equity_valuation_risk.research.case_inputs import build_locked_forecast_comparisons
+    from equity_valuation_risk.research.monitoring import (
+        ThesisIndicator,
+        ThesisRecord,
+        extract_observations_from_ledger,
+    )
+
+    ledger = {
+        "periods": [
+            {"report_period": "2025Q3", "known_at": "2025-10-28", "revenue": 80.0, "net_profit_parent": 8.0},
+            {"report_period": "2025FY", "known_at": "2026-03-30", "revenue": 120.0, "net_profit_parent": 12.0},
+            {"report_period": "2026Q3", "known_at": "2026-10-28", "revenue": 100.0, "net_profit_parent": 10.0},
+        ]
+    }
+    # Spec uses ISO date 2026-09-30 while ledger uses 2026Q3 -> must match and compare vs 2025Q3 (+25%), NOT 2025FY (-16.7%)
+    comps = build_locked_forecast_comparisons(
+        [{"report_period": "2026-09-30", "metric": "revenue_yoy", "pre_guidance_forecast": 0.20}],
+        ledger,
+        decision_at="2026-12-25",
+    )
+    assert len(comps) == 1
+    assert abs(comps[0].actual_value - 0.25) < 1e-6
+
+    rec = ThesisRecord(
+        thesis_id="t1",
+        instrument_id="600001.SH",
+        claim="Test",
+        owner="analyst",
+        expires_at="2027-12-31",
+        indicators=[
+            ThesisIndicator(
+                indicator_id="rev_yoy",
+                metric="revenue_yoy",
+                operator=">=",
+                threshold=0.10,
+                period_basis="Q",
+            )
+        ],
+    )
+    obs = extract_observations_from_ledger(rec, ledger, as_of_date="2026-12-25")["rev_yoy"]
+    q3_26 = [o for o in obs if o.period_end == "2026Q3"]
+    assert len(q3_26) == 1
+    assert q3_26[0].period_basis == "Q3"
+    assert q3_26[0].value is not None and abs(q3_26[0].value - 0.25) < 1e-6
