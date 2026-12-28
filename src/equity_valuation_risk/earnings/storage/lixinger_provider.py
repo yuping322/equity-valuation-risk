@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import shanghai_today
+from equity_valuation_risk.common.numerics import parse_iso_date, shanghai_today
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -289,10 +289,7 @@ class LixingerEarningsProvider(MarketDataProvider):
             yoy_pct = _to_float(row.get("业绩变动幅度"))
             last_val = _to_float(row.get("上年同期值"))
             ann_raw = str(row.get("公告日期", "")).strip()[:10]
-            try:
-                ann_d = date.fromisoformat(ann_raw) if ann_raw else shanghai_today()
-            except ValueError:
-                ann_d = shanghai_today()
+            ann_d = parse_iso_date(ann_raw) or shanghai_today()
 
             entry = grouped.setdefault(
                 pure_code,

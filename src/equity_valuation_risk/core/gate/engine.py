@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from equity_valuation_risk.core.gate.rules import (
@@ -339,6 +340,46 @@ def evaluate_gate(
             triggered_rules=list(quant_only_gate.triggered_rules) + ["DATA_MISSING_PIT_PERIODS"],
             combo_triggers=list(quant_only_gate.combo_triggers),
         )
+    elif periods and quant_only_gate.action == GateAction.PASS:
+        latest_p = periods[-1]
+        _core_num_fields = (
+            "revenue",
+            "operating_profit",
+            "net_profit_parent",
+            "ocf",
+            "total_assets",
+            "total_liabilities",
+            "parent_equity",
+            "monetary_funds",
+            "short_term_debt",
+        )
+        sanitized_set = set(getattr(latest_p, "_sanitized_non_finite_fields", ()))
+        non_finite_fields = [
+            f
+            for f in _core_num_fields
+            if (
+                f in sanitized_set
+                or isinstance(getattr(latest_p, f, None), bool)
+                or (
+                    isinstance(getattr(latest_p, f, None), (int, float))
+                    and not math.isfinite(float(getattr(latest_p, f)))
+                )
+            )
+        ]
+        if non_finite_fields:
+            quant_only_gate = GateResult(
+                action=GateAction.WATCH,
+                max_weight_cap=min(0.05, quant_only_gate.max_weight_cap),
+                fragility_score=max(20.0, quant_only_gate.fragility_score),
+                band=_fragility_band(max(20.0, quant_only_gate.fragility_score), GateAction.WATCH),
+                veto_reasons=list(quant_only_gate.veto_reasons),
+                warnings=list(quant_only_gate.warnings)
+                + [
+                    f"DATA_NON_FINITE: 最新 PIT 财报期核心字段含非有限值（{', '.join(non_finite_fields)}），禁止静默 PASS，降级为 WATCH。"
+                ],
+                triggered_rules=list(quant_only_gate.triggered_rules) + ["DATA_NON_FINITE_CORE_FIELDS"],
+                combo_triggers=list(quant_only_gate.combo_triggers),
+            )
     if ledger.archetype == AccountingArchetype.FINANCIAL and quant_only_gate.action == GateAction.PASS:
         quant_only_gate = GateResult(
             action=quant_only_gate.action,

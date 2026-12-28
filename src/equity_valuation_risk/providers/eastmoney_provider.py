@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import infer_period_slot
+from equity_valuation_risk.common.numerics import infer_period_slot, parse_iso_date, require_iso_date
 
 import math
 import re
 import time
 from collections.abc import Callable
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -483,7 +483,7 @@ class EastMoneyProvider:
         code, _, exch = secucode.partition(".")
         prefix = "sh" if exch.upper() == "SH" else ("bj" if exch.upper() == "BJ" else "sz")
         try:
-            start_dt = (date.fromisoformat(as_of_date) - timedelta(days=20)).isoformat()
+            start_dt = (require_iso_date(as_of_date, field_name='as_of') - timedelta(days=20)).isoformat()
             res = self._get_cached_json(
                 GTIMG_KLINE_URL,
                 {"param": f"{prefix}{code},day,{start_dt},{as_of_date},15,"},
@@ -596,7 +596,7 @@ class EastMoneyProvider:
         horizon_days: int = 90,
     ) -> list[dict[str, Any]]:
         """Fetch upcoming restricted share unlock events within [as_of_date, as_of_date + horizon_days]."""
-        end_dt = (date.fromisoformat(as_of_date) + timedelta(days=horizon_days)).isoformat()
+        end_dt = (require_iso_date(as_of_date, field_name='as_of') + timedelta(days=horizon_days)).isoformat()
         try:
             res = self._get_cached_json(
                 DATACENTER_URL,
@@ -705,12 +705,12 @@ class EastMoneyProvider:
             "net_profit_parent": _f0(_g("PARENT_NETPROFIT", "NETPROFIT")),
             "deducted_net_profit": _f0(_g("DEDUCT_PARENT_NETPROFIT")),
             "ocf": _f0(_g("NETCASH_OPERATE")),
-            "capex": _f0(_g("CONSTRUCT_LONG_ASSET")),
+            "capex": abs(_f0(_g("CONSTRUCT_LONG_ASSET"))),
             "da": _f0(_g("FA_IR_DEPR")),
             "monetary_funds": _f0(monetary_funds),
             "cash_and_equivalents_end": _f0(cash_and_equivalents_end),
             "interest_income": abs(_f0(_g("FE_INTEREST_INCOME"))),
-            "interest_expense": _f0(_g("FE_INTEREST_EXPENSE")),
+            "interest_expense": abs(_f0(_g("FE_INTEREST_EXPENSE"))),
             "short_term_debt": _f0(_g("SHORT_LOAN")),
             "noncurrent_liab_1y": _f0(_g("NONCURRENT_LIAB_1YEAR")),
             "long_term_debt": _f0(_g("LONG_LOAN")),
@@ -754,7 +754,7 @@ class EastMoneyProvider:
         """Fetch a PIT-safe canonical financial ledger from EastMoney free endpoints."""
         code, secucode, em_code = normalize_cn_symbol(symbol)
         as_of_date = str(as_of).strip()[:10]
-        as_of_dt = date.fromisoformat(as_of_date)
+        as_of_dt = require_iso_date(as_of_date, field_name='as_of')
         lookback_quarters = max(8, min(32, lookback_years * 4 + 4))
         warnings: list[str] = []
 
@@ -882,10 +882,10 @@ class EastMoneyProvider:
         for rel in restricted_releases:
             ratio = _to_float(rel.get("free_ratio")) or 0.0
             pct = ratio * 100.0 if ratio <= 1.0 else ratio
-            try:
-                days_until = (date.fromisoformat(rel["free_date"]) - as_of_dt).days
-            except ValueError:
+            free_dt = parse_iso_date(rel.get("free_date"))
+            if free_dt is None:
                 continue
+            days_until = (free_dt - as_of_dt).days
             if 0 <= days_until <= 90:
                 unlock_90d_pct += pct
             if 0 <= days_until <= 30:

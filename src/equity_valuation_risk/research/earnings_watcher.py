@@ -13,7 +13,7 @@ Outputs local Markdown & JSON only:
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import safe_parse_iso_date, shanghai_today
+from equity_valuation_risk.common.numerics import parse_iso_date, require_iso_date, shanghai_today
 
 import datetime as dt
 import json
@@ -290,7 +290,7 @@ def _assign_tier(symbol: str, tier1: set[str], tier2: set[str]) -> str:
 
 
 def _latest_open_dates(tp: TushareProvider, as_of: str, lookback_days: int) -> tuple[str, str, str]:
-    end_d = dt.date.fromisoformat(as_of[:10])
+    end_d = require_iso_date(as_of[:10], field_name="as_of")
     start_d = end_d - dt.timedelta(days=max(20, lookback_days + 15))
     rows = tp.query_table(
         "trade_cal",
@@ -356,7 +356,7 @@ def _fetch_tushare_disclosures(
         start_c, end_c, latest_td = _latest_open_dates(tp, as_of, lookback_days)
     except Exception as exc:  # noqa: BLE001
         warnings.append(f"trade_cal unavailable: {exc}")
-        end_d = dt.date.fromisoformat(as_of[:10])
+        end_d = require_iso_date(as_of[:10], field_name="as_of")
         end_c = end_d.strftime("%Y%m%d")
         start_c = (end_d - dt.timedelta(days=max(0, lookback_days - 1))).strftime("%Y%m%d")
         latest_td = end_c
@@ -373,10 +373,10 @@ def _fetch_tushare_disclosures(
 
     px_map = _fetch_price_context_map(tp, latest_td)
 
-    start_day = dt.date.fromisoformat(start_c)
+    start_day = require_iso_date(start_c, field_name="start_c")
     days = [
         (start_day + dt.timedelta(days=i)).strftime("%Y%m%d")
-        for i in range((dt.date.fromisoformat(end_c) - start_day).days + 1)
+        for i in range((require_iso_date(end_c, field_name="end_c") - start_day).days + 1)
     ]
 
     def by_announcement_day(api: str, fields: str) -> list[dict[str, Any]]:
@@ -493,7 +493,7 @@ def _fetch_tushare_disclosures(
             )
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"fallback:fina_indicator_vip unavailable, switched to fina_indicator: {exc}")
-            _fb_start = (dt.date.fromisoformat(as_of) - dt.timedelta(days=400)).strftime("%Y%m%d")
+            _fb_start = (require_iso_date(as_of, field_name="as_of") - dt.timedelta(days=400)).strftime("%Y%m%d")
             for sym in focus_syms[:40]:
                 fi_rows.extend(
                     tp.query_table(
@@ -556,7 +556,7 @@ def _fetch_eastmoney_fast_fallback(
 ) -> list[DisclosedEarningsEvent]:
     """Free EastMoney datacenter fallback for recent periodic reports (RPT_LICO_FN_CPD)."""
     out: list[DisclosedEarningsEvent] = []
-    end_d = dt.date.fromisoformat(as_of[:10])
+    end_d = require_iso_date(as_of[:10], field_name="as_of")
     min_notice = (end_d - dt.timedelta(days=max(0, lookback_days - 1))).isoformat()
     params = urllib.parse.urlencode(
         {
@@ -636,7 +636,7 @@ def _score_tier3_surprises(
             anchor = last_np_wan
             if anchor is None and yoy_pct is not None and yoy_pct > -99.0:
                 anchor = np_mid_wan / (1.0 + yoy_pct / 100.0)
-            ann_d = safe_parse_iso_date(ev.ann_date) or shanghai_today()
+            ann_d = parse_iso_date(ev.ann_date) or shanghai_today()
             dedt_yoy_val = _finite_float(m.get("dedt_yoy_pct"))
             snap = EarningsEventSnapshot(
                 stock_code=ev.symbol,
@@ -1016,7 +1016,7 @@ def run_earnings_watch(
     if stage in ("full", "both"):
         # Reprocess any newly discovered OR previously waiting_data periodic reports in Tier 1/2
         all_stored = store.list_events()
-        eff_as_of_date = dt.date.fromisoformat(eff_as_of)
+        eff_as_of_date = require_iso_date(eff_as_of, field_name="eff_as_of")
         pending_candidates: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
         for row in all_stored:
             if row["event_type"] not in (EVENT_PERIODIC, "periodic_report", "restatement"):
@@ -1028,11 +1028,11 @@ def run_earnings_watch(
             if tier not in (TIER1_CORE, TIER2_POOL):
                 continue
             ref_raw = str(row.get("ingested_at") or row.get("published_at") or "")[:10]
-            try:
-                ref_date = dt.date.fromisoformat(ref_raw)
+            ref_date = parse_iso_date(ref_raw)
+            if ref_date is not None:
                 if (eff_as_of_date - ref_date).days > max_waiting_age_days:
                     continue
-            except ValueError:
+            else:
                 pass
             pub_ts = str(row.get("published_at") or row.get("ingested_at") or "")
             pending_candidates.append((_TIER_ORDER.get(tier, 9), pub_ts, row, payload))

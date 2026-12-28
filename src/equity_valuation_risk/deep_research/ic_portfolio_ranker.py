@@ -125,6 +125,10 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
     qa = _read_json_optional(root / "integrated" / "qa_report.json")
     drift = _read_json_optional(root / "normalized" / "quarterly_drift.json")
     rt_memo = _read_json_optional(root / "red_team" / "memo.json")
+    evr_verdict = _read_json_optional(root / "raw" / "evr" / "verdict.json")
+    ledger = _read_json_optional(root / "ledger.json")
+    fg_gate = _read_json_optional(root / "forensics" / "forensics_gate.json")
+    rm_assess = _read_json_optional(root / "risk_monitor" / "risk_assessment.json")
 
     raw_meta = val.get("meta")
     meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
@@ -137,10 +141,19 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
     raw_warns = val_issues.get("warnings")
     val_warns = [str(w) for w in raw_warns] if isinstance(raw_warns, list) else []
 
+    raw_evr_exp = evr_verdict.get("expectations")
+    evr_exp: dict[str, Any] = raw_evr_exp if isinstance(raw_evr_exp, dict) else {}
+    raw_evr_band = evr_exp.get("clean_epv_band")
+    evr_band: dict[str, Any] = raw_evr_band if isinstance(raw_evr_band, dict) else {}
+    raw_ledger_md = ledger.get("market_data")
+    ledger_md: dict[str, Any] = raw_ledger_md if isinstance(raw_ledger_md, dict) else {}
+
     from equity_valuation_risk.common.numerics import strip_exchange_suffix
-    symbol = strip_exchange_suffix(thesis.get("symbol") or meta.get("symbol") or root.name)
-    name = str(thesis.get("name") or meta.get("company") or symbol)
-    market = str(meta.get("listing_market") or thesis.get("market") or "CN").upper()
+    symbol = strip_exchange_suffix(
+        thesis.get("symbol") or meta.get("symbol") or evr_verdict.get("symbol") or ledger.get("symbol") or root.name
+    )
+    name = str(thesis.get("name") or meta.get("company") or evr_verdict.get("name") or ledger.get("name") or symbol)
+    market = str(meta.get("listing_market") or thesis.get("market") or ledger.get("market") or "CN").upper()
     if market == "A":
         market = "CN"
     raw_market = val.get("market")
@@ -148,10 +161,20 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
     currency = str(val.get("currency") or meta.get("currency") or market_dict.get("trading_currency") or "CNY")
 
     cur_px = _safe_float(mo.get("current_price"))
+    if cur_px is None:
+        cur_px = _safe_float(ledger_md.get("price"))
     tp = _safe_float(mo.get("target_price"))
+    if tp is None:
+        tp = _safe_float(evr_exp.get("clean_epv_per_share"))
     cons_tp = _safe_float(mo.get("conservative_target_price"))
+    if cons_tp is None:
+        cons_tp = _safe_float(evr_band.get("wacc_high"))
     upside = _safe_float(mo.get("upside"))
+    if upside is None and tp is not None and cur_px is not None and cur_px > 0:
+        upside = round(tp / cur_px - 1.0, 4)
     cons_upside = _safe_float(mo.get("conservative_upside"))
+    if cons_upside is None and cons_tp is not None and cur_px is not None and cur_px > 0:
+        cons_upside = round(cons_tp / cur_px - 1.0, 4)
     # For financials (P/B-ROE), conservative_target_price is None; use 0.85x target_price as stress proxy
     eff_cons_tp = (
         cons_tp
@@ -182,7 +205,11 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
         fqe_score = max(0.0, min(1.0, fqe_score))
 
     rdcf_cagr = _safe_float(rdcf.get("implied_revenue_cagr"))
+    if rdcf_cagr is None:
+        rdcf_cagr = _safe_float(evr_exp.get("implied_5y_fcf_cagr"))
     rdcf_base = _safe_float(rdcf.get("base_avg_revenue_growth"))
+    if rdcf_base is None and rdcf_cagr is not None and evr_exp:
+        rdcf_base = 0.0
     raw_val_aligned = mo.get("valuation_aligned", True)
     if isinstance(raw_val_aligned, str):
         val_aligned = raw_val_aligned.strip().lower() not in {"false", "0", "no", "off", ""}
@@ -296,8 +323,45 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
 
     score = round(mos_pts + fqe_pts + rdcf_pts + hygiene_pts, 1)
 
+    # Upstream EVR / Forensics / Risk Monitor hard gates (when present in deep research case)
+    raw_qog = evr_verdict.get("quant_only_gate")
+    qog_action = str((raw_qog if isinstance(raw_qog, dict) else {}).get("action") or "").strip().upper()
+    fg_action = str(fg_gate.get("gate_action") or fg_gate.get("action") or "").strip().upper()
+    rm_action = str(rm_assess.get("gate_action") or "").strip().upper()
+    rm_trig_cnt = max(0, _safe_int(rm_assess.get("triggered_count"), 0))
+    evr_regime = str(evr_exp.get("regime_label") or "").strip().upper()
+
+    gate_veto = qog_action in {"VETO", "REDUCE"} or fg_action in {"VETO", "REDUCE"} or rm_action in {"VETO", "REDUCE"}
+    gate_watch = (
+        qog_action == "WATCH"
+        or fg_action == "WATCH"
+        or rm_action == "WATCH"
+        or rm_trig_cnt > 0
+    )
+    if qog_action in {"VETO", "REDUCE", "WATCH"}:
+        disqualifiers.append(f"EVR 核心门禁未通过（quant_only_gate={qog_action}）")
+    if fg_action in {"VETO", "REDUCE", "WATCH"}:
+        disqualifiers.append(f"排雷排毒门禁预警（forensics_gate={fg_action}）")
+    if rm_action in {"VETO", "REDUCE", "WATCH"} or rm_trig_cnt > 0:
+        disqualifiers.append(f"风险监控触发告警（risk_monitor={rm_action or 'ALERT'}, triggered={rm_trig_cnt}）")
+
     # Action tier assignment (hard gates strictly enforced)
     ic_rec = str(thesis.get("ic_recommendation") or "").strip().upper()
+    if not ic_rec and evr_verdict:
+        if gate_veto:
+            ic_rec = "AVOID"
+        elif gate_watch:
+            ic_rec = "WATCH"
+        elif qog_action == "PASS" and fg_action in {"PASS", ""}:
+            if (
+                eff_cons_upside is not None
+                and eff_cons_upside >= 0.10
+                and evr_regime not in {"VALUE_TRAP", "EXPECTATION_CROWDED", "GROWTH_PRICED_IN", "UNSUPPORTED"}
+            ):
+                ic_rec = "BUY"
+            else:
+                ic_rec = "WATCH"
+
     hard_blocked = (
         crit_cnt > 0
         or qa_verdict_failed
@@ -305,8 +369,16 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
         or has_sq_det
         or not val_aligned
         or fqe_grade in {"C", "D", "F"}
+        or gate_veto
+        or gate_watch
     )
-    if ic_rec in _BEARISH_OR_HOLD_RATINGS or crit_cnt > 0 or qa_verdict_failed or fqe_grade in {"D", "F"}:
+    if (
+        ic_rec in _BEARISH_OR_HOLD_RATINGS
+        or crit_cnt > 0
+        or qa_verdict_failed
+        or fqe_grade in {"D", "F"}
+        or gate_veto
+    ):
         tier = "TIER_D_HOLD_AVOID"
     elif (
         not hard_blocked
@@ -330,6 +402,7 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
         tier = "TIER_B_ACCUMULATE"
     elif (
         ic_rec == "WATCH"
+        or gate_watch
         or has_sq_det
         or unresolved_rt
         or has_hist_ov

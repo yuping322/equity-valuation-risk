@@ -12,8 +12,7 @@ Produces a concise, highly readable Chinese subjective Markdown research brief
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import shanghai_today_iso
-import datetime as dt
+from equity_valuation_risk.common.numerics import parse_iso_date, shanghai_today_iso
 import json
 import math
 from collections import Counter
@@ -128,12 +127,11 @@ def _load_previous_weekly_snapshot(snapshot_dir: Path, as_of: str) -> tuple[str 
 def _entry_reason(row: dict[str, Any], as_of: str) -> str:
     ann = str(row.get("ann_date") or "").strip()[:10]
     if ann:
-        try:
-            age = (dt.date.fromisoformat(as_of[:10]) - dt.date.fromisoformat(ann)).days
+        _as_of_d, _ann_d = parse_iso_date(as_of), parse_iso_date(ann)
+        if _as_of_d is not None and _ann_d is not None:
+            age = (_as_of_d - _ann_d).days
             if 0 <= age <= 14:
                 return f"新财报披露（{ann}）跨过基本面门槛"
-        except ValueError:
-            pass
     if row.get("price_position") == "低位区":
         return "股价/估值回落至低位区，安全边际显现"
     return "盈利/估值结构改善，新近满足轨道标准"

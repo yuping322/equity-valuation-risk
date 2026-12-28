@@ -58,7 +58,7 @@ class TTLCache:
 
     @staticmethod
     def make_key(namespace: str, params: dict[str, Any]) -> str:
-        raw = strict_json_dumps({"ns": namespace, "p": params}, sort_keys=True, indent=None, default=str)
+        raw = strict_json_dumps({"ns": namespace, "p": params}, sort_keys=True, ensure_ascii=False, indent=None, default=str)
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def get(self, key: str) -> Any | None:

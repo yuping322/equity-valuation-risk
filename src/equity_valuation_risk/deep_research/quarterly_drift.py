@@ -9,10 +9,11 @@ data declarations.
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import parse_iso_date
+
 import json
 import math
 from collections.abc import Mapping
-from datetime import date
 from typing import Any
 
 from equity_valuation_risk.core.ledger import (
@@ -88,9 +89,8 @@ def _pct_change(curr: float | None, prev: float | None) -> float | None:
 
 
 def _parse_quarter_end(period_end: str) -> tuple[int, int] | None:
-    try:
-        d = date.fromisoformat(normalize_period_end(str(period_end)))
-    except ValueError:
+    d = parse_iso_date(normalize_period_end(str(period_end)))
+    if d is None:
         return None
     q = _MONTH_TO_QUARTER.get(d.month)
     if q is None:

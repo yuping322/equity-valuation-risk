@@ -397,6 +397,7 @@ def build_valuation_input(bundle: Dict[str, Any]) -> Dict[str, Any]:
             )
         )
     )
+    safe_hist_m = 0.10
     if non_recurring_distorted:
         ref_m = statistics.median(clean_hist_margins) if clean_hist_margins else 0.10
         safe_hist_m = max(0.01, min(0.25, ref_m))

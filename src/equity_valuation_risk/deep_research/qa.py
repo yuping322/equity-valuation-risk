@@ -24,6 +24,8 @@ from equity_valuation_risk.deep_research.source_authority import (
 
 import argparse
 import json
+
+from equity_valuation_risk.common.numerics import first_finite
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -869,12 +871,12 @@ def _check_cpe_verdict(
     claim_fragments: Set[Tuple[str, str]] = set()
     for claim in (claims_obj or {}).get("claims", []):
         claim_fragments |= _extract_numeric_keyword_fragments(
-            strict_json_dumps(claim, indent=None)
+            strict_json_dumps(claim, ensure_ascii=False, indent=None, default=str)
         )
 
     verdict_fragments: Set[Tuple[str, str]] = set()
     for idx, driver in enumerate(key_drivers):
-        driver_text = strict_json_dumps(driver, indent=None) if isinstance(driver, dict) else str(driver)
+        driver_text = strict_json_dumps(driver, ensure_ascii=False, indent=None, default=str) if isinstance(driver, dict) else str(driver)
         fragments = _extract_numeric_keyword_fragments(driver_text)
         verdict_fragments |= fragments
         if fragments:
@@ -1807,7 +1809,7 @@ def _check_valuation_and_thesis_consistency(
             hist_anchor = valuation_result.get("historical_anchor") or {}
             comp_range = hist_anchor.get("composite_price_range") if isinstance(hist_anchor, dict) else None
             hist_p50 = _safe_float(comp_range.get("mid_p50")) if isinstance(comp_range, dict) else None
-            hist_p90 = _safe_float(comp_range.get("high_p90") or comp_range.get("p90")) if isinstance(comp_range, dict) else None
+            hist_p90 = first_finite(comp_range.get("high_p90"), comp_range.get("p90")) if isinstance(comp_range, dict) else None
             if is_bull and conviction == "high" and tp is not None:
                 overshoot_reasons: List[str] = []
                 if hist_p50 is not None and hist_p50 > 0 and tp > 1.8 * hist_p50:

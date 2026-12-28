@@ -16,8 +16,8 @@ import os
 import re
 import tempfile
 from datetime import date, datetime, timezone
-from zoneinfo import ZoneInfo
 from collections.abc import Sequence
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any
 
@@ -353,6 +353,7 @@ def strict_json_dumps(
     ensure_ascii: bool = False,
     indent: int | None = None,
     sort_keys: bool = False,
+    separators: tuple[str, str] | None = None,
     default: Any = None,
     sanitize_non_finite: bool = True,
 ) -> str:
@@ -363,6 +364,7 @@ def strict_json_dumps(
         ensure_ascii=ensure_ascii,
         indent=indent,
         sort_keys=sort_keys,
+        separators=separators,
         allow_nan=False,
         default=default,
     )
@@ -482,18 +484,38 @@ def shanghai_today_iso() -> str:
     return shanghai_today().isoformat()
 
 
-def safe_parse_iso_date(value: Any) -> date | None:
-    """Safely parse an ISO-like date/datetime value into a ``date`` or ``None``."""
+def parse_iso_date(value: Any, default: date | None = None) -> date | None:
+    """Safely parse a date/datetime or ISO/YYYYMMDD string into ``datetime.date``; returns ``default`` on invalid input."""
     if value is None or isinstance(value, bool):
-        return None
+        return default
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
         return value
     s = str(value).strip()
     if not s or s.lower() in {"nan", "none", "nat", "null"}:
-        return None
+        return default
+    head = s[:10]
     try:
-        return date.fromisoformat(s[:10])
+        return date.fromisoformat(head)
     except ValueError:
-        return None
+        digits = "".join(ch for ch in head if ch.isdigit())
+        if len(digits) == 8:
+            try:
+                return date(int(digits[:4]), int(digits[4:6]), int(digits[6:8]))
+            except ValueError:
+                return default
+        return default
+
+
+def safe_parse_iso_date(value: Any) -> date | None:
+    """Safely parse an ISO-like date/datetime value into a ``date`` or ``None``."""
+    return parse_iso_date(value)
+
+
+def require_iso_date(value: Any, *, field_name: str = "date") -> date:
+    """Parse ``value`` as a valid ``datetime.date`` or raise ``ValueError`` with context."""
+    parsed = parse_iso_date(value)
+    if parsed is None:
+        raise ValueError(f"Invalid {field_name}: {value!r}")
+    return parsed

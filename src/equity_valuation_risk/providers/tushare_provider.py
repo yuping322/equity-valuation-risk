@@ -15,14 +15,14 @@ Key engineering guarantees:
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import safe_parse_iso_date
+from equity_valuation_risk.common.numerics import parse_iso_date, require_iso_date
 
 import math
 import os
 import re
 import time
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Any
 
 import requests
@@ -462,7 +462,7 @@ class TushareProvider:
         """Fetch a PIT-safe canonical financial ledger from Tushare Pro."""
         code, ts_code, _ = normalize_cn_symbol(symbol)
         cutoff = str(as_of)[:10]
-        as_of_d = date.fromisoformat(cutoff)
+        as_of_d = require_iso_date(cutoff, field_name='as_of')
         start_d = as_of_d - timedelta(days=366 * max(1, int(lookback_years)) + 180)
         start_compact = start_d.strftime("%Y%m%d")
         end_compact = as_of_d.strftime("%Y%m%d")
@@ -551,8 +551,8 @@ class TushareProvider:
 
             monetary_funds = _extract_opt(bs, ("money_cap",), field_name="monetary_funds", missing_fields=missing_fields)
             cash_end = _extract_opt(cf, ("c_cash_equ_end_period",), field_name="cash_and_equivalents_end", missing_fields=missing_fields)
-            interest_income = _extract_opt(inc, ("int_inc", "fin_exp_int_inc"), field_name="interest_income", missing_fields=missing_fields)
-            interest_expense = _extract_opt(inc, ("int_exp", "fin_exp_int_exp"), field_name="interest_expense", missing_fields=missing_fields)
+            interest_income = abs(_extract_opt(inc, ("int_inc", "fin_exp_int_inc"), field_name="interest_income", missing_fields=missing_fields))
+            interest_expense = abs(_extract_opt(inc, ("int_exp", "fin_exp_int_exp"), field_name="interest_expense", missing_fields=missing_fields))
             st_debt = _extract_opt(bs, ("st_borr",), field_name="short_term_debt", missing_fields=missing_fields)
             noncur_1y = _extract_opt(bs, ("non_cur_liab_due_1y",), field_name="noncurrent_liab_1y", missing_fields=missing_fields)
             lt_debt = _extract_opt(bs, ("lt_borr",), field_name="long_term_debt", missing_fields=missing_fields)
@@ -753,7 +753,7 @@ class TushareProvider:
             }
 
         # 4. Trading microstructure & Governance snapshot (strictly PIT-filtered)
-        cutoff_dt = date.fromisoformat(cutoff)
+        cutoff_dt = require_iso_date(cutoff, field_name='as_of')
         cutoff_ymd = cutoff.replace("-", "")
 
         # 4a. Daily price/turnover (adv_20d, price_return_5d, price_drawdown_60d_pct)
@@ -845,7 +845,7 @@ class TushareProvider:
                 flt_d = _fmt_ymd_iso(r.get("float_date"))
                 if not flt_d or flt_d < cutoff:
                     continue
-                flt_dt = safe_parse_iso_date(flt_d)
+                flt_dt = parse_iso_date(flt_d)
                 if flt_dt is None:
                     continue
                 delta_days = (flt_dt - cutoff_dt).days
@@ -951,11 +951,11 @@ class TushareProvider:
                 controller_stability_gap = round(max(0.0, eff_stakes[0][1] / 100.0), 4)
 
             # Find reference quarter ~4 quarters (~300-450 days) prior
-            lat_dt = safe_parse_iso_date(latest_end)
+            lat_dt = parse_iso_date(latest_end)
             ref_end = None
             if lat_dt is not None:
                 for cand_end in reversed(sorted_ends[:-1]):
-                    cand_dt = safe_parse_iso_date(cand_end)
+                    cand_dt = parse_iso_date(cand_end)
                     if cand_dt is None:
                         continue
                     gap_d = (lat_dt - cand_dt).days

@@ -7,8 +7,8 @@ LLM-free Python engine module.
 from __future__ import annotations
 
 from equity_valuation_risk.common.numerics import (
-    atomic_write_text,
     atomic_write_json,
+    atomic_write_text,
     finite_float as _common_finite_float,
     safe_float,
     safe_int,

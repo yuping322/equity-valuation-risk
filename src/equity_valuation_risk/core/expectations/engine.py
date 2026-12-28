@@ -307,21 +307,12 @@ def evaluate_expectations(
         dcf_note = None
     else:
         enterprise_value = market_cap + normalized.clean_net_debt
-        implied_5y_fcf_cagr, dcf_note = solve_implied_fcf_cagr(
-            target_ev=enterprise_value,
-            base_fcf=normalized.clean_fcf,
-            wacc=wacc,
-            fade_years=fade_years,
-            terminal_growth=terminal_growth,
-        )
-        if dcf_note:
-            notes.append(dcf_note)
-        if (
-            implied_5y_fcf_cagr is None
-            and allow_owner_earnings_fallback
-            and normalized.clean_fcf <= 0.0
+        severe_wc_distortion = (
+            allow_owner_earnings_fallback
             and normalized.clean_nopat > 0.0
-        ):
+            and normalized.clean_fcf < 0.25 * normalized.clean_nopat
+        )
+        if severe_wc_distortion:
             implied_5y_fcf_cagr, fallback_note = solve_implied_fcf_cagr(
                 target_ev=enterprise_value,
                 base_fcf=normalized.clean_nopat,
@@ -330,12 +321,22 @@ def evaluate_expectations(
                 terminal_growth=terminal_growth,
             )
             notes.append(
-                f"Owner-earnings fallback: clean_fcf ({normalized.clean_fcf:.2f}) <= 0 with positive "
+                f"Owner-earnings fallback: clean_fcf ({normalized.clean_fcf:.2f}) < 25% of positive "
                 f"clean_nopat ({normalized.clean_nopat:.2f}); used clean_nopat as steady-state FCF proxy "
-                f"(expansion Capex / WC growth excluded)."
+                f"(severe WC expansion / Capex distortion excluded)."
             )
             if fallback_note:
                 notes.append(fallback_note)
+        else:
+            implied_5y_fcf_cagr, dcf_note = solve_implied_fcf_cagr(
+                target_ev=enterprise_value,
+                base_fcf=normalized.clean_fcf,
+                wacc=wacc,
+                fade_years=fade_years,
+                terminal_growth=terminal_growth,
+            )
+            if dcf_note:
+                notes.append(dcf_note)
         if implied_5y_fcf_cagr is None and "implied_5y_fcf_cagr" not in blocked_metrics:
             blocked_metrics.append("implied_5y_fcf_cagr")
 

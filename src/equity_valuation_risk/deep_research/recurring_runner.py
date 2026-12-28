@@ -8,8 +8,7 @@ Markdown change report ready for scheduled delivery.
 """
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import shanghai_today, shanghai_today_iso
-from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text, period_sort_key, safe_float, strip_exchange_suffix
+from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text, parse_iso_date, period_sort_key, safe_float, shanghai_today, shanghai_today_iso, strip_exchange_suffix
 
 import argparse
 import concurrent.futures
@@ -300,10 +299,7 @@ def fetch_cn_latest_interims_batch(
     if not cn_ledgers:
         return {}
     if min_report_date is None:
-        try:
-            ref_dt = dt.date.fromisoformat(str(as_of)[:10]) if as_of else shanghai_today()
-        except ValueError:
-            ref_dt = shanghai_today()
+        ref_dt = parse_iso_date(as_of) or shanghai_today()
         min_report_date = (ref_dt - dt.timedelta(days=540)).isoformat()
 
     code_to_symbol: dict[str, str] = {}
@@ -414,7 +410,7 @@ def fetch_cn_live_prices_batch(
             from equity_valuation_risk.providers.tushare_provider import TushareProvider
 
             tp = TushareProvider(token=tok, timeout=10.0, retries=1)
-            end_d = dt.date.fromisoformat(str(as_of)[:10]) if as_of else shanghai_today()
+            end_d = parse_iso_date(as_of) or shanghai_today()
             start_s = (end_d - dt.timedelta(days=12)).strftime("%Y%m%d")
             end_s = end_d.strftime("%Y%m%d")
             cal_rows = tp.query_table(
@@ -953,7 +949,10 @@ def run_recurring_snapshot(
                 target_price_stale_reason = f"存在新财报 ({latest_pub_date} > 目标价基准 {val_as_of})"
             else:
                 try:
-                    age_days = (dt.date.fromisoformat(eff_as_of[:10]) - dt.date.fromisoformat(val_as_of)).days
+                    _eff_d, _val_d = parse_iso_date(eff_as_of), parse_iso_date(val_as_of)
+                    if _eff_d is None or _val_d is None:
+                        raise ValueError('invalid date')
+                    age_days = (_eff_d - _val_d).days
                     if age_days > 120:
                         target_price_stale = True
                         target_price_stale_reason = f"目标价超过 120 天未复核 ({age_days} 天)"

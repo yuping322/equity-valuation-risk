@@ -821,10 +821,13 @@ def assemble_forensics_input(
             imp_ltm = _compute_ltm(fs_rows, "credit_impairment_loss")
             op_ltm = _compute_ltm(fs_rows, "operate_profit")
             if imp_ltm is not None and op_ltm is not None:
-                if imp_ltm <= 0:
+                # PRC GAAP (post-2019) reports credit impairment losses as negative numbers,
+                # whereas EastMoney F10 bank tables report them as positive magnitudes.
+                imp_mag = abs(imp_ltm)
+                if imp_mag == 0.0:
                     signals["bank_impairment_to_ppop_pct"] = 0.0
-                elif op_ltm + imp_ltm > 0:
-                    signals["bank_impairment_to_ppop_pct"] = round(imp_ltm / (op_ltm + imp_ltm) * 100.0, 2)
+                elif op_ltm + imp_mag > 0:
+                    signals["bank_impairment_to_ppop_pct"] = round(imp_mag / (op_ltm + imp_mag) * 100.0, 2)
                 else:
                     signals["bank_impairment_to_ppop_pct"] = 100.0
             ib_liab = latest.get("interbank_liab")

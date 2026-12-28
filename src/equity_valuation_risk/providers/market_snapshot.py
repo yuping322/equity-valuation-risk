@@ -24,7 +24,7 @@ Data-integrity invariants:
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import shanghai_today_iso
+from equity_valuation_risk.common.numerics import parse_iso_date, require_iso_date, shanghai_today_iso
 import datetime as dt
 import json
 import math
@@ -221,7 +221,7 @@ def _load_or_update_daily_52w_qfq(
         return {}, 0
 
     cutoff_ymd = as_of_iso[:10].replace("-", "")
-    one_year_ago = (dt.date.fromisoformat(as_of_iso[:10]) - dt.timedelta(days=365)).strftime("%Y%m%d")
+    one_year_ago = (require_iso_date(as_of_iso[:10], field_name="as_of") - dt.timedelta(days=365)).strftime("%Y%m%d")
     days_1y = [td for td in open_days if one_year_ago <= td <= cutoff_ymd]
     if not days_1y:
         return {}, 0
@@ -372,7 +372,7 @@ def _annualization_factor(end_date_ymd: str) -> float:
 
 def _recent_report_periods(as_of_iso: str, count: int = 8) -> list[str]:
     """Return candidate YYYYMMDD report period ends descending up to as_of_iso."""
-    d = dt.date.fromisoformat(as_of_iso[:10])
+    d = require_iso_date(as_of_iso[:10], field_name="as_of")
     out: list[str] = []
     y = d.year
     for year in range(y, y - 4, -1):
@@ -543,9 +543,21 @@ def _evaluate_stock_evr_gate(
                     if (capex_v := _finite_float((cf_r or {}).get("c_pay_acq_const_fiolta"))) is not None
                     else None
                 ),
-                "credit_impairment_loss": _finite_float((inc_r or {}).get("credit_impair_loss")),
-                "interest_expense": _finite_float((inc_r or {}).get("int_exp")),
-                "interest_income": _finite_float((inc_r or {}).get("int_inc")),
+                "credit_impairment_loss": (
+                    abs(imp_v)
+                    if (imp_v := _finite_float((inc_r or {}).get("credit_impa_loss"))) is not None
+                    else None
+                ),
+                "interest_expense": (
+                    abs(ie_v)
+                    if (ie_v := _finite_float((inc_r or {}).get("int_exp"))) is not None
+                    else None
+                ),
+                "interest_income": (
+                    abs(ii_v)
+                    if (ii_v := _finite_float((inc_r or {}).get("int_inc"))) is not None
+                    else None
+                ),
                 "cash": _finite_float((bs_r or {}).get("money_cap")),
                 "short_loan": _finite_float((bs_r or {}).get("st_borr")),
                 "noncurrent_liab_1year": _finite_float((bs_r or {}).get("non_cur_liab_due_1y")),
@@ -716,7 +728,7 @@ def _load_or_update_val_history(
         by_ym[td[:6]] = td
     sample_dates = sorted(by_ym.values())[-60:]
     sample_set = set(sample_dates)
-    cutoff_dt = dt.date.fromisoformat(f"{cutoff_ymd[:4]}-{cutoff_ymd[4:6]}-{cutoff_ymd[6:8]}")
+    cutoff_dt = require_iso_date(cutoff_ymd, field_name="cutoff_ymd")
     one_year_ago = (cutoff_dt - dt.timedelta(days=365)).strftime("%Y%m%d")
 
     existing_dates: set[str] = set()
@@ -842,7 +854,7 @@ def _load_or_update_daily_adj_52w(
     Caches raw per-day ``[high, low, close, adj_factor]`` tuples keyed by trade_date so
     subsequent weekly runs fetch only newly elapsed sessions. Returns ``(by_stock, n_days)``.
     """
-    one_year_ago = (dt.date.fromisoformat(as_of_iso[:10]) - dt.timedelta(days=365)).strftime("%Y%m%d")
+    one_year_ago = (require_iso_date(as_of_iso[:10], field_name="as_of") - dt.timedelta(days=365)).strftime("%Y%m%d")
     target_days = [td for td in open_days if one_year_ago <= td <= latest_td]
     if not target_days:
         return {}, 0
@@ -1203,7 +1215,7 @@ def build_ashare_market_snapshot(
         }
 
     # 1. Resolve latest open trade date <= as_of (and 5Y open days for valuation percentiles)
-    end_d = dt.date.fromisoformat(eff_as_of)
+    end_d = require_iso_date(eff_as_of, field_name="as_of")
     start_5y = (end_d - dt.timedelta(days=366 * 5)).strftime("%Y%m%d")
     open_days: list[str] = []
     try:
@@ -1250,7 +1262,8 @@ def build_ashare_market_snapshot(
         ttl_seconds=14400,
     )
     if not db_rows and as_of is None and latest_td == cutoff_ymd and len(open_days) >= 2:
-        previous = dt.date.fromisoformat(open_days[-2]).isoformat()
+        prev_dt = parse_iso_date(open_days[-2])
+        previous = prev_dt.isoformat() if prev_dt is not None else eff_as_of
         cands, meta = build_ashare_market_snapshot(
             previous,
             tushare_provider=tp,
@@ -1368,7 +1381,7 @@ def build_ashare_market_snapshot(
                 tp,
                 "income_vip",
                 p,
-                "ts_code,ann_date,f_ann_date,end_date,update_flag,total_revenue,revenue,n_income_attr_p,rd_exp,int_exp,int_inc,credit_impair_loss",
+                "ts_code,ann_date,f_ann_date,end_date,update_flag,total_revenue,revenue,n_income_attr_p,rd_exp,int_exp,int_inc,credit_impa_loss",
                 warnings,
             )
         )

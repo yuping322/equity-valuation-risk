@@ -1551,11 +1551,11 @@ class EastMoneyGlobalAdapter:
                             {
                                 "report_date": top_dt,
                                 "date_type_code": str(best.get("DATE_TYPE_CODE") or ""),
-                                "revenue": _to_float(best.get("OPERATE_INCOME") or best.get("TOTAL_OPERATE_INCOME")),
-                                "net_income": _to_float(best.get("PARENT_HOLDER_NETPROFIT") or best.get("NET_PROFIT")),
+                                "revenue": _to_float(best.get("OPERATE_INCOME") if best.get("OPERATE_INCOME") is not None else best.get("TOTAL_OPERATE_INCOME")),
+                                "net_income": _to_float(best.get("PARENT_HOLDER_NETPROFIT") if best.get("PARENT_HOLDER_NETPROFIT") is not None else best.get("NET_PROFIT")),
                                 "operating_cash_flow": _to_float(best.get("NETCASH_OPERATE")),
-                                "book_value": _to_float(best.get("TOTAL_PARENT_EQUITY") or best.get("HOLDER_EQUITY")),
-                                "cash": _to_float(best.get("END_CASH") or best.get("CASH_EQUIVALENT")),
+                                "book_value": _to_float(best.get("TOTAL_PARENT_EQUITY") if best.get("TOTAL_PARENT_EQUITY") is not None else best.get("HOLDER_EQUITY")),
+                                "cash": _to_float(best.get("END_CASH") if best.get("END_CASH") is not None else best.get("CASH_EQUIVALENT")),
                             },
                             fx_mult,
                         )

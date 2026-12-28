@@ -465,3 +465,373 @@ def test_weekly_screener_latest_snapshot_monotonic_guard(tmp_path: Path) -> None
     run_weekly_screen(cands, out_dir=out_dir, snapshot_dir=out_dir, as_of="2025-12-22")
     assert (out_dir / "snapshot_2025-12-22.json").exists()
     assert json.loads(latest_path.read_text(encoding="utf-8"))["as_of"] == "2026-12-22"
+
+
+# ---------------------------------------------------------------------------
+# 7. Round-16 deep audit framework guards (strict JSON, fail-closed NaN gate,
+#    PRC GAAP bank impairment sign, provider PIT & sign canonicalization)
+# ---------------------------------------------------------------------------
+
+
+def test_ast_zero_unprotected_json_dumps() -> None:
+    """Every json.dumps call in src/ (outside common/numerics.py) must use strict_json_dumps or allow_nan=False."""
+    violations: list[str] = []
+    for path in sorted(SRC_ROOT.rglob("*.py")):
+        rel = str(path.relative_to(SRC_ROOT))
+        if rel == "common/numerics.py":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "dumps"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "json"
+            ):
+                kw_map = {kw.arg: kw.value for kw in node.keywords}
+                allow_nan = kw_map.get("allow_nan")
+                if not (isinstance(allow_nan, ast.Constant) and allow_nan.value is False):
+                    violations.append(f"{rel}:{node.lineno}")
+    assert violations == [], f"Unprotected json.dumps calls found: {violations}"
+
+
+def test_ast_no_tushare_credit_impair_loss_typo() -> None:
+    """Tushare income_vip uses 'credit_impa_loss'; the typo 'credit_impair_loss' must never reappear."""
+    providers_dir = SRC_ROOT / "providers"
+    hits: list[str] = []
+    for path in sorted(providers_dir.rglob("*.py")):
+        rel = str(path.relative_to(SRC_ROOT))
+        for idx, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if "credit_impair_loss" in line:
+                hits.append(f"{rel}:{idx}")
+    assert hits == [], f"Tushare field typo 'credit_impair_loss' found: {hits}"
+
+
+def test_evaluate_gate_fails_closed_on_non_finite_core_fields() -> None:
+    """Both construction-time and post-construction NaN/Inf in core fields must downgrade PASS to WATCH."""
+    from equity_valuation_risk.core.gate.engine import evaluate_gate
+    from equity_valuation_risk.core.ledger import (
+        AccountingArchetype,
+        CanonicalFinancialLedger,
+        FinancialPeriod,
+    )
+    from equity_valuation_risk.core.verdict import GateAction
+
+    # Case 1: NaN/Inf passed at construction time (audited by FinancialPeriod.__post_init__)
+    p_bad = FinancialPeriod(
+        report_period="2025-12-31",
+        published_date="2026-04-01",
+        known_at="2026-04-01",
+        period_type="FY",
+        revenue=float("nan"),
+        operating_profit=float("inf"),
+        net_profit_parent=float("-inf"),
+        ocf=float("nan"),
+        total_assets=float("nan"),
+        parent_equity=float("nan"),
+    )
+    ledger1 = CanonicalFinancialLedger(
+        instrument_id="CN_A:000001.SZ",
+        symbol="000001.SZ",
+        name="NaNConstruct",
+        market="CN_A",
+        as_of="2026-12-25",
+        archetype=AccountingArchetype.INDUSTRIAL,
+        periods=[p_bad],
+    )
+    q1, a1 = evaluate_gate(ledger1, decision_at="2026-12-25")
+    assert q1.action == GateAction.WATCH
+    assert a1.action == GateAction.WATCH
+    assert q1.max_weight_cap <= 0.05
+    assert q1.fragility_score >= 20.0
+    assert "DATA_NON_FINITE_CORE_FIELDS" in q1.triggered_rules
+
+    # Case 2: Post-construction NaN mutation
+    p_mut = FinancialPeriod(
+        report_period="2025-12-31",
+        published_date="2026-04-01",
+        known_at="2026-04-01",
+        period_type="FY",
+        revenue=100.0,
+        operating_profit=20.0,
+        net_profit_parent=15.0,
+        ocf=18.0,
+        total_assets=200.0,
+        total_liabilities=80.0,
+        parent_equity=120.0,
+    )
+    p_mut.revenue = float("nan")
+    ledger2 = CanonicalFinancialLedger(
+        instrument_id="CN_A:000002.SZ",
+        symbol="000002.SZ",
+        name="NaNMutate",
+        market="CN_A",
+        as_of="2026-12-25",
+        archetype=AccountingArchetype.INDUSTRIAL,
+        periods=[p_mut],
+    )
+    q2, _ = evaluate_gate(ledger2, decision_at="2026-12-25")
+    assert q2.action == GateAction.WATCH
+    assert "DATA_NON_FINITE_CORE_FIELDS" in q2.triggered_rules
+
+
+def test_bank_forensics_negative_prc_gaap_credit_impairment_loss() -> None:
+    """PRC GAAP post-2019 reports bank credit impairment losses as negative numbers; ratio must use magnitude."""
+    from equity_valuation_risk.forensics.adapters.financial_fetcher import assemble_forensics_input
+
+    bundle = {
+        "secucode": "600036.SH",
+        "name": "招商银行",
+        "industry_name": "银行",
+        "fs_type": "bank",
+        "fs_rows": [
+            {
+                "date": "2025-12-31",
+                "revenue": 1000.0,
+                "operate_profit": 200.0,
+                "net_profit_parent": 150.0,
+                "credit_impairment_loss": -300.0,
+                "total_assets": 10000.0,
+                "parent_equity": 1000.0,
+            }
+        ],
+    }
+    inp = assemble_forensics_input(bundle)
+    assert inp["signals"]["bank_impairment_to_ppop_pct"] == pytest.approx(60.0, abs=0.05)
+
+
+def test_core_quality_finite_rejects_bool_and_invalid_strings() -> None:
+    """core.quality._finite must reject bool, None, NaN, Inf, and non-numeric strings without raising."""
+    from equity_valuation_risk.core.quality import _finite
+
+    assert _finite(True) == 0.0
+    assert _finite(False, default=-1.0) == -1.0
+    assert _finite(None) == 0.0
+    assert _finite("NaN") == 0.0
+    assert _finite("not-a-number") == 0.0
+    assert _finite(float("nan")) == 0.0
+    assert _finite(float("inf")) == 0.0
+    assert _finite(float("-inf")) == 0.0
+    assert _finite(3.5) == 3.5
+
+
+def test_ttl_cache_make_key_sanitizes_non_finite_params() -> None:
+    """TTLCache.make_key must serialize NaN/Inf deterministically via strict_json_dumps."""
+    from equity_valuation_risk.providers.cache import TTLCache
+
+    k1 = TTLCache.make_key("ns", {"x": float("nan"), "y": float("inf")})
+    k2 = TTLCache.make_key("ns", {"x": None, "y": None})
+    assert isinstance(k1, str) and len(k1) == 64
+    assert k1 == k2
+
+
+def test_qdata_provider_strict_pit_and_alt_symbol_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """QDataProvider must try alt_symbol on exception, filter PIT rows before merge, and normalize signs."""
+    import sys
+    import types
+
+    from equity_valuation_risk.providers.qdata_provider import QDataProvider
+
+    class _FakeDF:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self._rows = rows
+            self.empty = len(rows) == 0
+
+        def to_dict(self, orient: str = "records") -> list[dict[str, Any]]:
+            return list(self._rows)
+
+    class _FakeDataQuery:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    fake_qdata = types.ModuleType("qdata")
+    fake_api = types.ModuleType("qdata.api")
+    fake_api.DataQuery = _FakeDataQuery  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "qdata", fake_qdata)
+    monkeypatch.setitem(sys.modules, "qdata.api", fake_api)
+
+    class _FakeClient:
+        resolved_snapshot_id = "snap-test"
+
+        def query(self, dq: Any) -> Any:
+            ds = dq.kwargs["dataset"]
+            sym = dq.kwargs["instruments"][0]
+            if sym == "600519.SH":
+                raise RuntimeError("primary symbol format error")
+            if ds == "financial_income":
+                rows = [
+                    {
+                        "report_date": "2024-12-31",
+                        "pub_date": "2025-04-01",
+                        "total_revenue": 100.0,
+                        "operating_profit": 40.0,
+                        "net_profit_parent": 30.0,
+                        "interest_expense": -5.0,
+                    },
+                    {
+                        # Future restatement published AFTER as_of -> MUST be dropped before merge
+                        "report_date": "2024-12-31",
+                        "pub_date": "2026-04-01",
+                        "total_revenue": 999.0,
+                        "operating_profit": 999.0,
+                        "net_profit_parent": 999.0,
+                        "interest_expense": -99.0,
+                    },
+                ]
+            elif ds == "financial_cashflow":
+                rows = [
+                    {
+                        "report_date": "2024-12-31",
+                        "pub_date": "2025-04-01",
+                        "operating_cf": 35.0,
+                        "capex": -8.0,
+                    }
+                ]
+            elif ds == "financial_balance":
+                rows = [
+                    {
+                        "report_date": "2024-12-31",
+                        "pub_date": "2025-04-01",
+                        "total_assets": 200.0,
+                        "total_liabilities": 50.0,
+                        "equity_parent": 150.0,
+                    }
+                ]
+            elif ds == "stock_daily":
+                rows = [
+                    {"date": "2025-06-30", "close": 1500.0},
+                    {"date": "2026-06-30", "close": 9999.0},
+                ]
+            elif ds == "stock_valuation":
+                rows = [
+                    {"date": "2025-06-30", "pe_ttm": 0.0, "pb": 5.0, "market_cap": 1000.0},
+                    {"date": "2026-06-30", "pe_ttm": 99.0, "pb": 99.0, "market_cap": 9999.0},
+                ]
+            else:
+                rows = []
+            return types.SimpleNamespace(data=_FakeDF(rows))
+
+    prov = QDataProvider(client=_FakeClient())
+    payload = prov.fetch_ledger("600519.SH", as_of="2025-07-01")
+    periods = payload["periods"]
+    assert len(periods) == 1
+    assert periods[0]["revenue"] == 100.0
+    assert periods[0]["capex"] == 8.0
+    assert periods[0]["interest_expense"] == 5.0
+    mkt = payload["market_data"]
+    assert mkt["price"] == 1500.0
+    assert mkt["pe_ttm"] == 0.0
+
+
+def test_ast_zero_numeric_or_fallback_traps() -> None:
+    """Numeric converters (float/_f0/_to_float/_sf/safe_float/finite_float) must never wrap `a or b` (swallows 0.0)."""
+    converters = {"float", "_f0", "_to_float", "_sf", "_safe_float", "safe_float", "finite_float"}
+    violations: list[str] = []
+    for path in sorted(SRC_ROOT.rglob("*.py")):
+        rel = str(path.relative_to(SRC_ROOT))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id in converters
+                and node.args
+                and isinstance(node.args[0], ast.BoolOp)
+                and isinstance(node.args[0].op, ast.Or)
+            ):
+                violations.append(f"{rel}:{node.lineno}")
+    assert violations == [], f"Numeric `or` fallback traps found (swallows 0.0): {violations}"
+
+
+def test_all_archetypes_distressed_negative_equity_never_crash() -> None:
+    """Every AccountingArchetype must survive distressed negative-equity / loss-making ledgers without UnboundLocalError."""
+    from equity_valuation_risk.core.expectations.engine import evaluate_expectations
+    from equity_valuation_risk.core.gate.engine import evaluate_gate
+    from equity_valuation_risk.core.ledger import (
+        AccountingArchetype,
+        CanonicalFinancialLedger,
+        FinancialPeriod,
+        MarketSnapshot,
+    )
+    from equity_valuation_risk.core.normalizer.engine import normalize_ledger
+
+    for arch in AccountingArchetype:
+        p = FinancialPeriod(
+            report_period="2025-12-31",
+            published_date="2026-04-01",
+            known_at="2026-04-01",
+            revenue=100.0,
+            operating_profit=-20.0,
+            net_profit_parent=-30.0,
+            ocf=-15.0,
+            capex=10.0,
+            total_assets=100.0,
+            total_liabilities=120.0,
+            parent_equity=-20.0,
+        )
+        led = CanonicalFinancialLedger(
+            instrument_id="CN_A:000001.SZ",
+            symbol="000001.SZ",
+            name="DistressedTest",
+            market="CN_A",
+            as_of="2026-12-25",
+            archetype=arch,
+            periods=[p],
+            market_data=MarketSnapshot(
+                as_of="2026-12-25",
+                price=10.0,
+                shares_outstanding=10.0,
+                market_cap=100.0,
+            ),
+        )
+        norm = normalize_ledger(led, decision_at="2026-12-25")
+        qg, ag = evaluate_gate(led, decision_at="2026-12-25")
+        exp = evaluate_expectations(led, norm, ag, decision_at="2026-12-25")
+        assert qg.action.value in {"PASS", "WATCH", "REDUCE", "VETO"}
+        assert exp.regime_label
+
+
+def test_ast_zero_raw_date_fromisoformat_in_data_pipelines() -> None:
+    """Data/pipeline modules must use common.numerics.parse_iso_date / require_iso_date instead of raw date.fromisoformat."""
+    violations: list[str] = []
+    for sub in ("providers", "research", "earnings", "deep_research"):
+        for path in sorted((SRC_ROOT / sub).rglob("*.py")):
+            rel = str(path.relative_to(SRC_ROOT))
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "fromisoformat"
+                ):
+                    target = node.func.value
+                    is_date = (
+                        (isinstance(target, ast.Name) and target.id == "date")
+                        or (isinstance(target, ast.Attribute) and target.attr == "date")
+                    )
+                    if is_date:
+                        violations.append(f"{rel}:{node.lineno}")
+    assert violations == [], f"Raw date.fromisoformat calls in data pipelines: {violations}"
+
+
+def test_parse_iso_date_and_require_iso_date_invariants() -> None:
+    """parse_iso_date / require_iso_date handle ISO, YYYYMMDD, datetimes, and fail closed on dirty dates."""
+    from datetime import date, datetime
+
+    from equity_valuation_risk.common.numerics import parse_iso_date, require_iso_date
+
+    assert parse_iso_date("2026-12-25") == date(2026, 12, 25)
+    assert parse_iso_date("20261225") == date(2026, 12, 25)
+    assert parse_iso_date("2026-12-25T09:30:00+08:00") == date(2026, 12, 25)
+    assert parse_iso_date(datetime(2026, 12, 25, 10, 0)) == date(2026, 12, 25)
+    assert parse_iso_date("2025-02-29") is None
+    assert parse_iso_date("20251301") is None
+    assert parse_iso_date("N/A") is None
+    assert parse_iso_date(None) is None
+    assert parse_iso_date(True) is None
+    assert parse_iso_date("bad", default=date(2020, 1, 1)) == date(2020, 1, 1)
+
+    assert require_iso_date("20261225", field_name="as_of") == date(2026, 12, 25)
+    with pytest.raises(ValueError, match="Invalid as_of"):
+        require_iso_date("2025-02-29", field_name="as_of")

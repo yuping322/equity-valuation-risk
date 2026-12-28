@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import infer_period_slot
+from equity_valuation_risk.common.numerics import infer_period_slot, require_iso_date
 
 import math
 from datetime import date, timedelta
@@ -154,8 +154,8 @@ class QDataProvider:
             try:
                 res = client.query(DataQuery(**kwargs))
             except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                warnings.append(f"qdata:{dataset} query failed: {exc}")
-                return []
+                warnings.append(f"qdata:{dataset} query failed for {cand}: {exc}")
+                continue
 
             df = getattr(res, "data", None)
             if df is not None and not getattr(df, "empty", True):
@@ -227,12 +227,12 @@ class QDataProvider:
             "net_profit_parent": _f0(_g("net_profit_parent", "net_profit")),
             "deducted_net_profit": _f0(_g("net_profit_cut", "adjusted_net_profit")),
             "ocf": _f0(_g("operating_cf")),
-            "capex": _f0(_g("capex")),
+            "capex": abs(_f0(_g("capex"))),
             "da": _f0(_g("depreciation_amortization")),
             "monetary_funds": _f0(monetary_funds),
             "cash_and_equivalents_end": _f0(cce_end),
             "interest_income": abs(_f0(interest_inc)),
-            "interest_expense": _f0(_g("interest_expense")),
+            "interest_expense": abs(_f0(_g("interest_expense"))),
             "short_term_debt": _f0(_g("short_term_loan")),
             "noncurrent_liab_1y": _f0(_g("noncurrent_liab_1y")),
             "long_term_debt": _f0(_g("long_term_debt")),
@@ -281,7 +281,7 @@ class QDataProvider:
         client = self._get_client()
         code, secucode, _ = normalize_cn_symbol(symbol)
         as_of_date = str(as_of).strip()[:10]
-        as_of_dt = date.fromisoformat(as_of_date)
+        as_of_dt = require_iso_date(as_of_date, field_name='as_of')
         start_dt = date(as_of_dt.year - max(1, lookback_years) - 1, 1, 1)
         warnings: list[str] = []
 
@@ -308,6 +308,8 @@ class QDataProvider:
                 if len(rd) != 10:
                     continue
                 row_pub = _date_str(row.get("pub_date"))
+                if not self._keep_pit(row_pub, rd, as_of_date):
+                    continue
                 merged = by_dt.setdefault(rd, {"report_date": rd})
                 pubs = key_pub.setdefault(rd, {})
                 for k, v in row.items():
@@ -348,6 +350,12 @@ class QDataProvider:
             start_dt=mkt_start, end_dt=as_of_dt, pit=True, warnings=warnings,
         )
 
+        daily_rows = [
+            r for r in daily_rows if _date_str(r.get("date")) and _date_str(r.get("date")) <= as_of_date
+        ]
+        val_rows = [
+            r for r in val_rows if _date_str(r.get("date")) and _date_str(r.get("date")) <= as_of_date
+        ]
         daily_rows.sort(key=lambda r: _date_str(r.get("date")))
         val_rows.sort(key=lambda r: _date_str(r.get("date")))
         latest_daily = daily_rows[-1] if daily_rows else {}
@@ -368,7 +376,11 @@ class QDataProvider:
             "shares_outstanding": shares,
             "market_cap": market_cap,
             "float_market_cap": float_market_cap,
-            "pe_ttm": _sf(latest_val.get("pe_ttm")) or _sf(latest_val.get("pe_ratio")),
+            "pe_ttm": (
+                pe_v
+                if (pe_v := _sf(latest_val.get("pe_ttm"))) is not None
+                else _sf(latest_val.get("pe_ratio"))
+            ),
             "pb": _sf(latest_val.get("pb_ratio")),
         }
 
@@ -481,7 +493,11 @@ class CompositeProvider:
                     primary_ledger["governance"] = fb["governance"]
                 if primary_ledger.get("name") == primary_ledger.get("code") and fb.get("name"):
                     primary_ledger["name"] = fb["name"]
-                if fb.get("archetype") and primary_ledger.get("archetype") == "INDUSTRIAL":
+                if fb.get("archetype") and str(primary_ledger.get("archetype") or "").upper() in (
+                    "",
+                    "INDUSTRIAL",
+                    "ACCOUNTINGARCHETYPE.INDUSTRIAL",
+                ):
                     primary_ledger["archetype"] = fb["archetype"]
                 sources = list(primary_ledger.get("data_sources") or [])
                 for s in fb.get("data_sources") or []:

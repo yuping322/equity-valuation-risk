@@ -81,8 +81,10 @@ def render_analytics_markdown(
             f"## Historical Valuation Anchor ({hist.get('window_years', 5)}Y Percentile)",
             f"- Average Percentile: P{hist.get('avg_percentile')}" if hist.get("avg_percentile") is not None else "- Average Percentile: N/A",
             f"- Regime: {hist.get('regime', 'N/A')}",
-            f"- Composite Historical Price Band (P25 / P50 / P75): "
-            f"{_fmt_num(comp_range.get('low_p25'))} / {_fmt_num(comp_range.get('mid_p50'))} / {_fmt_num(comp_range.get('high_p75'))}",
+            (
+                f"- Composite Historical Price Band (P25 / P50 / P75): "
+                f"{_fmt_num(comp_range.get('low_p25'))} / {_fmt_num(comp_range.get('mid_p50'))} / {_fmt_num(comp_range.get('high_p75'))}"
+            ),
         ])
         if hist.get("cross_check_warning"):
             lines.append(f"- ⚠️ Cross-Check Warning: {hist['cross_check_warning']}")

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import infer_period_slot
+from equity_valuation_risk.common.numerics import infer_period_slot, parse_iso_date, require_iso_date
 
 import math
 import re
 from collections.abc import Callable
-from datetime import date, timedelta
+from datetime import timedelta
 from typing import Any
 
 from equity_valuation_risk.common.lixinger_client import (
@@ -110,7 +110,7 @@ def next_trading_day_open(published_date: str) -> str:
     date_part = str(published_date or "").strip()[:10]
     if len(date_part) < 10:
         raise ValueError(f"Invalid published_date for PIT alignment: {published_date!r}")
-    dt = date.fromisoformat(date_part) + timedelta(days=1)
+    dt = require_iso_date(date_part, field_name='published_date') + timedelta(days=1)
     while dt.weekday() >= 5:  # Skip Saturday (5) and Sunday (6)
         dt += timedelta(days=1)
     return f"{dt.isoformat()}T09:30:00+08:00"
@@ -169,9 +169,7 @@ def pit_filter_records(
             if is_pit_available(avail, cutoff):
                 filtered.append(rec)
         else:
-            try:
-                date.fromisoformat(pit_str)
-            except ValueError:
+            if parse_iso_date(pit_str) is None:
                 continue  # Fail-closed on malformed PIT date
             if pit_str <= cutoff_date:
                 filtered.append(rec)
@@ -410,12 +408,12 @@ class LixingerProvider:
             "net_profit_parent": _f0(tracked_values["net_profit_parent"]),
             "deducted_net_profit": _f0(deducted_np),
             "ocf": _f0(tracked_values["ocf"]),
-            "capex": _f0(_extract_lixinger_metric(row, "cfs", "cpfa_ia_and_ol_ta", "t")),
+            "capex": abs(_f0(_extract_lixinger_metric(row, "cfs", "cpfa_ia_and_ol_ta", "t"))),
             "da": _f0(_extract_lixinger_metric(row, "cfs", "da", "t")),
             "monetary_funds": _f0(monetary_funds),
             "cash_and_equivalents_end": _f0(cash_and_equivalents_end),
-            "interest_income": _f0(interest_income),
-            "interest_expense": _f0(interest_expense),
+            "interest_income": abs(_f0(interest_income)),
+            "interest_expense": abs(_f0(interest_expense)),
             "short_term_debt": _f0(_extract_lixinger_metric(row, "bs", "st_b", "t")),
             "noncurrent_liab_1y": _f0(_extract_lixinger_metric(row, "bs", "ncl_w1y", "t")),
             "long_term_debt": _f0(_extract_lixinger_metric(row, "bs", "lt_b", "t")),
@@ -465,7 +463,7 @@ class LixingerProvider:
         code, secucode, _ = normalize_cn_symbol(symbol)
         as_of_full = str(as_of).strip()
         as_of_date = as_of_full[:10]
-        end_dt = date.fromisoformat(as_of_date)
+        end_dt = require_iso_date(as_of_date, field_name='as_of')
         start_fs = (end_dt - timedelta(days=365 * max(lookback_years, 1) + 120)).strftime("%Y-%m-%d")
         start_1y = (end_dt - timedelta(days=365)).strftime("%Y-%m-%d")
         start_180d = (end_dt - timedelta(days=180)).strftime("%Y-%m-%d")

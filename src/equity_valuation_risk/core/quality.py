@@ -38,8 +38,14 @@ _NEAR_ZERO_DENOM_RATIO = 0.02  # |delta_IC| < 2% of start IC -> near-zero denomi
 _MA_GOODWILL_JUMP_RATIO = 0.10  # delta_goodwill >= 10% of equity or prior IC -> M&A flagged
 
 
-def _finite(val: float, default: float = 0.0) -> float:
-    return float(val) if math.isfinite(val) else default
+def _finite(val: Any, default: float = 0.0) -> float:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return default
+    return f if math.isfinite(f) else default
 
 
 def _safe_ratio(num: float, den: float) -> float | None:

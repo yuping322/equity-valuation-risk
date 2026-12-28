@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import parse_iso_date
+
 import csv
 import json
 from datetime import date, datetime
@@ -47,10 +49,10 @@ def parse_snapshot_record(row: dict[str, Any]) -> EarningsEventSnapshot:
     if isinstance(raw_t0, date) and not isinstance(raw_t0, datetime):
         t0_d = raw_t0
     elif raw_t0:
-        try:
-            t0_d = date.fromisoformat(str(raw_t0).strip()[:10])
-        except ValueError as exc:
-            raise ValueError(f"{stock_code} t0_trade_date 格式非法: {raw_t0!r}") from exc
+        parsed_t0 = parse_iso_date(raw_t0)
+        if parsed_t0 is None:
+            raise ValueError(f"{stock_code} t0_trade_date 格式非法: {raw_t0!r}")
+        t0_d = parsed_t0
     else:
         t0_d = notice_dt.date()
 

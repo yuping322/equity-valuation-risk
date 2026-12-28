@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
 from typing import Any, Dict, List, Optional, Tuple
-from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text, safe_int, sanitize_json_value
+from equity_valuation_risk.common.numerics import atomic_write_json, atomic_write_text, first_finite, safe_int, sanitize_json_value
 
 _CN_ST_NAME_RE = re.compile(r"(?:^|\s)(?:\*ST|S\*ST|SST|ST(?![A-Z]))", re.IGNORECASE)
 
@@ -1707,11 +1707,12 @@ def _apply_final_qc_guards(
     """Enforce hard QC FAIL gates and synchronize market_outputs.valuation_aligned with qc_status."""
     _core_rev = safe_float(model_financials.get("revenue"))
     _core_ni = safe_float(model_financials.get("net_income"))
-    _core_eq = safe_float(
-        model_balance_sheet.get("total_equity")
-        or model_balance_sheet.get("shareholders_equity")
-        or model_balance_sheet.get("book_value")
-    )
+    _core_eq = first_finite(
+        model_balance_sheet.get("total_equity"),
+        model_balance_sheet.get("shareholders_equity"),
+        model_balance_sheet.get("book_value"),
+        default=0.0,
+    ) or 0.0
     _rev_defaulted = any("defaulting revenue to 1." in str(w) for w in (issues.warnings or []))
     if (
         str(basis or "").strip().upper() == "MISSING"
@@ -2127,9 +2128,10 @@ def run_valuation(
             cons_dcf = calc_dcf(model_financials, model_balance_sheet, cons_assump, Issues())
             cons_dcf_eq = cons_dcf.get("equity_value")
             if cons_dcf_eq is not None and float(cons_dcf_eq) > 0.0:
+                _eff_comps_for_cons = (comps_output.get("summary") or {}).get("effective_equity_median", comps_equity)
                 cons_weighted_eq = compute_weighted_value(
                     model_weights,
-                    {"dcf": float(cons_dcf_eq), "comps": effective_comps_equity, "industry": industry_equity},
+                    {"dcf": float(cons_dcf_eq), "comps": _eff_comps_for_cons, "industry": industry_equity},
                 )
                 if cons_weighted_eq is not None and cons_weighted_eq > 0.0:
                     cons_mkt = compute_market_outputs(meta, model_shares, market, cons_weighted_eq, Issues())

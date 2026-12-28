@@ -7,7 +7,7 @@ actionable catalyst within an 18-month window to mitigate value-trap risk.
 
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import shanghai_today_iso
+from equity_valuation_risk.common.numerics import parse_iso_date, shanghai_today_iso
 import math
 from datetime import date
 from pathlib import Path
@@ -27,10 +27,7 @@ def _parse_iso_date(raw: Any) -> date | None:
     text = raw.strip()
     if len(text) < 10:
         return None
-    try:
-        return date.fromisoformat(text[:10])
-    except ValueError:
-        return None
+    return parse_iso_date(text)
 
 
 def _is_non_empty_section(section: Any) -> bool:

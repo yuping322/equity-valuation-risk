@@ -8,6 +8,8 @@ mixing. All optional attributes on ``ledger`` are accessed defensively via
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import finite_float
+
 import math
 import re
 import statistics
@@ -537,11 +539,12 @@ def evaluate_forward_cliff(
         max_years=MAX_CYCLE_YEARS,
     )
 
-    fy_obs = [
-        (int(obs["period_end"][:4]), float(obs["value"]))
-        for obs in rev_window.get("fy_observations", [])
-        if obs.get("value") is not None and obs.get("period_end")
-    ]
+    fy_obs: list[tuple[int, float]] = []
+    for obs in rev_window.get("fy_observations", []):
+        pe = str(obs.get("period_end") or "").strip()
+        val_f = finite_float(obs.get("value"))
+        if len(pe) >= 4 and pe[:4].isdigit() and val_f is not None:
+            fy_obs.append((int(pe[:4]), val_f))
     fy_obs.sort(key=lambda pair: pair[0])
 
     hist_3y_rev_cagr: float | None = None
