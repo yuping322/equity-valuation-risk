@@ -1,0 +1,133 @@
+{
+  "schema_version": "evr.earnings_watcher.v1",
+  "as_of": "2026-12-28",
+  "stage": "full",
+  "new_events_count": 4,
+  "skipped_duplicates": 1,
+  "official_summaries_count": 4,
+  "waiting_data_count": 0,
+  "warnings": [],
+  "new_events": [
+    {
+      "event_key": "ts:periodic:600354.SH:2026-09-30:2026-12-26",
+      "symbol": "600354.SH",
+      "name": "敦煌种业",
+      "report_period": "2026-09-30",
+      "event_type": "periodic_report",
+      "ann_date": "2026-12-26",
+      "tier": "TIER2_POOL",
+      "headline": "2026-09-30 正式财报已披露",
+      "metrics": {
+        "revenue_yoy_pct": 23.6842,
+        "dedt_profit": 112948096.88,
+        "dedt_yoy_pct": 270.0538,
+        "roe_pct": 15.3489,
+        "gross_margin_pct": 47.2746,
+        "ocfps": 0.3751,
+        "eps": 0.2214
+      },
+      "price_context": {},
+      "source": "tushare:fina_indicator"
+    },
+    {
+      "event_key": "ts:periodic:600354.SH:2026-06-30:2026-12-26",
+      "symbol": "600354.SH",
+      "name": "敦煌种业",
+      "report_period": "2026-06-30",
+      "event_type": "periodic_report",
+      "ann_date": "2026-12-26",
+      "tier": "TIER2_POOL",
+      "headline": "2026-06-30 正式财报已披露",
+      "metrics": {
+        "revenue_yoy_pct": 19.248,
+        "dedt_profit": 140000831.35,
+        "dedt_yoy_pct": 184.3225,
+        "roe_pct": 18.4395,
+        "gross_margin_pct": 47.7371,
+        "ocfps": 0.0372,
+        "eps": 0.2705
+      },
+      "price_context": {},
+      "source": "tushare:fina_indicator"
+    },
+    {
+      "event_key": "ts:periodic:600354.SH:2026-03-31:2026-12-26",
+      "symbol": "600354.SH",
+      "name": "敦煌种业",
+      "report_period": "2026-03-31",
+      "event_type": "periodic_report",
+      "ann_date": "2026-12-26",
+      "tier": "TIER2_POOL",
+      "headline": "2026-03-31 正式财报已披露",
+      "metrics": {
+        "revenue_yoy_pct": 3.2138,
+        "dedt_profit": 44308623.92,
+        "dedt_yoy_pct": -27.731,
+        "roe_pct": 6.2492,
+        "gross_margin_pct": 43.185,
+        "ocfps": 0.0584,
+        "eps": 0.0859
+      },
+      "price_context": {},
+      "source": "tushare:fina_indicator"
+    },
+    {
+      "event_key": "ts:periodic:600354.SH:2025-12-31:2026-12-26",
+      "symbol": "600354.SH",
+      "name": "敦煌种业",
+      "report_period": "2025-12-31",
+      "event_type": "periodic_report",
+      "ann_date": "2026-12-26",
+      "tier": "TIER2_POOL",
+      "headline": "2025-12-31 正式财报已披露",
+      "metrics": {
+        "revenue_yoy_pct": 1.0582,
+        "dedt_profit": 23163235.19,
+        "dedt_yoy_pct": -29.6582,
+        "roe_pct": 7.2145,
+        "gross_margin_pct": 35.9099,
+        "ocfps": 0.7995,
+        "eps": 0.0926
+      },
+      "price_context": {},
+      "source": "tushare:fina_indicator"
+    }
+  ],
+  "official_summaries": [
+    {
+      "symbol": "600354.SH",
+      "report_period": "2026-03-31",
+      "snapshot_id": "CN_600354.SH_2026-12-28_157d29c19d99",
+      "gate_action": "REDUCE",
+      "fqe_grade": "A",
+      "summary_path": "evr_state/earnings/reports/official/600354_2026-03-31_summary.md"
+    },
+    {
+      "symbol": "600354.SH",
+      "report_period": "2026-06-30",
+      "snapshot_id": "CN_600354.SH_2026-12-28_bd7d641daa52",
+      "gate_action": "REDUCE",
+      "fqe_grade": "A",
+      "summary_path": "evr_state/earnings/reports/official/600354_2026-06-30_summary.md"
+    },
+    {
+      "symbol": "600354.SH",
+      "report_period": "2026-09-30",
+      "snapshot_id": "CN_600354.SH_2026-12-28_cdf42279c0f0",
+      "gate_action": "REDUCE",
+      "fqe_grade": "A",
+      "summary_path": "evr_state/earnings/reports/official/600354_2026-09-30_summary.md"
+    },
+    {
+      "symbol": "600354.SH",
+      "report_period": "2025-12-31",
+      "snapshot_id": "CN_600354.SH_2026-12-28_3b6fdc745942",
+      "gate_action": "REDUCE",
+      "fqe_grade": "A",
+      "summary_path": "evr_state/earnings/reports/official/600354_2025-12-31_summary.md"
+    }
+  ],
+  "waiting_data": [],
+  "flash_markdown_path": "evr_state/earnings/reports/earnings_flash_2026-12-28.md",
+  "flash_json_path": "evr_state/earnings/reports/earnings_flash_2026-12-28.json"
+}
