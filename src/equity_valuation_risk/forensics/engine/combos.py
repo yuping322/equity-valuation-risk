@@ -72,11 +72,16 @@ def compute_combo_score(
     if not point_scores:
         return 0.0, triggers
 
+    from equity_valuation_risk.common.numerics import finite_float as _ff_c
+
+    clean_scores = {k: fv for k, v in point_scores.items() if (fv := _ff_c(v)) is not None}
+    if not clean_scores:
+        return 0.0, triggers
     if point_weights:
-        total_w = sum(point_weights.get(k, 1.0) for k in point_scores)
-        base = sum(v * point_weights.get(k, 1.0) for k, v in point_scores.items()) / max(1e-9, total_w)
+        total_w = sum(max(0.0, _ff_c(point_weights.get(k, 1.0)) or 0.0) for k in clean_scores)
+        base = sum(v * max(0.0, _ff_c(point_weights.get(k, 1.0)) or 0.0) for k, v in clean_scores.items()) / max(1e-9, total_w)
     else:
-        base = sum(point_scores.values()) / len(point_scores)
+        base = sum(clean_scores.values()) / len(clean_scores)
 
     combo = _clamp(base + bonus - max(0.0, hedge_offset))
     return round(combo, 2), triggers

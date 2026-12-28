@@ -260,8 +260,19 @@ def export_fpe_trading_restrictions(
 
         raw_cap = _safe_float(_first_present(gate_sources, ("max_weight_cap",)))
         explicit_blacklisted = _first_present(gate_sources, ("is_blacklisted",))
-        if explicit_blacklisted is not None:
-            is_blacklisted = bool(explicit_blacklisted)
+        parsed_bl: bool | None = None
+        if isinstance(explicit_blacklisted, bool):
+            parsed_bl = explicit_blacklisted
+        elif isinstance(explicit_blacklisted, (int, float)) and not isinstance(explicit_blacklisted, bool):
+            parsed_bl = bool(explicit_blacklisted)
+        elif isinstance(explicit_blacklisted, str):
+            _s = explicit_blacklisted.strip().lower()
+            if _s in {"true", "1", "yes", "y", "on"}:
+                parsed_bl = True
+            elif _s in {"false", "0", "no", "n", "off", ""}:
+                parsed_bl = False
+        if parsed_bl is not None:
+            is_blacklisted = parsed_bl
         else:
             is_blacklisted = (gate_action in _BLACKLIST_ACTIONS) or (
                 raw_cap is not None and raw_cap <= 0.0
@@ -324,7 +335,9 @@ def export_fpe_trading_restrictions(
                 "is_blacklisted": merged_blacklisted,
                 "regime_label": regime_label if existing["regime_label"] == "UNKNOWN" else existing["regime_label"],
                 "veto_reasons": merged_reasons,
-                "verdict_hash": verdict_hash or existing["verdict_hash"],
+                "verdict_hash": min(
+                    h for h in (verdict_hash, existing["verdict_hash"]) if h
+                ) if (verdict_hash or existing["verdict_hash"]) else "",
             }
 
     restriction_rows = sorted(
@@ -435,10 +448,23 @@ def write_fpe_restrictions_table(
         return _write_rows_csv(rows, out)
 
     if _has_parquet_engine():
+        import os
+        import tempfile
         import pandas as pd
 
+        out.parent.mkdir(parents=True, exist_ok=True)
         df = pd.DataFrame(rows, columns=_TABLE_COLUMNS)
-        df.to_parquet(out, index=False)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
+        os.close(fd)
+        try:
+            df.to_parquet(tmp_name, index=False)
+            os.replace(tmp_name, out)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         return out
 
     fallback_csv = out.with_suffix(".csv")

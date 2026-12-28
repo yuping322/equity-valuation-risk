@@ -46,7 +46,9 @@ class LixingerAdapter:
 
     def fetch_company_bundle(self, symbol: str, market: str = "CN", lookback_years: int = 5) -> Dict[str, Any]:
         """Fetch raw price, fundamental history, financial statements, industry peers, and 10Y Rf."""
-        code = symbol.split(".")[0].strip()
+        raw_sym = symbol.strip()
+        parts = raw_sym.rsplit(".", 1)
+        code = parts[0].strip() if (len(parts) == 2 and parts[1].upper() in {"SH", "SZ", "BJ", "HK", "SS", "US"}) else raw_sym
         mkt = market.upper()
         prefix = "hk" if mkt == "HK" else "cn"
         today = shanghai_today()
@@ -120,11 +122,12 @@ class LixingerAdapter:
                         if peer_codes:
                             peer_funds = self.post(
                                 f"cn/company/fundamental/{fs_type}",
-                                {"stockCodes": peer_codes, "date": latest_candle.get("date", today_s), "metricsList": ["pe_ttm", "pb", "ps_ttm", "mc"]},
+                                {"stockCodes": peer_codes, "date": latest_candle.get("date") or today_s, "metricsList": ["pe_ttm", "pb", "ps_ttm", "mc"]},
                             )
                             # Pick up to 8 closest by market cap
-                            target_mc = (fund_rows[-1].get("mc") if fund_rows else None) or 0
                             from equity_valuation_risk.common.numerics import finite_float as _ff_mc
+
+                            target_mc = _ff_mc(fund_rows[-1].get("mc") if fund_rows else None) or 0.0
 
                             peer_funds.sort(
                                 key=lambda r: (

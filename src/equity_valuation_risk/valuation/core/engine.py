@@ -124,8 +124,10 @@ def discount_cash_flows(cash_flows: List[float], rate: float, start_at_zero: boo
         return float("nan")
     npv = 0.0
     for idx, cf in enumerate(cash_flows):
+        if isinstance(cf, bool) or not isinstance(cf, (int, float)) or not math.isfinite(float(cf)):
+            return float("nan")
         t = idx if start_at_zero else idx + 1
-        npv += cf / ((1 + rate) ** t)
+        npv += float(cf) / ((1 + float(rate)) ** t)
     return npv
 
 
@@ -1009,7 +1011,7 @@ def calc_financials_model(inputs: Dict[str, Any], issues: Issues) -> Dict[str, A
     terminal_value = None
     pv_terminal = None
     if explicit_tg is not None and persistence_factor is None:
-        terminal_growth = min(safe_float(explicit_tg), 0.03, cost_of_equity - 0.03)
+        terminal_growth = max(0.0, min(safe_float(explicit_tg), 0.03, cost_of_equity - 0.03))
         if terminal_growth < cost_of_equity - 0.01:
             terminal_value = terminal_residual * (1 + terminal_growth) / (cost_of_equity - terminal_growth)
             pv_terminal = terminal_value / ((1 + cost_of_equity) ** projection_years)
@@ -1098,6 +1100,9 @@ def calc_scenarios(
             scenario_assumptions = base_assumptions
         scen_issues = Issues()
         scenario_result = calc_dcf(financials, balance_sheet, scenario_assumptions, scen_issues)
+        if scen_issues.errors:
+            scenario_result["scenario_errors"] = list(scen_issues.errors)
+            issues.add_warning(f"Scenario '{name}' produced {len(scen_issues.errors)} error(s): {scen_issues.errors[0]}")
         outputs[name] = scenario_result
     return outputs
 
@@ -1130,7 +1135,14 @@ def normalize_weights(
         else:
             weights = {"dcf": 0.6, "comps": 0.4}
 
-    filtered = {k: safe_float(v) for k, v in weights.items() if k in available}
+    filtered = {}
+    for k, v in weights.items():
+        if k in available:
+            wv = safe_float(v)
+            if wv < 0:
+                issues.add_warning(f"Negative model weight for '{k}' ({wv}) clamped to 0.0.")
+                wv = 0.0
+            filtered[k] = wv
     if not filtered:
         issues.add_warning("Provided weights do not match available models; defaulted to equal weights.")
         return {k: 1.0 / len(available) for k in available}
@@ -1726,7 +1738,7 @@ def _apply_final_qc_guards(
 
     # Stale financial statements gate: >2 fiscal years old -> FAIL; 2 fiscal years old -> WARNING
     _basis_str = str(basis or "").strip()
-    _yr_match = re.search(r"(?:FY|LTM\s*\()(\d{4})", _basis_str)
+    _yr_match = re.search(r"(?:FY|LTM\s*\(|YTD\s*\()(\d{4})", _basis_str)
     if _yr_match:
         _basis_yr = int(_yr_match.group(1))
         _ref_date_raw = (
@@ -1938,15 +1950,19 @@ def run_valuation(
     if historical_anchor.get("cross_check_warning"):
         issues.warnings.append(historical_anchor["cross_check_warning"])
 
-    hist_mid_px = (historical_anchor.get("composite_price_range") or {}).get("mid_p50")
-    hist_equity = (float(hist_mid_px) * diluted_shares) if (hist_mid_px is not None and float(hist_mid_px) > 0 and diluted_shares > 0) else None
-    comps_equity = (comps_output.get("summary") or {}).get("equity_median")
+    from equity_valuation_risk.common.numerics import finite_float as _ff_blend
 
-    # Fix 1 (v4): Equity limited liability — NEVER blend a negative DCF equity value with positive anchors
-    dcf_is_non_positive = dcf_equity_raw is not None and float(dcf_equity_raw) <= 0.0
-    pos_comps = comps_equity if (comps_equity is not None and float(comps_equity) > 0.0) else None
-    pos_industry = industry_equity if (industry_equity is not None and float(industry_equity) > 0.0) else None
-    pos_hist = hist_equity if (hist_equity is not None and float(hist_equity) > 0.0) else None
+    hist_mid_px = _ff_blend((historical_anchor.get("composite_price_range") or {}).get("mid_p50"))
+    hist_equity = (hist_mid_px * diluted_shares) if (hist_mid_px is not None and hist_mid_px > 0 and diluted_shares > 0) else None
+    comps_equity = _ff_blend((comps_output.get("summary") or {}).get("equity_median"))
+    _dcf_eq_fin = _ff_blend(dcf_equity_raw)
+    _ind_eq_fin = _ff_blend(industry_equity)
+
+    # Fix 1 (v4): Equity limited liability — NEVER blend a negative/non-finite DCF equity value with positive anchors
+    dcf_is_non_positive = (_dcf_eq_fin is not None and _dcf_eq_fin <= 0.0) or (dcf_equity_raw is not None and _dcf_eq_fin is None)
+    pos_comps = comps_equity if (comps_equity is not None and comps_equity > 0.0) else None
+    pos_industry = _ind_eq_fin if (_ind_eq_fin is not None and _ind_eq_fin > 0.0) else None
+    pos_hist = hist_equity if (hist_equity is not None and math.isfinite(hist_equity) and hist_equity > 0.0) else None
 
     if dcf_is_non_positive and (pos_industry is not None or pos_comps is not None or pos_hist is not None):
         issues.add_warning("DCF equity value non-positive; excluded from blended target.")

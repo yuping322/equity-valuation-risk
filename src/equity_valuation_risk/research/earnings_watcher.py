@@ -233,7 +233,10 @@ def _load_symbol_set(path: str | Path | None) -> set[str]:
     if not raw_text:
         return set()
     if raw_text.startswith(("{", "[")):
-        data = json.loads(raw_text)
+        try:
+            data = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return set()
         items: list[Any] = []
         if isinstance(data, list):
             items = data
@@ -397,7 +400,9 @@ def _fetch_tushare_disclosures(
             sym = _norm_symbol(str(r.get("ts_code") or ""))
             if not sym:
                 continue
-            ann_iso = _fmt_ymd_iso(r.get("ann_date")) or as_of
+            ann_iso = _fmt_ymd_iso(r.get("ann_date"))
+            if not ann_iso:
+                continue
             rp_iso = _fmt_ymd_iso(r.get("end_date"))
             np_min = _finite_float(r.get("net_profit_min"))
             np_max = _finite_float(r.get("net_profit_max"))
@@ -451,7 +456,9 @@ def _fetch_tushare_disclosures(
             sym = _norm_symbol(str(r.get("ts_code") or ""))
             if not sym:
                 continue
-            ann_iso = _fmt_ymd_iso(r.get("ann_date")) or as_of
+            ann_iso = _fmt_ymd_iso(r.get("ann_date"))
+            if not ann_iso:
+                continue
             if not (start_c <= ann_iso.replace("-", "") <= end_c):
                 continue
             rp_iso = _fmt_ymd_iso(r.get("end_date"))
@@ -493,20 +500,27 @@ def _fetch_tushare_disclosures(
             )
         except Exception as exc:  # noqa: BLE001
             warnings.append(f"fallback:fina_indicator_vip unavailable, switched to fina_indicator: {exc}")
+            fi_rows = []
+        if not fi_rows and focus_syms:
             _fb_start = (require_iso_date(as_of, field_name="as_of") - dt.timedelta(days=400)).strftime("%Y%m%d")
             for sym in focus_syms[:40]:
-                fi_rows.extend(
-                    tp.query_table(
-                        "fina_indicator",
-                        {"ts_code": sym, "start_date": _fb_start, "end_date": end_c},
-                        fields="ts_code,ann_date,end_date,eps,roe,grossprofit_margin,profit_dedt,tr_yoy,dt_netprofit_yoy,ocfps",
+                try:
+                    fi_rows.extend(
+                        tp.query_table(
+                            "fina_indicator",
+                            {"ts_code": sym, "start_date": _fb_start, "end_date": end_c},
+                            fields="ts_code,ann_date,end_date,eps,roe,grossprofit_margin,profit_dedt,tr_yoy,dt_netprofit_yoy,ocfps",
+                        )
                     )
-                )
+                except Exception as exc_sym:  # noqa: BLE001
+                    warnings.append(f"fina_indicator({sym}) failed: {exc_sym}")
         for r in fi_rows:
             sym = _norm_symbol(str(r.get("ts_code") or ""))
             if not sym:
                 continue
-            ann_iso = _fmt_ymd_iso(r.get("ann_date")) or as_of
+            ann_iso = _fmt_ymd_iso(r.get("ann_date"))
+            if not ann_iso:
+                continue
             rp_iso = _fmt_ymd_iso(r.get("end_date"))
             if not (start_c <= ann_iso.replace("-", "") <= end_c):
                 continue
@@ -1036,7 +1050,13 @@ def run_earnings_watch(
                 continue
             if row["status"] not in ("discovered", "waiting_data", "failed"):
                 continue
-            payload = json.loads(row["payload_json"])
+            try:
+                payload = json.loads(row["payload_json"])
+            except (json.JSONDecodeError, TypeError, ValueError):
+                warnings.append(f"corrupt payload_json for event {row.get('event_id')}")
+                continue
+            if not isinstance(payload, dict):
+                continue
             tier = str(payload.get("tier") or TIER3_MARKET)
             if tier not in (TIER1_CORE, TIER2_POOL):
                 continue
@@ -1085,7 +1105,12 @@ def run_earnings_watch(
                     Path(offline_ledgers_dir) / sym / "ledger.json",
                 ):
                     if cand.exists():
-                        ledger_dict = json.loads(cand.read_text(encoding="utf-8"))
+                        try:
+                            parsed_led = json.loads(cand.read_text(encoding="utf-8"))
+                            if isinstance(parsed_led, dict):
+                                ledger_dict = parsed_led
+                        except (OSError, json.JSONDecodeError, ValueError) as exc_led:
+                            warnings.append(f"corrupt offline ledger {cand}: {exc_led}")
                         break
             elif eff_ledger_provider is not None:
                 try:
@@ -1191,15 +1216,15 @@ def run_earnings_watch(
                     facts["as_of_date"] = eff_as_of
                     fqe_out = evaluate_fqe(facts)
                     fqe_grade = str(((fqe_out.get("verdict") or {}).get("verdict") or {}).get("grade") or "N/A")
-                except Exception:
-                    pass
+                except Exception as exc_fqe:
+                    warnings.append(f"evaluate_fqe({sym}) failed: {exc_fqe}")
                 drift_note = ""
                 try:
                     qd = extract_quarterly_drift_from_ledger(ledger_dict, decision_at=eff_as_of)
                     if qd.get("has_high_severity_alert"):
                         drift_note = "\n> ⚠️ **单季漂移预警**：检测到显著单季减速或利润率恶化。\n"
-                except Exception:
-                    pass
+                except Exception as exc_drift:
+                    warnings.append(f"extract_quarterly_drift({sym}) failed: {exc_drift}")
                 summary_md = (
                     render_one_page_summary_zh(
                         snap_payload,

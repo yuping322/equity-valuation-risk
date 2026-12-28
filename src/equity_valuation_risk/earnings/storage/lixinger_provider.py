@@ -63,6 +63,8 @@ def compute_forensics_from_lixinger_fs(
     cutoff = as_of_date.isoformat()
     parsed: list[dict[str, Any]] = []
     for r in rows:
+        if not isinstance(r, dict):
+            continue
         dt = str(r.get("date", ""))[:10]
         pit_dt = str(
             r.get("reportDate")
@@ -100,8 +102,9 @@ def compute_forensics_from_lixinger_fs(
     if latest["gw"] is not None and latest["equity"] is not None and latest["equity"] > 1e-4:
         res["goodwill_to_equity"] = latest["gw"] / latest["equity"]
 
-    prev_year_dt = f"{int(latest['date'][:4]) - 1}{latest['date'][4:]}"
-    prev_match = next((p for p in parsed[1:] if p["date"] == prev_year_dt), None)
+    latest_dt = str(latest.get("date") or "")
+    prev_year_dt = f"{int(latest_dt[:4]) - 1}{latest_dt[4:]}" if len(latest_dt) >= 4 and latest_dt[:4].isdigit() else ""
+    prev_match = next((p for p in parsed[1:] if prev_year_dt and p["date"] == prev_year_dt), None)
     if prev_match:
         if (
             latest["ar"] is not None
@@ -289,7 +292,9 @@ class LixingerEarningsProvider(MarketDataProvider):
             yoy_pct = _to_float(row.get("业绩变动幅度"))
             last_val = _to_float(row.get("上年同期值"))
             ann_raw = str(row.get("公告日期", "")).strip()[:10]
-            ann_d = parse_iso_date(ann_raw) or shanghai_today()
+            ann_d = parse_iso_date(ann_raw)
+            if ann_d is None:
+                continue
 
             entry = grouped.setdefault(
                 pure_code,
@@ -311,7 +316,7 @@ class LixingerEarningsProvider(MarketDataProvider):
                     entry["deducted_np_mid_wan"] = pred_val / 1e4
                 if yoy_pct is not None:
                     entry["deducted_np_yoy"] = yoy_pct / 100.0
-            elif "归属于上市公司股东的净利润" in metric_name or "净利润" in metric_name:
+            elif "归属于上市公司股东的净利润" in metric_name or ("净利润" in metric_name and "率" not in metric_name):
                 if pred_val is not None:
                     entry["np_mid_wan"] = pred_val / 1e4
                 if yoy_pct is not None:

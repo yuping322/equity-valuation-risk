@@ -79,15 +79,21 @@ class TTLCache:
             if not row:
                 return None
             payload_json, expires_at = row
-            if time.time() > expires_at:
-                self.conn.execute("DELETE FROM api_cache WHERE cache_key = ?", (key,))
-                self.conn.commit()
+            if isinstance(expires_at, bool) or not isinstance(expires_at, (int, float)) or time.time() > float(expires_at):
+                try:
+                    self.conn.execute("DELETE FROM api_cache WHERE cache_key = ?", (key,))
+                    self.conn.commit()
+                except sqlite3.Error:
+                    pass
                 return None
             try:
                 return json.loads(payload_json)
-            except json.JSONDecodeError:
-                self.conn.execute("DELETE FROM api_cache WHERE cache_key = ?", (key,))
-                self.conn.commit()
+            except (json.JSONDecodeError, TypeError, ValueError):
+                try:
+                    self.conn.execute("DELETE FROM api_cache WHERE cache_key = ?", (key,))
+                    self.conn.commit()
+                except sqlite3.Error:
+                    pass
                 return None
 
     def set(self, key: str, value: Any, ttl_seconds: float) -> None:

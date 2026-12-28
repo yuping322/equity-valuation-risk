@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from equity_valuation_risk.common.numerics import finite_float, finite_int
+
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any
@@ -38,7 +40,16 @@ class PortfolioAggregator:
                     quality="ok",
                 )
             adv_fv = fmap.get("adv20") or fmap.get("avg_turnover_value_20d")
-            if adv_fv and adv_fv.value and adv_fv.value > 0 and "size_to_adv" not in fmap:
+            adv_val = finite_float(adv_fv.value) if adv_fv else None
+            notional_val = finite_float(h.notional_cny)
+            if (
+                adv_fv is not None
+                and adv_val is not None
+                and adv_val > 0
+                and notional_val is not None
+                and notional_val >= 0
+                and "size_to_adv" not in fmap
+            ):
                 fmap["size_to_adv"] = FeatureValue(
                     value=h.notional_cny / float(adv_fv.value),
                     as_of=as_of_date,
@@ -57,17 +68,26 @@ class PortfolioAggregator:
         if not holdings:
             return {}
 
-        total_w = sum(h.weight for h in holdings.values()) or 1.0
+        clean_weights = {
+            sym: w
+            for sym, h in holdings.items()
+            if (w := finite_float(h.weight)) is not None and w > 0.0
+        }
+        if not clean_weights:
+            return {}
+        total_w = sum(clean_weights.values())
+        eff_part_rate = finite_float(participation_rate)
+        if eff_part_rate is None or eff_part_rate <= 0.0:
+            eff_part_rate = 0.10
         high_margin_weight = 0.0
         limit_down_weight = 0.0
         weighted_exit_days = 0.0
         covered_exit_w = 0.0
 
-        for sym, h in holdings.items():
-            norm_w = h.weight / total_w
+        for sym, w in clean_weights.items():
+            h = holdings[sym]
+            norm_w = w / total_w
             fmap = per_security_features.get(sym, {})
-
-            from equity_valuation_risk.common.numerics import finite_float, finite_int
 
             margin_fv = fmap.get("margin_balance_to_float_mktcap")
             _m_val = finite_float(margin_fv.value) if margin_fv else None
@@ -81,8 +101,9 @@ class PortfolioAggregator:
 
             adv_fv = fmap.get("adv20") or fmap.get("avg_turnover_value_20d")
             _adv_val = finite_float(adv_fv.value) if adv_fv else None
-            if _adv_val is not None and _adv_val > 0:
-                days_to_exit = h.notional_cny / (_adv_val * participation_rate)
+            _notional = finite_float(h.notional_cny)
+            if _adv_val is not None and _adv_val > 0 and _notional is not None and _notional >= 0:
+                days_to_exit = _notional / (_adv_val * eff_part_rate)
                 weighted_exit_days += norm_w * days_to_exit
                 covered_exit_w += norm_w
 
@@ -124,10 +145,11 @@ class PortfolioAggregator:
         """
         triggered = [r for r in results if r.triggered]
         if not triggered:
-            if results:
-                non_degraded = sum(1 for r in results if r.status != "degraded")
-                if (non_degraded / len(results)) < min_coverage_for_keep:
-                    return "Watch", "low"
+            if not results:
+                return "Watch", "low"
+            non_degraded = sum(1 for r in results if r.status != "degraded")
+            if (non_degraded / len(results)) < min_coverage_for_keep:
+                return "Watch", "low"
             return "Keep", "low"
 
         max_sev = max((r.severity for r in triggered), key=lambda s: SEVERITY_RANK.get(s, 0))

@@ -12,6 +12,8 @@ peer-relative outlier flags that:
 
 from __future__ import annotations
 
+import math
+
 import statistics
 from typing import Any
 
@@ -124,6 +126,9 @@ def canonical_peer_group(
 
 def _midrank_percentile(value: float, values: list[float], higher_is_riskier: bool = True) -> float:
     """Compute exact mid-rank percentile in [0, 100] where 100 = riskiest in peer group."""
+    if isinstance(value, bool) or not math.isfinite(float(value)):
+        return 50.0
+    values = [float(v) for v in values if not isinstance(v, bool) and math.isfinite(float(v))]
     n = len(values)
     if n <= 1:
         return 50.0

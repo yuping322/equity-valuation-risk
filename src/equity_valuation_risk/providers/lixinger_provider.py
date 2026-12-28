@@ -299,8 +299,12 @@ class LixingerProvider:
 
         self.rate_limiter.wait()
         resp = self._query_fn(endpoint, dict(params))
-        if not isinstance(resp, dict) or resp.get("code", 0) not in (0, 1):
-            return []
+        if not isinstance(resp, dict):
+            raise RuntimeError(f"Lixinger API malformed response ({endpoint}): expected dict, got {type(resp).__name__}")
+        if resp.get("code", 0) not in (0, 1):
+            raise RuntimeError(
+                f"Lixinger API error ({endpoint}): code={resp.get('code')} msg={resp.get('message') or resp.get('msg') or ''}"
+            )
         data = resp.get("data", [])
         if not isinstance(data, list):
             return []
@@ -518,8 +522,16 @@ class LixingerProvider:
             ttl_seconds=86400,
         )
         fs_pit = pit_filter_records(fs_raw, as_of_full, strict_next_day=self.strict_next_day_pit)
-        fs_pit.sort(key=lambda r: str(r.get("date", ""))[:10])
-        periods = [self._parse_fs_row(r, as_of_date) for r in fs_pit if r.get("date")]
+        # Deduplicate same period_end (keep latest PIT announcement / restatement)
+        fs_by_end: dict[str, dict[str, Any]] = {}
+        for r in sorted(
+            fs_pit,
+            key=lambda x: (str(x.get("date", ""))[:10], _extract_pit_date(x)),
+        ):
+            dt_key = str(r.get("date", ""))[:10]
+            if dt_key:
+                fs_by_end[dt_key] = r
+        periods = [self._parse_fs_row(fs_by_end[k], as_of_date) for k in sorted(fs_by_end.keys())]
 
         # 4. Fundamental snapshot & candlesticks
         fund_raw = self._safe_call(

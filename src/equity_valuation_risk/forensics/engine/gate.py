@@ -31,17 +31,23 @@ def is_cash_fortress(signals: dict[str, Any]) -> bool:
     """Return True when balance-sheet liquidity & leverage are indisputably fortress-grade."""
     if not signals:
         return False
-    csd = signals.get("cash_to_short_debt")
-    debt = signals.get("debt_to_assets_pct")
-    gw = signals.get("goodwill_to_equity_pct")
-    oth = signals.get("other_receivables_to_assets_pct")
+    from equity_valuation_risk.common.numerics import finite_float as _ff
+
+    csd = _ff(signals.get("cash_to_short_debt"))
+    debt = _ff(signals.get("debt_to_assets_pct"))
+    gw_raw = signals.get("goodwill_to_equity_pct")
+    oth_raw = signals.get("other_receivables_to_assets_pct")
+    gw = _ff(gw_raw) if gw_raw is not None else None
+    oth = _ff(oth_raw) if oth_raw is not None else None
     if csd is None or debt is None:
         return False
+    if (gw_raw is not None and gw is None) or (oth_raw is not None and oth is None):
+        return False
     return (
-        float(csd) >= 5.0
-        and float(debt) < 35.0
-        and (gw is None or float(gw) < 25.0)
-        and (oth is None or float(oth) < 3.0)
+        csd >= 5.0
+        and debt < 35.0
+        and (gw is None or gw < 25.0)
+        and (oth is None or oth < 3.0)
     )
 
 
@@ -68,7 +74,9 @@ def build_forensics_gate(
     if len(combos) >= 2:
         veto_reasons.append(f"multi_combo_resonance ({', '.join(combos)})")
     signals_raw = payload.get("signals") or {}
-    spread_v = signals_raw.get("interest_yield_spread_pct")
+    from equity_valuation_risk.common.numerics import finite_float as _ff_gate
+
+    spread_v = _ff_gate(signals_raw.get("interest_yield_spread_pct"))
     ocf_ni_pt = safe_float(points.get("ocf_ni_risk"), 0.0)
     ocf_unverified_strict = preset_name == "strict_smallcap" and "ocf_ni_risk" not in points
     ocf_deteriorated = ocf_ni_pt >= 45.0 or ocf_unverified_strict
@@ -84,7 +92,8 @@ def build_forensics_gate(
     ):
         veto_reasons.append("combo: cash_debt_paradox_combo")
 
-    max_point = max(points.values()) if points else 0.0
+    _finite_pts = [v for v in (_ff_gate(x) for x in points.values()) if v is not None]
+    max_point = max(_finite_pts) if _finite_pts else 0.0
 
     signals = payload.get("signals") or {}
     wc_only_fortress = (

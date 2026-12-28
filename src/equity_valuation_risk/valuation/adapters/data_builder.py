@@ -52,7 +52,7 @@ def _normalize_fs_row(row: Dict[str, Any], provider: str) -> Dict[str, Any]:
             row.get("long_term_debt"),
             row.get("bonds_payable"),
         ]
-        debt_vals = [float(x) for x in debt_parts if x is not None]
+        debt_vals = [v for v in (finite_float(x) for x in debt_parts) if v is not None]
         debt_sum = sum(debt_vals) if debt_vals else None
         return {
             "date": dt,
@@ -72,7 +72,7 @@ def _normalize_fs_row(row: Dict[str, Any], provider: str) -> Dict[str, Any]:
             "goodwill": row.get("goodwill"),
             "associate_investments": row.get("associate_investments"),
             "operating_cash_flow": row.get("operating_cash_flow"),
-            "capex": abs(row["capex"]) if row.get("capex") is not None else None,
+            "capex": abs(_cx) if (_cx := finite_float(row.get("capex"))) is not None else None,
             "da": row.get("da"),
         }
 
@@ -83,9 +83,9 @@ def _normalize_fs_row(row: Dict[str, Any], provider: str) -> Dict[str, Any]:
         _nested_get(row, "q.bs.lt_b.t"),
         _nested_get(row, "q.bs.bp.t"),
     ]
-    _present_debt = [x for x in _debt_parts if x is not None]
+    _present_debt = [v for v in (finite_float(x) for x in _debt_parts) if v is not None]
     debt_total: Optional[float] = sum(_present_debt) if _present_debt else None
-    capex_raw = _nested_get(row, "q.cfs.cpfa_ia_and_ol_ta.t")
+    capex_raw = finite_float(_nested_get(row, "q.cfs.cpfa_ia_and_ol_ta.t"))
     return {
         "date": dt,
         "revenue": _nested_get(row, "q.ps.oi.t"),
@@ -109,34 +109,61 @@ def _normalize_fs_row(row: Dict[str, Any], provider: str) -> Dict[str, Any]:
     }
 
 
-def compute_ltm_flow(rows: List[Dict[str, Any]], field: str) -> Tuple[Optional[float], str]:
+def compute_ltm_flow(
+    rows: List[Dict[str, Any]],
+    field: str,
+    fiscal_year_end_month: int = 12,
+) -> Tuple[Optional[float], str]:
     """
     Compute exact LTM for a cumulative flow statement metric (revenue, EBIT, net_income, OCF, Capex, D&A).
     Formula: If latest report is Q1/Q2/Q3 of year Y, LTM = Y_Qk + (Y-1)_Q4 - (Y-1)_Qk.
-    If latest report is Q4 (12-31), LTM = Y_Q4.
+    If latest report is Q4 (fiscal year-end), LTM = Y_Q4.
     """
-    valid = [r for r in rows if r.get("date") and r.get(field) is not None]
+    from equity_valuation_risk.common.numerics import parse_iso_date
+
+    valid: List[Tuple[str, Any, float]] = []
+    for r in rows:
+        raw_dt = str(r.get("date") or "")[:10]
+        d_obj = parse_iso_date(raw_dt)
+        fv = finite_float(r.get(field))
+        if d_obj is not None and fv is not None:
+            valid.append((raw_dt, d_obj, fv))
     if not valid:
         return None, "MISSING"
-    valid.sort(key=lambda r: r["date"])
-    latest = valid[-1]
-    dt = latest["date"]
+    valid.sort(key=lambda item: item[0])
+    dt, d_cur, latest_val = valid[-1]
     mmdd = dt[5:10]
-    yr = int(dt[:4])
+    yr = d_cur.year
 
-    if mmdd == "12-31":
-        return float(latest[field]), f"FY{yr}"
+    if mmdd == "12-31" and fiscal_year_end_month == 12:
+        return latest_val, f"FY{yr}"
+    if fiscal_year_end_month != 12 and d_cur.month == fiscal_year_end_month:
+        return latest_val, f"FY{yr}"
 
-    by_date = {r["date"]: float(r[field]) for r in valid}
-    prev_fy = by_date.get(f"{yr - 1}-12-31")
-    prev_same_q = by_date.get(f"{yr - 1}-{mmdd}")
-    if prev_fy is not None and prev_same_q is not None:
-        return float(latest[field]) + prev_fy - prev_same_q, f"LTM ({dt})"
+    # Detect non-Dec-31 annual series (consecutive ~365d spacing, e.g. Sep/May FYE)
+    if len(valid) >= 2:
+        gap_days = (d_cur - valid[-2][1]).days
+        if 345 <= gap_days <= 385:
+            return latest_val, f"FY{yr}"
 
-    annuals = [r for r in valid if r["date"].endswith("12-31")]
-    if annuals:
-        return float(annuals[-1][field]), f"FY{annuals[-1]['date'][:4]}"
-    return float(latest[field]), f"YTD ({dt})"
+    by_date = {item_dt: item_val for item_dt, _, item_val in valid}
+    if fiscal_year_end_month == 12:
+        prev_fy = by_date.get(f"{yr - 1}-12-31")
+        prev_same_q = by_date.get(f"{yr - 1}-{mmdd}")
+        if prev_fy is not None and prev_same_q is not None:
+            return latest_val + prev_fy - prev_same_q, f"LTM ({dt})"
+        annuals = [item for item in valid if item[0].endswith("-12-31")]
+        if annuals:
+            return annuals[-1][2], f"FY{annuals[-1][1].year}"
+    else:
+        fye_annuals = [item for item in valid if item[1].month == fiscal_year_end_month and item[1] < d_cur]
+        prev_same_q = by_date.get(f"{yr - 1}-{mmdd}")
+        if fye_annuals and prev_same_q is not None:
+            prev_fy = fye_annuals[-1][2]
+            return latest_val + prev_fy - prev_same_q, f"LTM ({dt})"
+        if fye_annuals:
+            return fye_annuals[-1][2], f"FY{fye_annuals[-1][1].year}"
+    return latest_val, f"YTD ({dt})"
 
 
 def _percentile_stats(series: List[float]) -> Optional[Dict[str, Optional[float]]]:

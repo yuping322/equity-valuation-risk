@@ -28,24 +28,29 @@ def dispatch(
     offline: bool = False,
 ) -> dict:
     """Delegate dispatch calls to the unified RiskMonitorOrchestrator."""
-    if offline:
-        cache = TTLCache(':memory:')
-        orch = RiskMonitorOrchestrator(
-            lixinger=LixingerAdapter(cache=cache, enabled=False),
-            akshare=AkShareAdapter(cache=cache, enabled=False),
+    cache: TTLCache | None = None
+    try:
+        if offline:
+            cache = TTLCache(":memory:")
+            orch = RiskMonitorOrchestrator(
+                lixinger=LixingerAdapter(cache=cache, enabled=False),
+                akshare=AkShareAdapter(cache=cache, enabled=False),
+            )
+        else:
+            orch = RiskMonitorOrchestrator()
+        cfg = OrchestratorConfig(
+            command="event-update" if event_sources else "scan",
+            watchlist=watchlist,
+            as_of_date=as_of_date,
+            mode=mode,
+            event_sources=event_sources or ["announcement", "news", "market_anomaly"],
+            state_db=":memory:",
+            plan_only=plan_only,
         )
-    else:
-        orch = RiskMonitorOrchestrator()
-    cfg = OrchestratorConfig(
-        command="event-update" if event_sources else "scan",
-        watchlist=watchlist,
-        as_of_date=as_of_date,
-        mode=mode,
-        event_sources=event_sources or ["announcement", "news", "market_anomaly"],
-        state_db=":memory:",
-        plan_only=plan_only,
-    )
-    return orch.run(cfg)
+        return orch.run(cfg)
+    finally:
+        if cache is not None:
+            cache.close()
 
 
 def main() -> int:

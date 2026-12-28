@@ -98,7 +98,8 @@ class TTLCache:
             self.conn.commit()
 
     def close(self) -> None:
-        self.conn.close()
+        with self._lock:
+            self.conn.close()
 
     def __enter__(self) -> TTLCache:
         return self

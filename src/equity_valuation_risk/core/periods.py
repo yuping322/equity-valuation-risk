@@ -724,13 +724,19 @@ def build_fy_normalization_window(
     # 1) Direct FY observations
     for obs in visible:
         if obs.basis == "FY" and _is_reported(obs):
-            d = _parse_period_date(obs.period_end)
+            try:
+                d = _parse_period_date(obs.period_end)
+            except ValueError:
+                continue
             fy_by_year[d.year] = obs
 
     # 2) Full-year YTD ending 12-31 (strictly NOT Q1/H1/9M!)
     for obs in visible:
         if obs.basis == "YTD" and _is_reported(obs):
-            d = _parse_period_date(obs.period_end)
+            try:
+                d = _parse_period_date(obs.period_end)
+            except ValueError:
+                continue
             if _quarter_of_date(d) == 4 and d.year not in fy_by_year:
                 fy_by_year[d.year] = PeriodObservation(
                     observation_id=f"fy_from_ytd:{obs.observation_id}",
@@ -825,6 +831,17 @@ def compute_epv_from_window(
     net_debt: float = 0.0,
 ) -> dict[str, float]:
     """Compute unrounded NOPAT, enterprise EPV, equity EPV, and EPV per share."""
+    for _nm, _val in (
+        ("avg_operating_profit", avg_operating_profit),
+        ("tax_rate", tax_rate),
+        ("discount_rate", discount_rate),
+        ("shares", shares),
+        ("net_debt", net_debt),
+    ):
+        if isinstance(_val, bool) or not math.isfinite(float(_val)):
+            raise ValueError(f"{_nm} must be finite, got: {_val!r}")
+    if not (0.0 <= float(tax_rate) < 1.0):
+        raise ValueError(f"tax_rate must be in [0, 1), got: {tax_rate!r}")
     if discount_rate <= 0:
         raise ValueError("discount_rate must be positive")
     if shares <= 0:
@@ -1241,20 +1258,28 @@ def align_fiscal_quarter_sequence(
             yoy_growth: float | None = None
             if (
                 curr.value is not None
+                and math.isfinite(curr.value)
                 and yoy_prior is not None
                 and yoy_prior.value is not None
-                and yoy_prior.value != 0.0
+                and math.isfinite(yoy_prior.value)
+                and abs(yoy_prior.value) > 1e-9
             ):
-                yoy_growth = (curr.value - yoy_prior.value) / abs(yoy_prior.value)
+                _yoy_val = (curr.value - yoy_prior.value) / abs(yoy_prior.value)
+                if math.isfinite(_yoy_val):
+                    yoy_growth = _yoy_val
 
             qoq_growth: float | None = None
             if (
                 curr.value is not None
+                and math.isfinite(curr.value)
                 and qoq_prior is not None
                 and qoq_prior.value is not None
-                and qoq_prior.value != 0.0
+                and math.isfinite(qoq_prior.value)
+                and abs(qoq_prior.value) > 1e-9
             ):
-                qoq_growth = (curr.value - qoq_prior.value) / abs(qoq_prior.value)
+                _qoq_val = (curr.value - qoq_prior.value) / abs(qoq_prior.value)
+                if math.isfinite(_qoq_val):
+                    qoq_growth = _qoq_val
 
             aligned.append(
                 {

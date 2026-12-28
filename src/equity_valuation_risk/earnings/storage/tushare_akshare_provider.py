@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from equity_valuation_risk.common.numerics import shanghai_today
+from equity_valuation_risk.common.numerics import parse_iso_date, shanghai_today
 import os
 import time
 from datetime import date, datetime, timedelta
@@ -68,8 +68,13 @@ class TushareAkshareProvider(MarketDataProvider):
                 end_date=(end + timedelta(days=60)).strftime("%Y%m%d"),
                 is_open="1",
             )
-            fetched = [datetime.strptime(d, "%Y%m%d").date() for d in df["cal_date"].tolist()]
-            self._cal_cache = sorted(set(self._cal_cache).union(fetched))
+            if df is not None and not df.empty and "cal_date" in df.columns:
+                fetched = [
+                    d_parsed
+                    for raw_d in df["cal_date"].tolist()
+                    if (d_parsed := parse_iso_date(str(raw_d).strip())) is not None
+                ]
+                self._cal_cache = sorted(set(self._cal_cache).union(fetched))
         return self._cal_cache
 
     def _next_trade_date(self, d: date) -> date:
@@ -107,6 +112,8 @@ class TushareAkshareProvider(MarketDataProvider):
         if df_day.empty:
             return False, False, False, 0.0
 
+        if not {"ts_code", "exalter", "buy", "sell", "net_buy"}.issubset(df_day.columns):
+            return False, False, False, 0.0
         sub = df_day[df_day["ts_code"] == ts_code]
         if sub.empty:
             return False, False, False, 0.0
@@ -115,7 +122,8 @@ class TushareAkshareProvider(MarketDataProvider):
         is_inst = exalter_col.str.contains("机构|沪股通|深股通", na=False)
         inst_buy = bool((is_inst & (sub["buy"].fillna(0) > 0)).any())
         inst_sell = bool((is_inst & (sub["sell"].fillna(0) > 0)).any())
-        net_buy_wan = float(sub["net_buy"].fillna(0).sum()) / 1e4
+        _nb = finite_float(sub["net_buy"].fillna(0).sum())
+        net_buy_wan = (_nb / 1e4) if _nb is not None else 0.0
         return True, inst_buy, inst_sell, net_buy_wan
 
     def _get_financial_forensics_fields(self, ts_code: str, ann_date_str: str) -> dict:
@@ -136,30 +144,52 @@ class TushareAkshareProvider(MarketDataProvider):
                 fields="ann_date,end_date,ocfps,eps,invturn_days,tr_yoy",
             )
             latest_rev_yoy: float | None = None
-            if fi is not None and not fi.empty:
-                fi = fi[fi["ann_date"] < ann_date_str].sort_values(["end_date", "ann_date"], ascending=[False, False]).drop_duplicates(subset=["end_date"], keep="first")
+            if fi is not None and not fi.empty and {"ann_date", "end_date"}.issubset(fi.columns):
+                fi = fi.copy()
+                if "report_type" in fi.columns:
+                    fi_cons = fi[fi["report_type"].astype(str).str.strip() == "1"]
+                    if not fi_cons.empty:
+                        fi = fi_cons
+                fi["ann_date"] = fi["ann_date"].astype(str).str.strip().str.slice(0, 8)
+                fi = fi[(fi["ann_date"].str.len() == 8) & (fi["ann_date"] < ann_date_str)]
+                sort_cols = ["end_date", "update_flag", "ann_date"] if "update_flag" in fi.columns else ["end_date", "ann_date"]
+                fi = fi.sort_values(sort_cols, ascending=[False] * len(sort_cols)).drop_duplicates(subset=["end_date"], keep="first")
                 if not fi.empty:
+                    from equity_valuation_risk.common.numerics import finite_float as _ff_fi
+
                     latest = fi.iloc[0]
-                    if pd.notna(latest.get("ocfps")) and pd.notna(latest.get("eps")) and abs(float(latest["eps"])) > 1e-4:
-                        res["ttm_ocf_to_np"] = float(latest["ocfps"]) / float(latest["eps"])
-                    if pd.notna(latest.get("tr_yoy")):
-                        latest_rev_yoy = float(latest["tr_yoy"]) / 100.0
+                    _ocfps = _ff_fi(latest.get("ocfps"))
+                    _eps = _ff_fi(latest.get("eps"))
+                    if _ocfps is not None and _eps is not None and abs(_eps) > 1e-4:
+                        res["ttm_ocf_to_np"] = _ocfps / _eps
+                    _tr_yoy = _ff_fi(latest.get("tr_yoy"))
+                    if _tr_yoy is not None:
+                        latest_rev_yoy = _tr_yoy / 100.0
                     # 计算去年同期存货周转天数同比变化
-                    latest_end = str(latest["end_date"])
-                    prev_year_end = f"{int(latest_end[:4]) - 1}{latest_end[4:]}"
-                    prev_row = fi[fi["end_date"] == prev_year_end]
-                    if not prev_row.empty and pd.notna(latest.get("invturn_days")) and pd.notna(prev_row.iloc[0].get("invturn_days")):
-                        prev_days = float(prev_row.iloc[0]["invturn_days"])
-                        if prev_days > 1e-4:
-                            res["inventory_days_yoy"] = (float(latest["invturn_days"]) - prev_days) / prev_days
+                    latest_end = str(latest.get("end_date") or "").strip()
+                    if len(latest_end) >= 4 and latest_end[:4].isdigit():
+                        prev_year_end = f"{int(latest_end[:4]) - 1}{latest_end[4:]}"
+                        prev_row = fi[fi["end_date"] == prev_year_end]
+                        _cur_days = _ff_fi(latest.get("invturn_days"))
+                        _prev_days = _ff_fi(prev_row.iloc[0].get("invturn_days")) if not prev_row.empty else None
+                        if _cur_days is not None and _prev_days is not None and _prev_days > 1e-4:
+                            res["inventory_days_yoy"] = (_cur_days - _prev_days) / _prev_days
 
             self._throttle()
             bs = self.pro.balancesheet(
                 ts_code=ts_code,
                 fields="ann_date,end_date,goodwill,total_hldr_eqy_exc_min_int,accounts_receiv",
             )
-            if bs is not None and not bs.empty:
-                bs = bs[bs["ann_date"] < ann_date_str].sort_values(["end_date", "ann_date"], ascending=[False, False]).drop_duplicates(subset=["end_date"], keep="first")
+            if bs is not None and not bs.empty and {"ann_date", "end_date"}.issubset(bs.columns):
+                bs = bs.copy()
+                if "report_type" in bs.columns:
+                    bs_cons = bs[bs["report_type"].astype(str).str.strip() == "1"]
+                    if not bs_cons.empty:
+                        bs = bs_cons
+                bs["ann_date"] = bs["ann_date"].astype(str).str.strip().str.slice(0, 8)
+                bs = bs[(bs["ann_date"].str.len() == 8) & (bs["ann_date"] < ann_date_str)]
+                sort_cols_bs = ["end_date", "update_flag", "ann_date"] if "update_flag" in bs.columns else ["end_date", "ann_date"]
+                bs = bs.sort_values(sort_cols_bs, ascending=[False] * len(sort_cols_bs)).drop_duplicates(subset=["end_date"], keep="first")
                 if not bs.empty:
                     latest_bs = bs.iloc[0]
                     gw = float(latest_bs["goodwill"]) if pd.notna(latest_bs.get("goodwill")) else 0.0
@@ -205,8 +235,10 @@ class TushareAkshareProvider(MarketDataProvider):
                     if not valid_np.empty:
                         np_wan = float(valid_np.median())
                         cnt = int(rc["org_name"].nunique()) if "org_name" in rc.columns else len(valid_np)
-                        latest_dt = datetime.strptime(str(rc["report_date"].max()), "%Y%m%d").date()
-                        days = max(0, (ann_date - latest_dt).days)
+                        if "report_date" in rc.columns:
+                            latest_dt = parse_iso_date(str(rc["report_date"].max()).strip())
+                            if latest_dt is not None:
+                                days = max(0, (ann_date - latest_dt).days)
         except Exception:
             pass
 
@@ -242,25 +274,34 @@ class TushareAkshareProvider(MarketDataProvider):
         if fc is None or fc.empty:
             return []
 
+        required_cols = {"ts_code", "ann_date", "net_profit_min", "net_profit_max"}
+        if not required_cols.issubset(fc.columns):
+            return []
         fc = fc.dropna(subset=["ts_code", "ann_date", "net_profit_min", "net_profit_max"]).copy()
         fc["ann_date"] = fc["ann_date"].astype(str).str.strip().str.slice(0, 8)
-        fc = fc.sort_values(["ann_date", "ts_code"], ascending=[False, True]).drop_duplicates(
-            subset=["ts_code"], keep="first"
-        )
+        fc = fc[fc["ann_date"].str.fullmatch(r"\d{8}", na=False)]
+        # Filter to target_date PIT window BEFORE deduplicating by ts_code to avoid look-ahead bias
         if target_date is not None:
-            # Restrict to announcements whose t0_trade_date can equal target_date (within ~15 calendar days prior)
             min_ann = (target_date - timedelta(days=15)).strftime("%Y%m%d")
             max_ann = target_date.strftime("%Y%m%d")
             fc = fc[(fc["ann_date"] >= min_ann) & (fc["ann_date"] <= max_ann)]
+        fc = fc.sort_values(["ann_date", "ts_code"], ascending=[False, True]).drop_duplicates(
+            subset=["ts_code"], keep="first"
+        )
         fc = fc.head(limit)
 
         snapshots: list[EarningsEventSnapshot] = []
         report_year = period[:4]
 
+        from equity_valuation_risk.common.numerics import finite_float as _ff
+
         for _, row in fc.iterrows():
             ts_code = str(row["ts_code"])
             ann_str = str(row["ann_date"])
-            ann_d = datetime.strptime(ann_str, "%Y%m%d").date()
+            try:
+                ann_d = datetime.strptime(ann_str, "%Y%m%d").date()
+            except ValueError:
+                continue
             t0_d = self._next_trade_date(ann_d)
             t0_str = t0_d.strftime("%Y%m%d")
 
@@ -277,15 +318,28 @@ class TushareAkshareProvider(MarketDataProvider):
             pre_10_bar = daily.iloc[idx - 10]
             vol_20d_mean = float(daily.iloc[idx - 20 : idx]["amount"].mean())
 
-            open_p = float(t0_bar["open"])
-            close_p = float(t0_bar["close"])
-            high_p = float(t0_bar["high"])
-            low_p = float(t0_bar["low"])
-            pre_close = float(prev_bar["close"])
+            open_p = _ff(t0_bar.get("open"))
+            close_p = _ff(t0_bar.get("close"))
+            high_p = _ff(t0_bar.get("high"))
+            low_p = _ff(t0_bar.get("low"))
+            pre_close = _ff(prev_bar.get("close"))
+            pre_10_close = _ff(pre_10_bar.get("close"))
+            if (
+                open_p is None or open_p <= 0
+                or close_p is None or close_p <= 0
+                or high_p is None or low_p is None
+                or pre_close is None or pre_close <= 0
+                or pre_10_close is None or pre_10_close <= 0
+            ):
+                continue
 
-            body = max(abs(close_p - open_p), open_p * 0.002)
+            t0_pct_chg = finite_float(t0_bar.get("pct_chg"))
+            t0_amount = finite_float(t0_bar.get("amount"))
+            if t0_pct_chg is None or t0_amount is None:
+                continue
+            body = max(abs(close_p - open_p), open_p * 0.002, 1e-6)
             upper_shadow = max(0.0, high_p - max(open_p, close_p))
-            is_one_word = (abs(high_p - low_p) < 1e-4) and (float(t0_bar["pct_chg"]) >= 9.5)
+            is_one_word = (abs(high_p - low_p) < 1e-4) and (t0_pct_chg >= 9.5)
 
             on_lhb, inst_buy, inst_sell, lhb_net = self._get_lhb_features(ts_code, t0_str)
             fina = self._get_financial_forensics_fields(ts_code, ann_str)
@@ -311,12 +365,12 @@ class TushareAkshareProvider(MarketDataProvider):
                     analyst_count=analyst_cnt,
                     days_since_consensus_update=cons_days,
                     implied_anchor_np=last_np,
-                    pre_10d_return=(pre_close / float(pre_10_bar["close"]) - 1.0),
+                    pre_10d_return=(pre_close / pre_10_close - 1.0),
                     t0_open_gap=(open_p / pre_close - 1.0),
                     t0_intraday_return=(close_p / open_p - 1.0),
-                    t0_close_return=float(t0_bar["pct_chg"]) / 100.0,
+                    t0_close_return=t0_pct_chg / 100.0,
                     t0_upper_shadow_ratio=(upper_shadow / body),
-                    t0_vol_ratio_20d=(float(t0_bar["amount"]) / vol_20d_mean) if vol_20d_mean > 0 else 1.0,
+                    t0_vol_ratio_20d=(t0_amount / vol_20d_mean) if vol_20d_mean > 0 else 1.0,
                     t0_is_limit_up_one_word=is_one_word,
                     on_lhb=on_lhb,
                     lhb_inst_buy_exists=inst_buy,
@@ -353,14 +407,15 @@ class TushareAkshareProvider(MarketDataProvider):
         idx = daily.index[daily["trade_date"] == t0_str][0]
         if idx + 1 >= len(daily):
             return {}
-        entry_price = float(daily.iloc[idx + 1]["open"])
-        if entry_price <= 0:
+        entry_price = finite_float(daily.iloc[idx + 1]["open"])
+        if entry_price is None or entry_price <= 0:
             return {}
 
         res: dict[int, float] = {}
         for h in horizons:
             exit_idx = idx + h
             if exit_idx < len(daily):
-                exit_price = float(daily.iloc[exit_idx]["close"])
-                res[h] = round(exit_price / entry_price - 1.0, 4)
+                exit_price = finite_float(daily.iloc[exit_idx]["close"])
+                if exit_price is not None and exit_price > 0:
+                    res[h] = round(exit_price / entry_price - 1.0, 4)
         return res

@@ -594,58 +594,80 @@ class ForensicsFinancialFetcher:
         return bundle
 
 
-def _compute_ltm(rows: List[Dict[str, Any]], field: str) -> Optional[float]:
-    valid = [r for r in rows if r.get(field) is not None and r.get("date")]
+def _compute_ltm(
+    rows: List[Dict[str, Any]],
+    field: str,
+    fiscal_year_end_month: int = 12,
+) -> Optional[float]:
+    from equity_valuation_risk.common.numerics import finite_float, parse_iso_date
+
+    valid: List[tuple[str, Any, float]] = []
+    for r in rows:
+        ld_i = str(r.get("date") or "")[:10]
+        d_i = parse_iso_date(ld_i)
+        v_i = finite_float(r.get(field))
+        if d_i is not None and v_i is not None:
+            valid.append((ld_i, d_i, v_i))
     if not valid:
         return None
-    latest = valid[-1]
-    ld = str(latest["date"])[:10]
-    if ld.endswith("-12-31"):
-        return float(latest[field])
-    year = int(ld[:4])
+    ld, d_cur, latest_val = valid[-1]
+    if fiscal_year_end_month == 12 and ld.endswith("-12-31"):
+        return latest_val
+    if fiscal_year_end_month != 12 and d_cur.month == fiscal_year_end_month:
+        return latest_val
+    year = d_cur.year
     mmdd = ld[5:10]
     # Detect non-Dec-31 annual series (e.g. Apple Sep FYE, Nike May FYE): consecutive ~365d spacing
     if len(valid) >= 2:
-        from datetime import date as _dt_date
-        try:
-            d_cur = _dt_date.fromisoformat(ld)
-            d_prev = _dt_date.fromisoformat(str(valid[-2]["date"])[:10])
-            gap_days = (d_cur - d_prev).days
-            if 345 <= gap_days <= 385:
-                return float(latest[field])
-        except ValueError:
-            pass
-    prev_annual = next((r for r in reversed(valid) if str(r["date"])[:10] == f"{year - 1}-12-31"), None)
-    prior_same = next((r for r in reversed(valid) if str(r["date"])[:10] == f"{year - 1}-{mmdd}"), None)
+        gap_days = (d_cur - valid[-2][1]).days
+        if 345 <= gap_days <= 385:
+            return latest_val
+    prior_same = next((v for d_s, _, v in reversed(valid) if d_s == f"{year - 1}-{mmdd}"), None)
+    if fiscal_year_end_month == 12:
+        prev_annual = next((v for d_s, _, v in reversed(valid) if d_s == f"{year - 1}-12-31"), None)
+    else:
+        prev_annual = next(
+            (v for _, d_o, v in reversed(valid) if d_o.month == fiscal_year_end_month and d_o < d_cur),
+            None,
+        )
     if prev_annual is not None and prior_same is not None:
-        return float(latest[field]) + float(prev_annual[field]) - float(prior_same[field])
+        return latest_val + prev_annual - prior_same
     if prev_annual is not None:
-        return float(prev_annual[field])
+        return prev_annual
     # Annualize single YTD period if prior year absent
-    month = int(ld[5:7]) if len(ld) >= 7 and ld[5:7].isdigit() else 12
-    return float(latest[field]) * (12.0 / max(month, 3))
+    months_elapsed = (
+        d_cur.month
+        if fiscal_year_end_month == 12
+        else ((d_cur.month - fiscal_year_end_month) % 12 or 12)
+    )
+    return latest_val * (12.0 / max(months_elapsed, 3))
 
 
 def _compute_yoy_pct(rows: List[Dict[str, Any]], field: str, direct_yoy_field: Optional[str] = None) -> Optional[float]:
+    from equity_valuation_risk.common.numerics import finite_float, parse_iso_date
+
     if not rows:
         return None
     latest = rows[-1]
     if direct_yoy_field and latest.get(direct_yoy_field) is not None:
-        return round(float(latest[direct_yoy_field]), 2)
-    cur_v = latest.get(field)
+        dv = finite_float(latest.get(direct_yoy_field))
+        if dv is not None:
+            return round(dv, 2)
+    cur_v = finite_float(latest.get(field))
     if cur_v is None:
         return None
     ld = str(latest.get("date", ""))[:10]
-    if len(ld) < 10:
+    d_cur = parse_iso_date(ld)
+    if d_cur is None:
         return None
-    target_prev = f"{int(ld[:4]) - 1}-{ld[5:10]}"
+    target_prev = f"{d_cur.year - 1}-{ld[5:10]}"
     prev_row = next((r for r in reversed(rows) if str(r.get("date", ""))[:10] == target_prev), None)
     if prev_row is None or prev_row.get(field) is None:
         return None
-    prev_v = float(prev_row[field])
-    if abs(prev_v) < 1e-6:
+    prev_v = finite_float(prev_row.get(field))
+    if prev_v is None or abs(prev_v) < 1e-6:
         return None
-    return round((float(cur_v) - prev_v) / abs(prev_v) * 100.0, 2)
+    return round((cur_v - prev_v) / abs(prev_v) * 100.0, 2)
 
 
 def _format_report_period(dt: str) -> str:

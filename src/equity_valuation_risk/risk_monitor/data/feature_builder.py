@@ -12,7 +12,7 @@ from equity_valuation_risk.risk_monitor.engine.registry import FeatureRegistry, 
 from equity_valuation_risk.risk_monitor.engine.security_normalizer import SecurityInfo, normalize_security
 from .akshare_adapter import AkShareAdapter
 from .lixinger_adapter import LixingerAdapter
-from equity_valuation_risk.common.numerics import safe_float
+from equity_valuation_risk.common.numerics import finite_float, safe_float
 
 
 @dataclass
@@ -51,11 +51,16 @@ class FeatureBuilder:
         external_features: dict[str, dict[str, Any]] | None = None,
     ) -> dict[str, SecurityFeatureBundle]:
         """Build feature bundles for all securities with batch API calls and fault isolation."""
-        sec_infos: list[SecurityInfo] = [normalize_security(w) for w in watchlist]
+        sec_infos: list[SecurityInfo] = []
+        batch_errors: list[str] = []
+        for w in watchlist:
+            try:
+                sec_infos.append(normalize_security(w))
+            except Exception as exc:
+                batch_errors.append(f"normalize_security({w!r}) failed: {exc}")
         codes = [s.code for s in sec_infos]
 
         # Batch fetch Lixinger endpoints first (1 call per 50 codes instead of N calls)
-        batch_errors: list[str] = []
         basic_map = self._safe_call(lambda: self.lixinger.fetch_company_basic(codes), {}, batch_errors, "company_basic")
         fund_map = self._safe_call(
             lambda: self.lixinger.fetch_fundamental(codes, as_of_date, basic_map=basic_map),
@@ -122,9 +127,15 @@ class FeatureBuilder:
             self._populate_pledge_features(bundle)
             self._populate_margin_features(bundle, float_mc)
             self._populate_shareholder_features(bundle)
-            self._populate_block_deal_features(bundle)
-            self._populate_announcement_and_compliance_features(bundle)
-            self._populate_lockup_and_depth_features(bundle)
+            for _pop_name, _pop_fn in (
+                ("block_deal", self._populate_block_deal_features),
+                ("announcement_compliance", self._populate_announcement_and_compliance_features),
+                ("lockup_depth", self._populate_lockup_and_depth_features),
+            ):
+                try:
+                    _pop_fn(bundle)
+                except Exception as exc:
+                    bundle.errors.append(f"{_pop_name}({enriched.symbol}) failed: {exc}")
 
             # 6. Merge externally injected features (offline fixtures / custom overrides take precedence)
             override = ext.get(enriched.symbol) or ext.get(enriched.code) or ext.get(info.raw)
@@ -612,16 +623,15 @@ class FeatureBuilder:
                     val = r.get("解禁市值", r.get("unlock_value", 0))
                 total_val += safe_float(val, 0)
                 ratio_pct = r.get("占解禁前流通市值比例")
-                if ratio_pct is not None and ratio_pct != "":
-                    rv = float(ratio_pct)
+                rv_pct = finite_float(ratio_pct)
+                if rv_pct is not None:
                     # EastMoney/AkShare percentage column is always in percent (e.g. 0.8 = 0.8%)
-                    total_ratio += rv / 100.0
+                    total_ratio += rv_pct / 100.0
                     has_ratio = True
                 else:
-                    ratio_dec = r.get("unlock_ratio_90d")
-                    if ratio_dec is not None and ratio_dec != "":
-                        rv = float(ratio_dec)
-                        total_ratio += rv / 100.0 if rv > 1.0 else rv
+                    rv_dec = finite_float(r.get("unlock_ratio_90d"))
+                    if rv_dec is not None:
+                        total_ratio += rv_dec / 100.0 if rv_dec > 1.0 else rv_dec
                         has_ratio = True
                 utype = str(r.get("限售股类型", ""))
                 if "首发原股东" in utype or "首发战略配售" in utype:

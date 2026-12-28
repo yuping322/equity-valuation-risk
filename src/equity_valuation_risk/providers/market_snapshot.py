@@ -212,7 +212,11 @@ def _load_or_update_daily_52w_qfq(
     if cache_path and cache_path.exists():
         try:
             raw = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict) and isinstance(raw.get("stocks"), dict):
+            if (
+                isinstance(raw, dict)
+                and isinstance(raw.get("stocks"), dict)
+                and (raw.get("as_of") in (None, as_of_iso[:10]))
+            ):
                 return raw["stocks"], safe_int(raw.get("days_loaded"), 0)
         except (OSError, ValueError, TypeError, json.JSONDecodeError):
             pass
@@ -411,11 +415,11 @@ def _index_pit_by_stock_end(
     idx: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
         ts_code = str(r.get("ts_code") or "").strip().upper()
-        rt = str(r.get("report_type") or "").strip()
-        if rt and rt != "1":
+        rt = r.get("report_type")
+        if rt is not None and str(rt).strip() not in ("", "1"):
             continue
         end = _norm_ymd(r.get("end_date"))
-        ann = _norm_ymd(r.get("ann_date") or r.get("f_ann_date"))
+        ann = _norm_ymd(r.get("f_ann_date") or r.get("ann_date"))
         if not ts_code or not end or not ann or ann > cutoff_ymd:
             continue
         uf = _update_flag_rank(r)

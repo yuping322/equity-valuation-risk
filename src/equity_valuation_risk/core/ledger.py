@@ -278,19 +278,29 @@ class FinancialPeriod:
             "restatement_reason",
             *optional_float_fields,
         }
+        def _is_non_finite_input(val: Any) -> bool:
+            if isinstance(val, bool):
+                return True
+            if isinstance(val, (int, float)):
+                return not math.isfinite(float(val))
+            if isinstance(val, str):
+                s = val.strip()
+                if s:
+                    try:
+                        return not math.isfinite(float(s))
+                    except ValueError:
+                        return False
+            return False
+
         sanitized_non_finite: list[str] = []
         for f in fields(self):
             raw_val = getattr(self, f.name)
             if f.name in optional_float_fields:
-                if isinstance(raw_val, bool) or (
-                    isinstance(raw_val, (int, float)) and not math.isfinite(float(raw_val))
-                ):
+                if _is_non_finite_input(raw_val):
                     sanitized_non_finite.append(f.name)
                 setattr(self, f.name, _safe_optional_float(raw_val))
             elif f.name not in non_float_fields:
-                if isinstance(raw_val, bool) or (
-                    isinstance(raw_val, (int, float)) and not math.isfinite(float(raw_val))
-                ):
+                if _is_non_finite_input(raw_val):
                     sanitized_non_finite.append(f.name)
                 setattr(self, f.name, _safe_float(raw_val, 0.0))
         self._sanitized_non_finite_fields: tuple[str, ...] = tuple(sanitized_non_finite)

@@ -28,7 +28,10 @@ def _eval_dcf_per_share(
     override_growth_shift: Optional[float] = None,
 ) -> Optional[float]:
     """Run calc_dcf on a cloned assumptions dict and return implied price per share."""
-    if not diluted_shares or diluted_shares <= 0:
+    from equity_valuation_risk.common.numerics import finite_float as _ff
+
+    _shares = _ff(diluted_shares)
+    if _shares is None or _shares <= 0:
         return None
 
     assump = copy.deepcopy(base_assumptions)
@@ -62,17 +65,22 @@ def _eval_dcf_per_share(
     if override_terminal_growth is not None:
         assump["terminal_growth"] = override_terminal_growth
 
-    wacc_val = assump.get("wacc")
-    tg_val = assump.get("terminal_growth", 0.025)
-    if wacc_val is not None and tg_val is not None and float(wacc_val) <= float(tg_val) + 0.0025:
+    wacc_val = _ff(assump.get("wacc"))
+    tg_val = _ff(assump.get("terminal_growth", 0.025))
+    if assump.get("wacc") is not None and wacc_val is None:
+        return None
+    if assump.get("terminal_growth") is not None and tg_val is None:
+        return None
+    if wacc_val is not None and tg_val is not None and wacc_val <= tg_val + 0.0025:
         return None
 
     issues = issues_cls()
     res = calc_dcf_fn(model_financials, model_balance_sheet, assump, issues)
-    eq = res.get("equity_value")
+    eq = _ff(res.get("equity_value"))
     if eq is None:
         return None
-    return float(eq) / float(diluted_shares)
+    px = eq / _shares
+    return px if math.isfinite(px) else None
 
 
 def _bisect_bracket(
@@ -96,7 +104,7 @@ def _bisect_bracket(
     for _ in range(max_iter):
         mid = 0.5 * (a + b)
         vm = fn(mid)
-        if vm is None:
+        if vm is None or not math.isfinite(vm):
             return None, "UNSOLVABLE"
         fm = vm - target
         if abs(fm) <= max(1e-4, abs(target) * 1e-5) or abs(b - a) <= tol:
@@ -105,7 +113,13 @@ def _bisect_bracket(
             a, fa = mid, fm
         else:
             b, fb = mid, fm
-    return 0.5 * (a + b), "SOLVED"
+    mid_final = 0.5 * (a + b)
+    vm_final = fn(mid_final)
+    if vm_final is None or not math.isfinite(vm_final):
+        return None, "UNSOLVABLE"
+    if abs(vm_final - target) <= max(1e-3, abs(target) * 1e-3):
+        return mid_final, "SOLVED"
+    return None, "UNCONVERGED"
 
 
 def _bisect_solve(
@@ -445,8 +459,14 @@ def calc_historical_valuation_anchor(
 
     net_income = model_financials.get("net_income")
     ebitda = model_financials.get("ebitda")
+    from equity_valuation_risk.common.numerics import first_finite as _first_finite
+
     raw_bs = data.get("balance_sheet") or {}
-    book_value = raw_bs.get("book_value") or raw_bs.get("shareholders_equity") or model_balance_sheet.get("book_value")
+    book_value = _first_finite(
+        raw_bs.get("book_value"),
+        raw_bs.get("shareholders_equity"),
+        model_balance_sheet.get("book_value"),
+    )
     cash = safe_float(model_balance_sheet.get("cash"), 0.0)
     debt = safe_float(model_balance_sheet.get("debt"), 0.0)
     preferred = safe_float(model_balance_sheet.get("preferred"), 0.0)
@@ -479,24 +499,27 @@ def calc_historical_valuation_anchor(
         if _pct_val is not None:
             percentiles.append(_pct_val)
 
-        if not diluted_shares or float(diluted_shares) <= 0:
+        _shares = _ff(diluted_shares)
+        if _shares is None or _shares <= 0:
             return entry
 
+        _ni_val = _ff(net_income)
+        _bv_val = _ff(book_value)
+        _ebitda_val = _ff(ebitda)
         for q in ("p25", "p50", "p75", "p90"):
-            mult = stats.get(q)
-            if mult is None or float(mult) <= 0:
+            mult = _ff(stats.get(q))
+            if mult is None or mult <= 0:
                 continue
-            mult = float(mult)
             px = None
-            if metric_key == "pe_ttm" and net_income and float(net_income) > 0:
-                px = (float(net_income) * mult) / float(diluted_shares)
-            elif metric_key == "pb" and book_value and float(book_value) > 0:
-                px = (float(book_value) * mult) / float(diluted_shares)
-            elif metric_key == "ev_ebitda" and ebitda and float(ebitda) > 0:
-                ev = float(ebitda) * mult
+            if metric_key == "pe_ttm" and _ni_val is not None and _ni_val > 0:
+                px = (_ni_val * mult) / _shares
+            elif metric_key == "pb" and _bv_val is not None and _bv_val > 0:
+                px = (_bv_val * mult) / _shares
+            elif metric_key == "ev_ebitda" and _ebitda_val is not None and _ebitda_val > 0:
+                ev = _ebitda_val * mult
                 eq = ev - net_debt - preferred - minority + non_op
-                px = eq / float(diluted_shares)
-            if px is not None and px > 0:
+                px = eq / _shares
+            if px is not None and math.isfinite(px) and px > 0:
                 entry[f"implied_price_{q}"] = round(px, 2)
 
         return entry

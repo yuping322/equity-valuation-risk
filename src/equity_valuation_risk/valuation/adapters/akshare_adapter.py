@@ -305,13 +305,15 @@ class AkShareAdapter:
             def _g(col: str, _row: Any = r) -> Optional[float]:
                 return _to_float(_row.get(col))
 
+            from equity_valuation_risk.common.numerics import first_finite as _first_finite
+
             fs_rows.append({
                 "date": dt,
-                "revenue": _g("TOTAL_OPERATE_INCOME") or _g("OPERATE_INCOME"),
+                "revenue": _first_finite(_g("TOTAL_OPERATE_INCOME"), _g("OPERATE_INCOME")),
                 # Prioritize true COGS (OPERATE_COST) over TOTAL_OPERATE_COST (which includes SG&A/R&D/taxes)
-                "cost_of_revenue": _g("OPERATE_COST") or _g("TOTAL_OPERATE_COST"),
+                "cost_of_revenue": _first_finite(_g("OPERATE_COST"), _g("TOTAL_OPERATE_COST")),
                 "ebit": _g("OPERATE_PROFIT"),
-                "net_income": _g("PARENT_NETPROFIT") or _g("NETPROFIT"),
+                "net_income": _first_finite(_g("PARENT_NETPROFIT"), _g("NETPROFIT")),
                 "income_tax": _g("INCOME_TAX"),
                 "cash": _g("MONETARYFUNDS"),
                 "short_term_debt": _g("SHORT_LOAN"),
@@ -320,7 +322,7 @@ class AkShareAdapter:
                 "bonds_payable": _g("BOND_PAYABLE"),
                 "lease_liabilities": _g("LEASE_LIAB"),
                 "minority_interest": _g("MINORITY_EQUITY"),
-                "book_value": _g("TOTAL_PARENT_EQUITY") or _g("TOTAL_EQUITY"),
+                "book_value": _first_finite(_g("TOTAL_PARENT_EQUITY"), _g("TOTAL_EQUITY")),
                 "receivables": _g("ACCOUNTS_RECE"),
                 "inventory": _g("INVENTORY"),
                 "payables": _g("ACCOUNTS_PAYABLE"),

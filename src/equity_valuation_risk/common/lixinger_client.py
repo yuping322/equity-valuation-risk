@@ -29,7 +29,10 @@ def _read_token_cfg(path: Path) -> str:
         return ""
     if txt.startswith("["):
         cp = configparser.ConfigParser()
-        cp.read_string(txt)
+        try:
+            cp.read_string(txt)
+        except configparser.Error:
+            return ""
         return cp.get("lixinger", "token", fallback="").strip()
     return txt.splitlines()[0].strip()
 
@@ -110,7 +113,10 @@ def query_json(
     try:
         resp = sess.post(url, json=payload, headers=headers, timeout=timeout)
         resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise RuntimeError(f"Lixinger API returned non-JSON body ({endpoint}): {exc}") from exc
         return data if isinstance(data, dict) else {"code": -1, "data": data}
     finally:
         if owns_session:

@@ -738,8 +738,12 @@ def construct_decorrelated_portfolio(
 
     # Step 1: Pairwise Pearson correlation clustering
     if returns_matrix:
-        tickers = [c["ticker"] for c in enriched]
-        by_ticker = {c["ticker"]: c for c in enriched}
+        by_ticker: dict[str, dict[str, Any]] = {}
+        for c in enriched:
+            t_key = c["ticker"]
+            if t_key not in by_ticker:
+                by_ticker[t_key] = c
+        tickers = list(by_ticker.keys())
         parent = {t: t for t in tickers}
 
         def find(x: str) -> str:

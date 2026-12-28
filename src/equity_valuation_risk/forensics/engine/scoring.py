@@ -652,8 +652,11 @@ def compute_fragility_score(payload: Dict[str, Any]) -> Tuple[Dict[str, float], 
     fragility = clamp(max(weighted + chain_amplifier - mitigants_credit + uncertainty_penalty, severe_floor))
 
     dq = payload.get("data_quality") or {}
-    if "missing_ratio" in dq and dq["missing_ratio"] is not None:
-        missing_ratio = float(dq["missing_ratio"])
+    from equity_valuation_risk.common.numerics import finite_float as _ff_mr
+
+    _mr = _ff_mr(dq.get("missing_ratio")) if "missing_ratio" in dq else None
+    if _mr is not None:
+        missing_ratio = clamp(_mr, 0.0, 1.0)
     else:
         expected_core = 5 if has_specialized_financial else (3 if profile == "FINANCIAL" else 8)
         present_core = sum(1 for k in points if dims[k] in ("FQ", "BS", "EX"))

@@ -40,15 +40,24 @@ _CMP_OPS = {
 }
 
 
+_DSL_STR_LITERAL_RE = re.compile(r"""("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""")
+
+
 def normalize_dsl_to_python(expr: str) -> str:
-    """Convert rule DSL operators (&&, ||, !, true, false) to valid Python syntax."""
-    s = expr.strip()
-    s = s.replace("&&", " and ").replace("||", " or ")
-    # Replace standalone '!' (not '!=') with ' not '
-    s = re.sub(r"!(?!=)", " not ", s)
-    s = re.sub(r"\btrue\b", "True", s)
-    s = re.sub(r"\bfalse\b", "False", s)
-    return s
+    """Convert rule DSL operators (&&, ||, !, true, false) to valid Python syntax without mutating string literals."""
+    parts = _DSL_STR_LITERAL_RE.split(expr.strip())
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            # Inside a quoted string literal: keep verbatim
+            out.append(part)
+        else:
+            seg = part.replace("&&", " and ").replace("||", " or ")
+            seg = re.sub(r"!(?!=)", " not ", seg)
+            seg = re.sub(r"\btrue\b", "True", seg)
+            seg = re.sub(r"\bfalse\b", "False", seg)
+            out.append(seg)
+    return "".join(out)
 
 
 def extract_expression_variables(expr: str) -> set[str]:

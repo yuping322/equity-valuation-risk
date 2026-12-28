@@ -244,15 +244,38 @@ def align_dividends_by_fiscal_year(dividends: Sequence[DividendRecord]) -> dict[
                 "records": [],
             },
         )
-        if rec.dividend_amount is not None:
-            bucket["total_dividend_amount"] += rec.dividend_amount
-        if rec.dividend_per_share is not None:
-            bucket["total_dividend_per_share"] += rec.dividend_per_share
-        if rec.ex_date or rec.payment_date:
+        is_exec = bool(rec.ex_date or rec.payment_date)
+        if is_exec:
             bucket["executed_count"] += 1
         else:
             bucket["proposed_only_count"] += 1
         bucket["records"].append(rec.to_dict())
+
+    from equity_valuation_risk.common.numerics import finite_float as _ff_div
+
+    # Sum without double-counting a board proposal when an executed record already covers the same fs_end_date & positive DPS
+    for bucket in grouped.values():
+        exec_keys: set[tuple[str, float]] = set()
+        for rdict in bucket["records"]:
+            if rdict.get("ex_date") or rdict.get("payment_date"):
+                _dps = _ff_div(rdict.get("dividend_per_share"))
+                if _dps is not None and _dps > 0:
+                    exec_keys.add((str(rdict.get("fs_end_date") or ""), round(_dps, 6)))
+        for rdict in bucket["records"]:
+            is_exec = bool(rdict.get("ex_date") or rdict.get("payment_date"))
+            _dps = _ff_div(rdict.get("dividend_per_share"))
+            if (
+                not is_exec
+                and _dps is not None
+                and _dps > 0
+                and (str(rdict.get("fs_end_date") or ""), round(_dps, 6)) in exec_keys
+            ):
+                continue
+            _amt = _ff_div(rdict.get("dividend_amount"))
+            if _amt is not None:
+                bucket["total_dividend_amount"] += _amt
+            if _dps is not None:
+                bucket["total_dividend_per_share"] += _dps
     return grouped
 
 
@@ -262,9 +285,15 @@ def summarize_share_dilution(
     end_date: str,
 ) -> dict[str, Any]:
     """Summarize cumulative share count change and classify dilution vs buyback/cancellation."""
+    s_cut = str(start_date)[:10]
+    e_cut = str(end_date)[:10]
     in_window = sorted(
-        [r for r in equity_changes if start_date <= r.effective_date <= end_date and r.capitalization is not None],
-        key=lambda r: r.effective_date,
+        [
+            r
+            for r in equity_changes
+            if r.effective_date and s_cut <= str(r.effective_date)[:10] <= e_cut and r.capitalization is not None
+        ],
+        key=lambda r: str(r.effective_date)[:10],
     )
     if len(in_window) < 2:
         return {

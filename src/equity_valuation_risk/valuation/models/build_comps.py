@@ -74,11 +74,15 @@ def _calc_multiple(
     if numerator is None or denominator is None:
         return None
 
-    num = _safe_float(numerator)
-    den = _safe_float(denominator)
+    from equity_valuation_risk.common.numerics import finite_float
 
-    # Exclude negative or near-zero denominators
-    if den < 0 or abs(den) < NEAR_ZERO:
+    num = finite_float(numerator)
+    den = finite_float(denominator)
+    if num is None or den is None:
+        return None
+
+    # Exclude non-positive / near-zero denominators and non-positive numerators (e.g. negative EV)
+    if num <= 0 or den <= 0 or abs(den) < NEAR_ZERO:
         return None
 
     return num / den
@@ -167,10 +171,12 @@ def build_comps(
         if defn is None:
             continue
         _, den_field, is_ev_based = defn
-        target_metric = _safe_float(target.get(den_field))
+        from equity_valuation_risk.common.numerics import finite_float
+
+        target_metric = finite_float(target.get(den_field))
         stats = summary_stats[m]
 
-        if abs(target_metric) < NEAR_ZERO or stats["count"] == 0:
+        if target_metric is None or target_metric <= NEAR_ZERO or stats["count"] == 0:
             implied_range[m] = {"low": None, "mid": None, "high": None, "metric": den_field, "is_ev_based": is_ev_based}
             continue
 

@@ -218,7 +218,10 @@ def _pick_pit_revision(
         pub_iso = _fmt_ymd_iso(row.get("f_ann_date") or row.get("ann_date"))
         if not pub_iso:
             continue
-        known_at = next_trading_day_open(pub_iso) if strict_next_day_pit else pub_iso
+        try:
+            known_at = next_trading_day_open(pub_iso) if strict_next_day_pit else pub_iso
+        except ValueError:
+            continue
         if not is_pit_available(known_at, as_of):
             continue
         enriched = dict(row)
@@ -233,7 +236,7 @@ def _pick_pit_revision(
         candidates.sort(
             key=lambda r: (
                 parse_update_flag(r.get("update_flag"), default=0),
-                _fmt_ymd_iso(r.get("ann_date") or r.get("f_ann_date")),
+                _fmt_ymd_iso(r.get("f_ann_date") or r.get("ann_date")),
             )
         )
         selected[end_iso] = candidates[-1]
@@ -347,7 +350,9 @@ class TushareProvider:
                     continue
                 raise TushareAPIError(api_name, code, msg)
 
-            data = resp.get("data") or {}
+            data = resp.get("data")
+            if not isinstance(data, dict):
+                break
             col_names = data.get("fields") or []
             items = data.get("items") or []
             page_rows = [dict(zip(col_names, row, strict=False)) for row in items]
@@ -500,10 +505,19 @@ class TushareProvider:
         fi_sel, _ = _pick_pit_revision(fi_rows, cutoff, strict_next_day_pit=self.strict_next_day_pit)
 
         audit_by_end: dict[str, dict[str, Any]] = {}
-        for r in audit_rows:
+        for r in sorted(
+            audit_rows,
+            key=lambda x: (_fmt_ymd_iso(x.get("ann_date")), _fmt_ymd_iso(x.get("end_date"))),
+        ):
             ann_iso = _fmt_ymd_iso(r.get("ann_date"))
             end_iso = _fmt_ymd_iso(r.get("end_date"))
-            if not end_iso or (ann_iso and not is_pit_available(ann_iso, cutoff)):
+            if not end_iso or not ann_iso:
+                continue
+            try:
+                audit_known_at = next_trading_day_open(ann_iso) if self.strict_next_day_pit else ann_iso
+            except ValueError:
+                continue
+            if not is_pit_available(audit_known_at, cutoff):
                 continue
             audit_by_end[end_iso] = r
 
@@ -722,7 +736,7 @@ class TushareProvider:
             ttl_seconds=3600,
         )
         daily_rows = [
-            r for r in daily_rows if _fmt_ymd_iso(r.get("trade_date")) <= cutoff
+            r for r in daily_rows if (td := _fmt_ymd_iso(r.get("trade_date"))) and td <= cutoff
         ]
         daily_rows.sort(key=lambda r: _fmt_ymd_iso(r.get("trade_date")))
         market_data: dict[str, Any] | None = None
@@ -813,7 +827,7 @@ class TushareProvider:
                 and is_pit_available(end_d, cutoff)
             )
         ]
-        pledge_rows.sort(key=lambda r: _fmt_ymd_iso(r.get("end_date")))
+        pledge_rows.sort(key=lambda r: (_fmt_ymd_iso(r.get("end_date")), _fmt_ymd_iso(r.get("ann_date"))))
         pledge_ratio = 0.0
         if pledge_rows:
             pr, _ = parse_optional_float(pledge_rows[-1].get("pledge_ratio"))

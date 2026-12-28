@@ -169,19 +169,20 @@ class AlertStateStore:
             self._maybe_commit()
             return 0
 
+        cur_s = str(as_of_date or "")[:10]
         if row is None:
             new_streak = 1
-        elif row["last_as_of_date"] == as_of_date:
+        elif str(row["last_as_of_date"] or "")[:10] == cur_s:
             new_streak = int(row["streak_days"])
         else:
             prev_s = str(row["last_as_of_date"] or "")[:10]
-            cur_s = str(as_of_date or "")[:10]
             try:
                 delta_days = (_dt_date.fromisoformat(cur_s) - _dt_date.fromisoformat(prev_s)).days
             except ValueError:
-                delta_days = 1
-            if delta_days < 0:
-                # Stale/out-of-order replay: do not inflate streak or overwrite newer date
+                # Fail-closed on corrupt date: do not artificially inflate streak
+                return int(row["streak_days"])
+            if delta_days <= 0:
+                # Same-day or stale/out-of-order replay: do not inflate streak or overwrite newer date
                 return int(row["streak_days"])
             elif delta_days > 14:
                 # Non-consecutive gap (> 2 calendar weeks): restart streak
@@ -196,7 +197,7 @@ class AlertStateStore:
             ON CONFLICT(security_id, rule_id, condition_key)
             DO UPDATE SET streak_days = excluded.streak_days, last_as_of_date = excluded.last_as_of_date
             """,
-            (security_id, rule_id, condition_key, new_streak, as_of_date),
+            (security_id, rule_id, condition_key, new_streak, cur_s),
         )
         self._maybe_commit()
         return new_streak
@@ -416,7 +417,7 @@ class AlertStateStore:
             DO UPDATE SET
                 state = excluded.state,
                 severity = excluded.severity,
-                last_triggered_at = excluded.last_triggered_at,
+                last_triggered_at = COALESCE(excluded.last_triggered_at, alert_states.last_triggered_at),
                 last_notified_at = excluded.last_notified_at,
                 updated_at = excluded.updated_at,
                 payload_json = excluded.payload_json,

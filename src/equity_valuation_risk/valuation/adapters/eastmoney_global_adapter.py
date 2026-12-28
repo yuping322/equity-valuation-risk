@@ -280,7 +280,12 @@ def compute_fx_multiplier(
 
     rates = dict(_DEFAULT_FX_RATES)
     if fx_rates:
-        rates.update({k: float(v) for k, v in fx_rates.items() if v and float(v) > 0})
+        from equity_valuation_risk.common.numerics import finite_float as _ff_fx
+
+        for _k, _v in fx_rates.items():
+            _fv = _ff_fx(_v)
+            if _fv is not None and _fv > 0:
+                rates[_k] = _fv
 
     # Convert src -> USD -> dst (with direct HKD/CNY shortcut when available)
     if src == "CNY" and dst == "HKD":
@@ -1703,8 +1708,9 @@ class EastMoneyGlobalAdapter:
                 fs_rows[-1]["book_value"] = round(reconciled_mc / q_pb, 2)
 
         latest_candle: Dict[str, Any] = {}
-        if q.get("price") is not None and float(q["price"]) > 0:
-            latest_candle = {"date": q.get("price_date") or shanghai_today_iso(), "close": float(q["price"])}
+        _q_px = _to_float(q.get("price"))
+        if _q_px is not None and _q_px > 0:
+            latest_candle = {"date": q.get("price_date") or shanghai_today_iso(), "close": _q_px}
         else:
             fetch_warnings.append("Missing latest price from quote endpoint.")
 

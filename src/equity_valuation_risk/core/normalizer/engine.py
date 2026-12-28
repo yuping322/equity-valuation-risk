@@ -364,7 +364,7 @@ def _select_normalization_windows(
                     period_start=f"{year}-01-01",
                     period_end=period_end,
                     basis=basis,
-                    value=float(p.ocf) - float(p.capex),
+                    value=float(p.ocf) - abs(float(p.capex)),
                     unit="CNY",
                     status="reported",
                     published_at=known_iso,

@@ -337,7 +337,9 @@ def _check_scores(verdict: Dict[str, Any], case_dir: Path) -> List[Issue]:
                 )
             )
 
-    overall = scores.get("overall")
+    from equity_valuation_risk.common.numerics import finite_float as _ff_qa
+
+    overall = _ff_qa(scores.get("overall"))
     grade = verdict_block.get("grade")
     if overall is not None and grade is not None:
         if grade not in VALID_GRADES:
@@ -2194,18 +2196,24 @@ def run_qa(
             st_obj = json.loads(st_path.read_text(encoding="utf-8"))
             ic_rec = str(st_obj.get("ic_recommendation") or "").strip().upper()
             if ic_rec in _BULL_IC_RATINGS:
+                from equity_valuation_risk.common.numerics import finite_float as _ff_veto
+
                 val_up_pct = None
                 val_p = case_path / "valuation_v10_4_result.json"
                 snap_p = case_path / "batch_v10_4_snapshot.json"
-                if val_p.exists():
-                    v_obj = json.loads(val_p.read_text(encoding="utf-8"))
-                    u = (v_obj.get("market_outputs") or {}).get("upside")
-                    if u is not None:
-                        val_up_pct = float(u) * 100.0
-                elif snap_p.exists():
-                    s_obj = json.loads(snap_p.read_text(encoding="utf-8"))
-                    if s_obj.get("upside_pct") is not None:
-                        val_up_pct = float(s_obj["upside_pct"])
+                try:
+                    if val_p.exists():
+                        v_obj = json.loads(val_p.read_text(encoding="utf-8"))
+                        u = _ff_veto((v_obj.get("market_outputs") or {}).get("upside")) if isinstance(v_obj, dict) else None
+                        if u is not None:
+                            val_up_pct = u * 100.0
+                    elif snap_p.exists():
+                        s_obj = json.loads(snap_p.read_text(encoding="utf-8"))
+                        u_pct = _ff_veto(s_obj.get("upside_pct")) if isinstance(s_obj, dict) else None
+                        if u_pct is not None:
+                            val_up_pct = u_pct
+                except Exception:
+                    val_up_pct = None
                 if val_up_pct is not None and val_up_pct < 0.0:
                     all_issues.append(
                         Issue(

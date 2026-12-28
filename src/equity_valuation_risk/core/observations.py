@@ -103,7 +103,10 @@ def resolve_date_only_known_at(
     except ValueError:
         return None
 
-    ingested_dt = _parse_iso_datetime(ingested_at, default_tz=UTC)
+    try:
+        ingested_dt = _parse_iso_datetime(ingested_at, default_tz=UTC)
+    except ValueError:
+        return None
     known_dt = max(conservative_published_dt, ingested_dt)
     return known_dt.astimezone(CST).isoformat()
 

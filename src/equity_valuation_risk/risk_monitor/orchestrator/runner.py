@@ -129,11 +129,19 @@ def parse_portfolio(raw: str | None) -> dict[str, PortfolioHolding]:
             n = finite_float(item.get("notional_cny", 0.0))
             if w is None or n is None or w < 0 or n < 0:
                 raise ValueError(f"组合权重与金额不能为负且必须为有限数: {sec.symbol} (weight={item.get('weight')}, notional={item.get('notional_cny')})")
-            holdings[sec.symbol] = PortfolioHolding(
-                security_id=sec.symbol,
-                weight=w,
-                notional_cny=n,
-            )
+            prev_h = holdings.get(sec.symbol)
+            if prev_h is not None:
+                holdings[sec.symbol] = PortfolioHolding(
+                    security_id=sec.symbol,
+                    weight=prev_h.weight + w,
+                    notional_cny=prev_h.notional_cny + n,
+                )
+            else:
+                holdings[sec.symbol] = PortfolioHolding(
+                    security_id=sec.symbol,
+                    weight=w,
+                    notional_cny=n,
+                )
     elif isinstance(items, dict):
         for k, v in items.items():
             sec = normalize_security(str(k))
@@ -147,11 +155,19 @@ def parse_portfolio(raw: str | None) -> dict[str, PortfolioHolding]:
                 n = 0.0
             if w is None or n is None or w < 0 or n < 0:
                 raise ValueError(f"组合权重与金额不能为负且必须为有限数: {sec.symbol} (weight={w}, notional={n})")
-            holdings[sec.symbol] = PortfolioHolding(
-                security_id=sec.symbol,
-                weight=w,
-                notional_cny=n,
-            )
+            prev_h = holdings.get(sec.symbol)
+            if prev_h is not None:
+                holdings[sec.symbol] = PortfolioHolding(
+                    security_id=sec.symbol,
+                    weight=prev_h.weight + w,
+                    notional_cny=prev_h.notional_cny + n,
+                )
+            else:
+                holdings[sec.symbol] = PortfolioHolding(
+                    security_id=sec.symbol,
+                    weight=w,
+                    notional_cny=n,
+                )
     return holdings
 
 
@@ -304,15 +320,41 @@ class RiskMonitorOrchestrator:
 
                 with state_store.transaction():
                   for rule, trig_action, debounce in scheduled:
-                    eval_res = self.evaluator.evaluate_rule(
-                        rule=rule,
-                        security_id=sym,
-                        as_of_date=cfg.as_of_date,
-                        raw_features=expanded_features,
-                        event_flags=event_flags_by_sec.get(sym, set()),
-                        sustain_checker=state_store.record_sustain_check,
-                        pre_expanded=True,
-                    )
+                    try:
+                        eval_res = self.evaluator.evaluate_rule(
+                            rule=rule,
+                            security_id=sym,
+                            as_of_date=cfg.as_of_date,
+                            raw_features=expanded_features,
+                            event_flags=event_flags_by_sec.get(sym, set()),
+                            sustain_checker=state_store.record_sustain_check,
+                            pre_expanded=True,
+                        )
+                    except Exception as exc:
+                        _rid = str(rule.get("rule_id") or rule.get("id") or "UNKNOWN")
+                        _sev_raw = rule.get("severity")
+                        _sev = (
+                            str(_sev_raw.get("default_level", "medium"))
+                            if isinstance(_sev_raw, dict)
+                            else str(_sev_raw or "medium")
+                        )
+                        _logic_raw = rule.get("logic")
+                        _logic: dict[str, Any] = _logic_raw if isinstance(_logic_raw, dict) else {}
+                        warnings.append(f"rule {_rid} failed on {sym}: {exc}")
+                        eval_res = RuleEvalResult(
+                            rule_id=_rid,
+                            security_id=sym,
+                            as_of_date=cfg.as_of_date,
+                            risk_dimensions=list(rule.get("risk_dimensions") or []),
+                            rule_type=str(rule.get("rule_type", "single_dimension")),
+                            status="degraded",
+                            triggered=False,
+                            severity=_sev,
+                            confidence=0.0,
+                            thesis=str(_logic.get("explain_template") or rule.get("thesis") or ""),
+                            trigger_logic=str(_logic.get("expression") or rule.get("trigger_logic") or ""),
+                            degraded_reason=f"规则求值异常已降级隔离: {exc}",
+                        )
                     sec_results.append(eval_res)
                     all_results.append(eval_res)
 
@@ -376,16 +418,38 @@ class RiskMonitorOrchestrator:
                 per_security_features=per_sec_features,
                 as_of_date=cfg.as_of_date,
             )
-            for prule in stage3_rules:
-                pres = self.evaluator.evaluate_rule(
-                    rule=prule,
-                    security_id="PORTFOLIO",
-                    as_of_date=cfg.as_of_date,
-                    raw_features=port_features,
-                    sustain_checker=state_store.record_sustain_check,
+            with state_store.transaction():
+              for prule in stage3_rules:
+                try:
+                    pres = self.evaluator.evaluate_rule(
+                        rule=prule,
+                        security_id="PORTFOLIO",
+                        as_of_date=cfg.as_of_date,
+                        raw_features=port_features,
+                        sustain_checker=state_store.record_sustain_check,
+                    )
+                except Exception as exc:
+                    _prid = prule.get("rule_id") or prule.get("id") or "?"
+                    warnings.append(f"portfolio rule {_prid} failed: {exc}")
+                    degraded_count += 1
+                    continue
+                if pres.status == "degraded":
+                    degraded_count += 1
+                    missing_fields_global.update(pres.missing_fields)
+                    continue
+                ptrans = state_store.apply_evaluation(
+                    eval_result=pres,
+                    trigger_action="recompute",
                 )
                 if pres.triggered:
                     pad = pres.to_alert_dict()
+                    pad["state_transition"] = {
+                        "prev_state": ptrans.prev_state,
+                        "new_state": ptrans.new_state,
+                        "should_notify": ptrans.should_notify,
+                        "debounced": ptrans.debounced,
+                        "reason": ptrans.reason,
+                    }
                     portfolio_alerts.append(pad)
                     alerts_out.append(pad)
 

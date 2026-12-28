@@ -61,11 +61,11 @@ def run_pit_replay(
             {a["rule_id"] for a in res.get("alerts", []) if a.get("triggered")}
         )
         expected_set = set(c.expected_triggered_rules)
-        hit = (
-            bool(expected_set.intersection(triggered_ids))
-            if expected_set
-            else bool(triggered_ids)
-        )
+        if c.is_positive_event:
+            hit = bool(expected_set.intersection(triggered_ids)) if expected_set else bool(triggered_ids)
+        else:
+            # For negative events, ANY unexpected trigger is a false positive
+            hit = bool(triggered_ids)
 
         if c.is_positive_event:
             if hit:

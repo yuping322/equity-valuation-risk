@@ -77,11 +77,15 @@ def run_batch(
     outdir.mkdir(parents=True, exist_ok=True)
     rows: List[Dict[str, Any]] = []
 
+    seen_dirs: dict[str, int] = {}
     for item in targets:
         sym = item.get("symbol") or "UNKNOWN"
         mkt = item.get("market", "CN")
         inp_path = item.get("input_path")
-        item_dir = outdir / sym.replace("/", "_")
+        base_name = sym.replace("/", "_")
+        seen_dirs[base_name] = seen_dirs.get(base_name, 0) + 1
+        dir_name = base_name if seen_dirs[base_name] == 1 else f"{base_name}_{seen_dirs[base_name]}"
+        item_dir = outdir / dir_name
         try:
             if inp_path:
                 data = json.loads(Path(inp_path).read_text(encoding="utf-8"))

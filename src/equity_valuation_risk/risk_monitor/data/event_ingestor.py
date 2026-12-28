@@ -94,12 +94,14 @@ class EventIngestor:
         lookback_days = 1 if event_window == "24h" else 3
         sources_set = set(allowed_sources or ["announcement", "news", "market_anomaly", "filing_update"])
         events: list[NormalizedEvent] = []
+        self.last_errors: list[str] = []
 
         for code, symbol in codes_to_symbol.items():
             if "announcement" in sources_set or "filing_update" in sources_set:
                 try:
                     anns = self.lixinger.fetch_announcements(code, as_of_date, lookback_days=lookback_days)
-                except Exception:
+                except Exception as exc:
+                    self.last_errors.append(f"fetch_announcements({symbol}) failed: {exc}")
                     anns = []
                 for ann in anns:
                     title = str(ann.get("linkText") or ann.get("title") or ann.get("name") or "")
@@ -121,7 +123,8 @@ class EventIngestor:
             if "market_anomaly" in sources_set:
                 try:
                     abns = self.lixinger.fetch_trading_abnormal(code, as_of_date, lookback_days=lookback_days)
-                except Exception:
+                except Exception as exc:
+                    self.last_errors.append(f"fetch_trading_abnormal({symbol}) failed: {exc}")
                     abns = []
                 for abn in abns:
                     title = str(abn.get("reason") or abn.get("title") or "交易异常波动")

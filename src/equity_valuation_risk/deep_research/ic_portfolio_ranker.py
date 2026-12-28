@@ -446,7 +446,13 @@ def evaluate_case_for_ic(case_dir: str | Path) -> ICRankedCandidate:
 
 def rank_ic_portfolio(case_dirs: Sequence[str | Path]) -> dict[str, Any]:
     """Rank a batch of audited research cases into actionable buy-side decision tiers."""
-    candidates = [evaluate_case_for_ic(d) for d in case_dirs]
+    candidates = []
+    failed_cases: list[dict[str, str]] = []
+    for d in case_dirs:
+        try:
+            candidates.append(evaluate_case_for_ic(d))
+        except Exception as exc:
+            failed_cases.append({"case_dir": str(d), "error": f"{type(exc).__name__}: {exc}"})
     tier_order = {
         "TIER_A_CORE_BUY": 0,
         "TIER_B_ACCUMULATE": 1,
@@ -459,8 +465,11 @@ def rank_ic_portfolio(case_dirs: Sequence[str | Path]) -> dict[str, Any]:
     for c in candidates:
         tier_counts[c.decision_tier] = tier_counts.get(c.decision_tier, 0) + 1
 
-    return {
+    out: dict[str, Any] = {
         "total_cases": len(candidates),
         "tier_counts": tier_counts,
         "ranked_candidates": [c.to_dict() for c in candidates],
     }
+    if failed_cases:
+        out["failed_cases"] = failed_cases
+    return out

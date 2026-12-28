@@ -350,8 +350,10 @@ class EastMoneyProvider:
     def _fetch_company_survey(self, em_code: str, warnings: list[str]) -> dict[str, Any]:
         try:
             res = self._get_cached_json(EMWEB_SURVEY_URL, {"code": em_code}, ttl_seconds=43200)
-            jbzl = (res.get("jbzl") or [{}])[0] if isinstance(res, dict) else {}
-            return jbzl if isinstance(jbzl, dict) else {}
+            raw_jbzl = res.get("jbzl") if isinstance(res, dict) else None
+            if isinstance(raw_jbzl, list) and raw_jbzl and isinstance(raw_jbzl[0], dict):
+                return raw_jbzl[0]
+            return raw_jbzl if isinstance(raw_jbzl, dict) else {}
         except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
             warnings.append(f"eastmoney:CompanySurvey failed: {exc}")
             return {}
@@ -555,8 +557,8 @@ class EastMoneyProvider:
                 raw_dates = rd.get("data") if isinstance(rd, dict) else None
                 dlist = [
                     str(x["REPORT_DATE"])[:10]
-                    for x in (raw_dates or [])[:lookback_quarters]
-                    if x.get("REPORT_DATE")
+                    for x in (raw_dates if isinstance(raw_dates, list) else [])[:lookback_quarters]
+                    if isinstance(x, dict) and x.get("REPORT_DATE")
                 ]
                 if not dlist:
                     continue
@@ -643,13 +645,13 @@ class EastMoneyProvider:
             return ("2", "3", "1", "4")
         if "证券" in text or "券商" in text:
             return ("1", "3", "2", "4")
-        return ("3", "2", "1", "4")
+        return ("4", "3", "2", "1")
 
     def _keep_pit(self, notice_date: str, period_end: str, as_of: str) -> bool:
         """Strictly prioritize NOTICE_DATE over REPORT_DATE for PIT cutoff."""
         pit_dt = notice_date or period_end
         if not pit_dt:
-            return True
+            return False
         if self.strict_next_day_pit:
             try:
                 avail = next_trading_day_open(pit_dt)
@@ -845,20 +847,35 @@ class EastMoneyProvider:
             if used_sina_f10:
                 data_sources.append("sina_f10")
 
-        # Merge statements by REPORT_DATE
+        # Merge statements by REPORT_DATE, sorting by NOTICE_DATE ascending so latest restatement wins
         by_dt: dict[str, dict[str, Any]] = {}
         for src in (inc_list, bs_list, cf_list):
-            for row in src:
-                if not isinstance(row, dict):
-                    continue
+            valid_rows = [r for r in src if isinstance(r, dict)]
+            valid_rows.sort(
+                key=lambda r: (
+                    str(r.get("REPORT_DATE") or "")[:10],
+                    str(r.get("NOTICE_DATE") or "")[:10],
+                )
+            )
+            for row in valid_rows:
                 dt = str(row.get("REPORT_DATE") or "")[:10]
                 if len(dt) < 10:
+                    continue
+                row_notice = str(row.get("NOTICE_DATE") or "")[:10]
+                if not self._keep_pit(row_notice, dt, str(as_of).strip()):
                     continue
                 if not name and row.get("SECURITY_NAME_ABBR"):
                     name = str(row["SECURITY_NAME_ABBR"]).strip()
                 merged = by_dt.setdefault(dt, {"REPORT_DATE": dt})
                 for k, v in row.items():
-                    if v is not None and (k not in merged or merged[k] is None):
+                    if v is None:
+                        continue
+                    if k == "NOTICE_DATE":
+                        new_nd = str(v)[:10]
+                        old_nd = str(merged.get("NOTICE_DATE") or "")[:10]
+                        if not old_nd or new_nd > old_nd:
+                            merged[k] = v
+                    else:
                         merged[k] = v
 
         # Strict PIT filtering prioritizing NOTICE_DATE over REPORT_DATE

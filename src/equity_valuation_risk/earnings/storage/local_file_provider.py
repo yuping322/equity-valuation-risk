@@ -16,7 +16,9 @@ from equity_valuation_risk.common.numerics import safe_int, safe_float
 def _opt_float(val: Any) -> float | None:
     if val is None or val == "":
         return None
-    return float(val)
+    from equity_valuation_risk.common.numerics import finite_float
+
+    return finite_float(val)
 
 
 def _opt_bool(val: Any, default: bool = False) -> bool:
@@ -111,7 +113,7 @@ def load_snapshots_from_file(path: str | Path) -> list[EarningsEventSnapshot]:
         records = raw["events"] if isinstance(raw, dict) and "events" in raw else raw
         if not isinstance(records, list):
             raise ValueError("JSON 输入必须为数组或包含 'events' 数组的对象")
-        return [parse_snapshot_record(r) for r in records]
+        return [parse_snapshot_record(r) for r in records if isinstance(r, dict)]
 
     if suffix == ".csv":
         with file_path.open("r", encoding="utf-8", newline="") as fp:

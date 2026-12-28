@@ -99,7 +99,11 @@ def refresh_case_prices(
             skipped.append({"case_dir": str(cdir), "reason": "missing ledger.json"})
             continue
 
-        ledger_data = json.loads(led_path.read_text(encoding="utf-8"))
+        try:
+            ledger_data = json.loads(led_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            skipped.append({"case_dir": str(cdir), "reason": f"corrupt ledger.json: {exc}"})
+            continue
         if not isinstance(ledger_data, dict):
             skipped.append({"case_dir": str(cdir), "reason": "invalid ledger.json"})
             continue

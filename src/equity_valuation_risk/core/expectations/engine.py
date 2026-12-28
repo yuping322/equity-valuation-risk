@@ -306,16 +306,17 @@ def evaluate_expectations(
         implied_5y_fcf_cagr = None
         dcf_note = None
     else:
-        enterprise_value = market_cap + normalized.clean_net_debt
+        enterprise_value = market_cap + clean_net_debt
+        clean_fcf_val = normalized.clean_fcf if math.isfinite(normalized.clean_fcf) else 0.0
         severe_wc_distortion = (
             allow_owner_earnings_fallback
-            and normalized.clean_nopat > 0.0
-            and normalized.clean_fcf < 0.25 * normalized.clean_nopat
+            and clean_nopat > 0.0
+            and clean_fcf_val < 0.25 * clean_nopat
         )
         if severe_wc_distortion:
             implied_5y_fcf_cagr, fallback_note = solve_implied_fcf_cagr(
                 target_ev=enterprise_value,
-                base_fcf=normalized.clean_nopat,
+                base_fcf=clean_nopat,
                 wacc=wacc,
                 fade_years=fade_years,
                 terminal_growth=terminal_growth,

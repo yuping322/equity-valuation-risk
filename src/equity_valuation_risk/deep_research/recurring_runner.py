@@ -230,8 +230,12 @@ def _load_valuation_targets(valuation_files: Sequence[str | Path]) -> dict[str, 
                     entry["valuation_as_of"] = val_as_of
                 targets[sym] = entry
                 bare = strip_exchange_suffix(sym)
-                if bare not in targets:
-                    targets[bare] = entry
+                if bare != sym:
+                    if bare not in targets:
+                        targets[bare] = entry
+                    elif targets[bare] is not entry:
+                        # Ambiguous bare code across multiple markets: disable bare fallback
+                        targets[bare] = {}
     return targets
 
 
@@ -634,8 +638,22 @@ def _append_observation_log(
         "grade_changes": len(diff_result.get("grade_changes") or []),
         "thesis_falsifications": len(diff_result.get("thesis_falsifications") or []),
     }
-    with open(hist_file, "a", encoding="utf-8") as f:
-        f.write(json.dumps(hist_row, ensure_ascii=False, allow_nan=False) + "\n")
+    # Idempotent upsert by as_of in run_history.jsonl (same-day reruns replace instead of duplicating)
+    kept_lines: list[str] = []
+    if hist_file.exists():
+        for raw_ln in hist_file.read_text(encoding="utf-8").splitlines():
+            s_ln = raw_ln.strip()
+            if not s_ln:
+                continue
+            try:
+                obj = json.loads(s_ln)
+                if isinstance(obj, dict) and obj.get("as_of") == as_of:
+                    continue
+            except json.JSONDecodeError:
+                pass
+            kept_lines.append(s_ln)
+    kept_lines.append(json.dumps(hist_row, ensure_ascii=False, allow_nan=False))
+    atomic_write_text(hist_file, "\n".join(kept_lines) + "\n")
 
     obs_file = snap_path / "observation_log.md"
     if not obs_file.exists():
@@ -660,8 +678,28 @@ def _append_observation_log(
                 f"(FQE `{item.get('curr_grade')}` / `{item.get('curr_ks')}`) | 复核结论：真买点 / 价值陷阱 — 备注："
             )
         block.append("")
-        with open(obs_file, "a", encoding="utf-8") as f:
-            f.write("\n".join(block) + "\n")
+        new_sec = "\n".join(block) + "\n"
+        existing_obs = obs_file.read_text(encoding="utf-8")
+        marker = f"## {as_of}\n"
+        if marker in existing_obs:
+            # Replace existing same-day section idempotently
+            start_idx = existing_obs.index(marker)
+            next_idx = existing_obs.find("\n## ", start_idx + len(marker))
+            if next_idx == -1:
+                updated_obs = existing_obs[:start_idx] + new_sec
+            else:
+                updated_obs = existing_obs[:start_idx] + new_sec + existing_obs[next_idx + 1 :]
+            atomic_write_text(obs_file, updated_obs)
+        else:
+            atomic_write_text(obs_file, existing_obs + new_sec)
+    else:
+        existing_obs = obs_file.read_text(encoding="utf-8")
+        marker = f"## {as_of}\n"
+        if marker in existing_obs:
+            start_idx = existing_obs.index(marker)
+            next_idx = existing_obs.find("\n## ", start_idx + len(marker))
+            updated_obs = existing_obs[:start_idx] if next_idx == -1 else existing_obs[:start_idx] + existing_obs[next_idx + 1 :]
+            atomic_write_text(obs_file, updated_obs)
 
 
 def render_diff_markdown(
@@ -902,9 +940,9 @@ def run_recurring_snapshot(
     grade_counts = {"A": 0, "B": 0, "C": 0, "D": 0}
 
     for sym, led in sorted(ledgers.items()):
-        mkt = _infer_market(sym, led)
-        working = _attach_interim_if_newer(led, interims.get(sym))
         try:
+            mkt = _infer_market(sym, led)
+            working = _attach_interim_if_newer(led, interims.get(sym))
             facts = ledger_to_fqe_facts(working, decision_at=eff_as_of)
             facts["as_of_date"] = eff_as_of
             fqe_res = evaluate_fqe(facts)
@@ -962,7 +1000,11 @@ def run_recurring_snapshot(
         if live_px is None:
             live_px = _finite_float(md.get("price"))
 
-        pw = _evaluate_mid_cycle_warning(sym, working, as_of=eff_as_of, raw_target_price=target_px)
+        try:
+            pw = _evaluate_mid_cycle_warning(sym, working, as_of=eff_as_of, raw_target_price=target_px)
+        except Exception as exc_pw:
+            failed_symbols.append({"symbol": sym, "error": f"mid_cycle_warning: {type(exc_pw).__name__}: {exc_pw}"})
+            pw = None
         effective_target_px = target_px
         if pw:
             peak_warnings.append(pw)
@@ -970,12 +1012,16 @@ def run_recurring_snapshot(
             if target_px is not None and mc_tp is not None:
                 effective_target_px = mc_tp
 
-        thesis_eval = _evaluate_thesis_monitoring(
-            working,
-            ledger_dir_map.get(sym),
-            kill_switch_action=str(action or "PASS"),
-            as_of=eff_as_of,
-        )
+        try:
+            thesis_eval = _evaluate_thesis_monitoring(
+                working,
+                ledger_dir_map.get(sym),
+                kill_switch_action=str(action or "PASS"),
+                as_of=eff_as_of,
+            )
+        except Exception as exc_th:
+            failed_symbols.append({"symbol": sym, "error": f"thesis_monitoring: {type(exc_th).__name__}: {exc_th}"})
+            thesis_eval = {}
 
         upside_pct: float | None = _finite_float(md.get("upside_pct"))
         if effective_target_px is not None and live_px is not None and live_px > 0:

@@ -23,12 +23,18 @@ class SnapshotStore:
         rows = [asdict(e) for e in events]
         df = pd.DataFrame(rows)
         parquet_path = self.base_dir / f"events_{trade_date.isoformat()}.parquet"
+        import os
+
         try:
-            df.to_parquet(parquet_path, index=False)
+            tmp_pq = parquet_path.with_suffix(".parquet.tmp")
+            df.to_parquet(tmp_pq, index=False)
+            os.replace(tmp_pq, parquet_path)
             return parquet_path
         except ImportError:
             csv_path = self.base_dir / f"events_{trade_date.isoformat()}.csv"
-            df.to_csv(csv_path, index=False, encoding="utf-8-sig")
+            tmp_csv = csv_path.with_suffix(".csv.tmp")
+            df.to_csv(tmp_csv, index=False, encoding="utf-8-sig")
+            os.replace(tmp_csv, csv_path)
             return csv_path
 
     def save_daily_signals(
