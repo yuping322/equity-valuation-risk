@@ -414,3 +414,69 @@ def test_earnings_watcher_stage2_evaluates_real_thesis_and_mirrors_case(tmp_path
     assert "FALSIFIED_DOWNGRADE" in mirrored_md
 
 
+def test_full_market_empty_watchlist_tier3_periodic_and_no_code_collision(tmp_path: Path) -> None:
+    """Verify full-market empty-watchlist mode, Tier 3 periodic >=25% retention, and no code collision."""
+    wl_file = tmp_path / "empty_wl.json"
+    wl_file.write_text(json.dumps({"symbols": []}), encoding="utf-8")
+
+    events_file = tmp_path / "events.json"
+    events_file.write_text(
+        json.dumps(
+            [
+                {
+                    "symbol": "002415.SZ",
+                    "name": "同股双披露",
+                    "report_period": "2026-06-30",
+                    "event_type": EVENT_FORECAST,
+                    "ann_date": "2026-08-25",
+                    "headline": "2026年中报预告预增",
+                    "metrics": {"net_profit_mid_wan": 450000.0, "net_profit_yoy_pct": 50.0, "last_parent_net_wan": 300000.0},
+                    "price_context": {"price": 32.0, "pe_ttm": 18.0, "pos_52w": 0.40},
+                },
+                {
+                    "symbol": "002415.SZ",
+                    "name": "同股双披露",
+                    "report_period": "2026-06-30",
+                    "event_type": "earnings_express",
+                    "ann_date": "2026-08-25",
+                    "headline": "2026年中报业绩快报",
+                    "metrics": {"revenue": 2e10, "net_profit": 4.8e9, "net_profit_yoy_pct": 60.0},
+                    "price_context": {"price": 32.0, "pe_ttm": 18.0, "pos_52w": 0.40},
+                },
+                {
+                    "symbol": "600036.SH",
+                    "name": "高增定期财报",
+                    "report_period": "2026-06-30",
+                    "event_type": EVENT_PERIODIC,
+                    "ann_date": "2026-08-25",
+                    "headline": "2026年半年度报告",
+                    "metrics": {"dedt_yoy_pct": 28.0, "revenue_yoy_pct": 15.0, "roe_pct": 14.0},
+                    "price_context": {"price": 35.0, "pe_ttm": 7.0, "pb": 0.9, "pos_52w": 0.30},
+                },
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    res = run_earnings_watch(
+        stage="fast",
+        as_of="2026-08-25",
+        state_dir=tmp_path / "st",
+        out_dir=tmp_path / "out",
+        watchlist_path=wl_file,
+        offline_events_path=events_file,
+    )
+    assert res["new_events_count"] == 3
+    ev_types = {(e["symbol"], e["event_type"]) for e in res["new_events"]}
+    assert ev_types == {
+        ("002415.SZ", EVENT_FORECAST),
+        ("002415.SZ", "earnings_express"),
+        ("600036.SH", EVENT_PERIODIC),
+    }
+    md = res["markdown"]
+    assert "全市场观察模式" in md
+    assert "1. 核心自选/持仓池" not in md
+
+
+

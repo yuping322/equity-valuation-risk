@@ -411,6 +411,9 @@ def _index_pit_by_stock_end(
     idx: dict[tuple[str, str], dict[str, Any]] = {}
     for r in rows:
         ts_code = str(r.get("ts_code") or "").strip().upper()
+        rt = str(r.get("report_type") or "").strip()
+        if rt and rt != "1":
+            continue
         end = _norm_ymd(r.get("end_date"))
         ann = _norm_ymd(r.get("ann_date") or r.get("f_ann_date"))
         if not ts_code or not end or not ann or ann > cutoff_ymd:
@@ -429,13 +432,30 @@ def _query_period_table(
     period: str,
     fields: str,
     warnings: list[str],
+    *,
+    report_type: str | None = None,
+    split_update_flag: bool = True,
 ) -> list[dict[str, Any]]:
-    """Query a Tushare ``*_vip`` period endpoint with graceful warning if unavailable."""
-    try:
-        return tp.query_table(vip_api, {"period": period}, fields=fields, ttl_seconds=43200)
-    except Exception as exc:  # noqa: BLE001
-        warnings.append(f"{vip_api}({period}) unavailable: {exc}")
-        return []
+    """Query a Tushare ``*_vip`` period endpoint with optional ``report_type`` and ``update_flag`` splitting."""
+    base_params: dict[str, Any] = {"period": period}
+    if report_type is not None:
+        base_params["report_type"] = report_type
+
+    if not split_update_flag:
+        try:
+            return tp.query_table(vip_api, base_params, fields=fields, ttl_seconds=43200)
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"{vip_api}({period}) unavailable: {exc}")
+            return []
+
+    out: list[dict[str, Any]] = []
+    for uf in ("0", "1"):
+        params = {**base_params, "update_flag": uf}
+        try:
+            out.extend(tp.query_table(vip_api, params, fields=fields, ttl_seconds=43200))
+        except Exception as exc:  # noqa: BLE001
+            warnings.append(f"{vip_api}({period}, update_flag={uf}) unavailable: {exc}")
+    return out
 
 
 def _candidate_from_dict(row: dict[str, Any]) -> SevenTrackCandidateInput:
@@ -1351,6 +1371,7 @@ def build_ashare_market_snapshot(
             "ann_date",
             "f_ann_date",
             "end_date",
+            "report_type",
             "update_flag",
             "money_cap",
             *_INTEREST_BEARING_DEBT_FIELDS,
@@ -1374,6 +1395,8 @@ def build_ashare_market_snapshot(
                 p,
                 "ts_code,ann_date,end_date,update_flag,profit_dedt,dt_netprofit_yoy,tr_yoy,grossprofit_margin,roic,roe,debt_to_assets,ocfps,q_dtprofit,q_dtprofit_yoy,q_netprofit_yoy",
                 warnings,
+                report_type=None,
+                split_update_flag=True,
             )
         )
         inc_rows.extend(
@@ -1381,8 +1404,10 @@ def build_ashare_market_snapshot(
                 tp,
                 "income_vip",
                 p,
-                "ts_code,ann_date,f_ann_date,end_date,update_flag,total_revenue,revenue,n_income_attr_p,rd_exp,int_exp,int_inc,credit_impa_loss",
+                "ts_code,ann_date,f_ann_date,end_date,report_type,update_flag,total_revenue,revenue,n_income_attr_p,rd_exp,int_exp,int_inc,credit_impa_loss",
                 warnings,
+                report_type="1",
+                split_update_flag=True,
             )
         )
         bs_rows.extend(
@@ -1392,6 +1417,8 @@ def build_ashare_market_snapshot(
                 p,
                 bs_fields,
                 warnings,
+                report_type="1",
+                split_update_flag=True,
             )
         )
         cf_rows.extend(
@@ -1399,8 +1426,10 @@ def build_ashare_market_snapshot(
                 tp,
                 "cashflow_vip",
                 p,
-                "ts_code,ann_date,f_ann_date,end_date,update_flag,n_cashflow_act,c_pay_acq_const_fiolta",
+                "ts_code,ann_date,f_ann_date,end_date,report_type,update_flag,n_cashflow_act,c_pay_acq_const_fiolta",
                 warnings,
+                report_type="1",
+                split_update_flag=True,
             )
         )
 

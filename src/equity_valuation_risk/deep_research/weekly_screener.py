@@ -303,7 +303,7 @@ def render_weekly_research_pack_markdown(
                 f"{tnames} | {pe_s} / {pb_s} | {w.get('note') or '正常跟踪'} |"
             )
     else:
-        lines.append("- 尚未在 `config/core_watchlist.json` 填入自选/持仓代码，建议填入 10–30 支你熟悉的能力圈标的。")
+        lines.append("- 当前为**全市场观察模式**（未配置核心自选池），下方直接聚焦全 A 股 8 轨道筛选结果；后续看中标的再按需加入 `config/core_watchlist.json`。")
     lines.append("")
 
     # Section 1: Featured New Entrants (Narrative Research Cards)
@@ -360,10 +360,15 @@ def render_weekly_research_pack_markdown(
     lines.append("")
 
     # Section 5: Weekly Review Checklist
+    first_check = (
+        "- [ ] 先看第 0 节自选池：有无跌入低位区或出现估值高位预警的持仓？"
+        if watchlist_summary
+        else "- [ ] 扫一遍顶部各轨道命中数与行业/宏观分布，判断本周全市场机会集中在价值、成长还是周期反转。"
+    )
     lines.extend(
         [
             "## 5. 本周复核清单（建议耗时 ≤ 60 分钟）",
-            "- [ ] 先看第 0 节自选池：有无跌入低位区或出现估值高位预警的持仓？",
+            first_check,
             "- [ ] 从第 1、2 节挑 **1–3 支**最懂行业的标的，运行 `evr research deep <代码>` 精读一页纸摘要与 IC Memo。",
             "- [ ] 对看好的标的建立逻辑台账：`evr thesis init --case <目录> --symbol <代码> --claim \"...\"`。",
             "- [ ] 下周复核本清单中被标注「跌出」的旧候选，记录属于真恶化还是短期噪音。",

@@ -682,3 +682,131 @@ def test_market_snapshot_real_forensics_and_risk_monitor_gates(tmp_path: Path) -
     )
     assert all(c.evr_gate == "NOT_EVALUATED" for c in cands_off)
     assert meta_off["evr_gate_not_evaluated_count"] == 4
+
+
+def test_market_snapshot_consolidated_report_type_and_update_flag_split(tmp_path: Path) -> None:
+    """Verify report_type='1', update_flag splitting, parent-row exclusion, and restatement priority."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _mock_post(url: str, payload: dict[str, Any]) -> dict[str, Any]:
+        api = payload["api_name"]
+        params = dict(payload.get("params") or {})
+        calls.append((api, params))
+        if api == "trade_cal":
+            return {"code": 0, "data": {"fields": ["cal_date"], "items": [["20260828"]]}}
+        if api == "stock_basic":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "name", "industry", "list_date"],
+                    "items": [["600519.SH", "贵州茅台", "白酒", "20010827"]],
+                },
+            }
+        if api == "daily_basic":
+            return {
+                "code": 0,
+                "data": {
+                    "fields": ["ts_code", "close", "pe_ttm", "pb", "ps_ttm", "dv_ttm", "total_mv"],
+                    "items": [["600519.SH", 1450.0, 20.0, 6.5, 10.0, 3.5, 180000000.0]],
+                },
+            }
+        p = params.get("period")
+        uf = params.get("update_flag")
+        if api == "fina_indicator_vip":
+            assert uf in {"0", "1"}
+            if p == "20260630" and uf == "0":
+                return {
+                    "code": 0,
+                    "data": {
+                        "fields": ["ts_code", "ann_date", "end_date", "update_flag", "profit_dedt", "dt_netprofit_yoy", "tr_yoy", "grossprofit_margin", "roic", "debt_to_assets", "ocfps", "q_dtprofit", "q_dtprofit_yoy"],
+                        "items": [["600519.SH", "20260820", "20260630", "0", 4.0e10, 10.0, 12.0, 91.0, 15.0, 19.0, 28.0, 1.8e10, 10.0]],
+                    },
+                }
+            if p == "20260630" and uf == "1":
+                return {
+                    "code": 0,
+                    "data": {
+                        "fields": ["ts_code", "ann_date", "end_date", "update_flag", "profit_dedt", "dt_netprofit_yoy", "tr_yoy", "grossprofit_margin", "roic", "debt_to_assets", "ocfps", "q_dtprofit", "q_dtprofit_yoy"],
+                        "items": [["600519.SH", "20260825", "20260630", "1", 4.5e10, 12.0, 14.0, 91.5, 16.0, 19.0, 30.0, 2.0e10, 11.0]],
+                    },
+                }
+        if api == "income_vip":
+            assert params.get("report_type") == "1"
+            assert uf in {"0", "1"}
+            if p == "20260630" and uf == "0":
+                return {
+                    "code": 0,
+                    "data": {
+                        "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "report_type", "update_flag", "total_revenue", "revenue", "n_income_attr_p", "rd_exp"],
+                        "items": [
+                            ["600519.SH", "20260820", "20260820", "20260630", "6", "0", 1e9, 1e9, 5e8, 1e7],
+                            ["600519.SH", "20260820", "20260820", "20260630", "1", "0", 9e10, 9e10, 4.6e10, 2e8],
+                        ],
+                    },
+                }
+        if api == "balancesheet_vip":
+            assert params.get("report_type") == "1"
+            assert uf in {"0", "1"}
+            if p == "20260630" and uf == "0":
+                return {
+                    "code": 0,
+                    "data": {
+                        "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "report_type", "update_flag", "money_cap", "st_borr", "lt_borr", "non_cur_liab_due_1y", "bond_payable", "lease_liab", "st_bonds_payable", "accounts_receiv", "oth_receiv", "inventories", "contract_liab", "adv_receipts", "goodwill", "total_hldr_eqy_exc_min_int", "total_assets", "total_liab"],
+                        "items": [
+                            ["600519.SH", "20260820", "20260820", "20260630", "6", "0", 1e9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1e9, 2e9, 1e9],
+                            ["600519.SH", "20260820", "20260820", "20260630", "1", "0", 1.8e11, 0, 0, 0, 0, 0, 0, 1e8, 0, 0, 1.2e10, 0, 0, 2.5e11, 3.1e11, 6e10],
+                        ],
+                    },
+                }
+        if api == "cashflow_vip":
+            assert params.get("report_type") == "1"
+            assert uf in {"0", "1"}
+            if p == "20260630" and uf == "0":
+                return {
+                    "code": 0,
+                    "data": {
+                        "fields": ["ts_code", "ann_date", "f_ann_date", "end_date", "report_type", "update_flag", "n_cashflow_act", "c_pay_acq_const_fiolta"],
+                        "items": [
+                            ["600519.SH", "20260820", "20260820", "20260630", "6", "0", 1e9, 0],
+                            ["600519.SH", "20260820", "20260820", "20260630", "1", "0", 5.0e10, 1e9],
+                        ],
+                    },
+                }
+        return {"code": 0, "data": {"fields": [], "items": []}}
+
+    tp = TushareProvider(token="dummy", post_json_fn=_mock_post)
+    cands, _ = build_ashare_market_snapshot(
+        "2026-08-29",
+        tushare_provider=tp,
+        cache_dir=tmp_path / "rt_cache",
+        fetch_val_history=False,
+        fetch_daily_52w=False,
+    )
+    assert len(cands) == 1
+    c = cands[0]
+    # update_flag='1' restatement still wins over '0'
+    assert c.dedt_profit == 4.5e10
+    assert c.ann_date == "2026-08-25"
+    # Parent-only report_type='6' rows were filtered out
+    assert c.net_income == 4.6e10
+    assert c.ocf == 5.0e10
+    assert c.parent_equity == 2.5e11
+    assert c.net_cash == 1.8e11
+    # Both update_flag='0' and '1' were queried for each *_vip endpoint
+    for api_name in ("fina_indicator_vip", "income_vip", "balancesheet_vip", "cashflow_vip"):
+        flags = {p.get("update_flag") for a, p in calls if a == api_name}
+        assert flags == {"0", "1"}
+
+
+def test_weekly_screen_full_market_empty_watchlist(tmp_path: Path) -> None:
+    turnaround = _make_turnaround(ticker="600309.SH", name="底部反转股", pos_52w=0.20, pb_pct_5y=0.15)
+    res = run_weekly_screen(
+        [turnaround],
+        out_dir=tmp_path / "weekly_full",
+        watchlist=None,
+        as_of="2026-08-29",
+    )
+    md = res["markdown"]
+    assert "全市场观察模式" in md
+    assert "扫一遍顶部各轨道命中数与行业/宏观分布" in md
+    assert res["watchlist_summary"] == []

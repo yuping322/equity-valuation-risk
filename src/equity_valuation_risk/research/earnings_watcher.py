@@ -617,14 +617,22 @@ def _score_tier3_surprises(
     events: list[DisclosedEarningsEvent],
     *,
     max_tier3: int = 10,
+    max_tier3_periodic: int = 10,
 ) -> list[DisclosedEarningsEvent]:
-    """Filter Tier 3 full-market forecasts/express reports via ExpectationGapScorer(mode='fundamental')."""
+    """Filter Tier 3 full-market disclosures separately for forecasts/express and periodic reports."""
     tier3_candidates: list[tuple[DisclosedEarningsEvent, EarningsEventSnapshot]] = []
-    other_tier3: list[DisclosedEarningsEvent] = []
+    periodic_tier3: list[tuple[float, DisclosedEarningsEvent]] = []
     for ev in events:
         if ev.tier != TIER3_MARKET:
             continue
         m = ev.metrics
+        if ev.event_type == EVENT_PERIODIC:
+            dedt_yoy = _finite_float(m.get("dedt_yoy_pct"))
+            np_yoy = _finite_float(m.get("net_profit_yoy_pct"))
+            eff_yoy = dedt_yoy if dedt_yoy is not None else np_yoy
+            if eff_yoy is not None and eff_yoy >= 25.0:
+                periodic_tier3.append((eff_yoy, ev))
+            continue
         np_mid_wan = _finite_float(m.get("net_profit_mid_wan"))
         last_np_wan = _finite_float(m.get("last_parent_net_wan"))
         if np_mid_wan is None and _finite_float(m.get("net_profit")) is not None:
@@ -652,24 +660,21 @@ def _score_tier3_surprises(
                 days_since_consensus_update=999,
             )
             tier3_candidates.append((ev, snap))
-        elif _finite_float(m.get("dedt_yoy_pct")) is not None and float(m["dedt_yoy_pct"]) >= 30.0:
-            other_tier3.append(ev)
 
-    selected: list[DisclosedEarningsEvent] = []
+    selected_fe: list[DisclosedEarningsEvent] = []
     if tier3_candidates:
-        by_code = {snap.stock_code: ev for ev, snap in tier3_candidates}
+        by_id = {id(snap): ev for ev, snap in tier3_candidates}
         scorer = ExpectationGapScorer(enable_forensics=True, mode="fundamental", min_gap_threshold=0.10)
         outcome = scorer.evaluate_all([snap for _, snap in tier3_candidates])
         for cand in outcome.passed[:max_tier3]:
-            ev = by_code[cand.snapshot.stock_code]
+            ev = by_id[id(cand.snapshot)]
             ev.metrics["expectation_gap_score"] = round(cand.final_score, 2)
             ev.metrics["gap_magnitude_pct"] = round(cand.gap_magnitude_raw * 100.0, 1)
-            selected.append(ev)
+            selected_fe.append(ev)
 
-    if len(selected) < max_tier3:
-        other_tier3.sort(key=lambda e: -(_finite_float(e.metrics.get("dedt_yoy_pct")) or 0.0))
-        selected.extend(other_tier3[: max_tier3 - len(selected)])
-    return selected
+    periodic_tier3.sort(key=lambda item: -item[0])
+    selected_periodic = [ev for _, ev in periodic_tier3[:max_tier3_periodic]]
+    return selected_fe + selected_periodic
 
 
 def _manual_checks_for_event(ev: DisclosedEarningsEvent) -> list[str]:
@@ -766,6 +771,7 @@ def render_earnings_flash_markdown(
     official_summaries: Sequence[dict[str, Any]] = (),
     waiting_data: Sequence[str] = (),
     warnings: Sequence[str] = (),
+    has_watchlist: bool = True,
 ) -> str:
     """Render a readable Chinese subjective earnings flash & official digest."""
     lines: list[str] = [
@@ -781,6 +787,11 @@ def render_earnings_flash_markdown(
             lines.append(f"- ⚠️ {w}")
         lines.append("")
 
+    has_t1_events = any(e.tier == TIER1_CORE for e in new_events)
+    if not has_watchlist and not has_t1_events:
+        lines.append("> 当前为**全市场观察模式**（未配置 `config/core_watchlist.json` 核心自选池），下方聚焦 Tier 2 周筛入轨池与 Tier 3 全市场超预期新线索。")
+        lines.append("")
+
     if not new_events and not official_summaries and not waiting_data:
         lines.append("> 本窗口内暂无新的核心财报/快报/预告披露。")
         return "\n".join(lines) + "\n"
@@ -792,6 +803,8 @@ def render_earnings_flash_markdown(
     )
     for tier_id, title in tier_meta:
         bucket = [e for e in new_events if e.tier == tier_id]
+        if tier_id == TIER1_CORE and not has_watchlist and not bucket:
+            continue
         lines.append(f"## {title}（{len(bucket)}）")
         if not bucket:
             lines.append("- 本窗口无新增披露。")
@@ -1228,6 +1241,7 @@ def run_earnings_watch(
         official_summaries=official_summaries,
         waiting_data=waiting_data,
         warnings=warnings,
+        has_watchlist=bool(tier1),
     )
     flash_md_path = out_path / f"earnings_flash_{eff_as_of}.md"
     flash_json_path = out_path / f"earnings_flash_{eff_as_of}.json"
