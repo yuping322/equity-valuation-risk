@@ -1,0 +1,72 @@
+{
+  "schema_version": "evr.earnings_watcher.v1",
+  "as_of": "2026-12-29",
+  "stage": "full",
+  "new_events_count": 0,
+  "skipped_duplicates": 8,
+  "official_summaries_count": 7,
+  "waiting_data_count": 0,
+  "warnings": [],
+  "new_events": [],
+  "official_summaries": [
+    {
+      "symbol": "920123.BJ",
+      "report_period": "2024-12-31",
+      "snapshot_id": "CN_920123.BJ_2026-12-29_e25d6c32adcf",
+      "gate_action": "PASS",
+      "fqe_grade": "C",
+      "summary_path": "evr_state/earnings/reports/official/920123_2024-12-31_summary.md"
+    },
+    {
+      "symbol": "920123.BJ",
+      "report_period": "2025-03-31",
+      "snapshot_id": "CN_920123.BJ_2026-12-29_8c63fac4d259",
+      "gate_action": "PASS",
+      "fqe_grade": "C",
+      "summary_path": "evr_state/earnings/reports/official/920123_2025-03-31_summary.md"
+    },
+    {
+      "symbol": "920123.BJ",
+      "report_period": "2025-12-31",
+      "snapshot_id": "CN_920123.BJ_2026-12-29_502074d4a33b",
+      "gate_action": "PASS",
+      "fqe_grade": "C",
+      "summary_path": "evr_state/earnings/reports/official/920123_2025-12-31_summary.md"
+    },
+    {
+      "symbol": "920123.BJ",
+      "report_period": "2025-12-31",
+      "snapshot_id": "CN_920123.BJ_2026-12-29_b41c5971b9c1",
+      "gate_action": "PASS",
+      "fqe_grade": "C",
+      "summary_path": "evr_state/earnings/reports/official/920123_2025-12-31_summary.md"
+    },
+    {
+      "symbol": "920123.BJ",
+      "report_period": "2025-06-30",
+      "snapshot_id": "CN_920123.BJ_2026-12-29_0864fd0b0018",
+      "gate_action": "PASS",
+      "fqe_grade": "C",
+      "summary_path": "evr_state/earnings/reports/official/920123_2025-06-30_summary.md"
+    },
+    {
+      "symbol": "920123.BJ",
+      "report_period": "2025-09-30",
+      "snapshot_id": "CN_920123.BJ_2026-12-29_cc7c642ce6d7",
+      "gate_action": "PASS",
+      "fqe_grade": "C",
+      "summary_path": "evr_state/earnings/reports/official/920123_2025-09-30_summary.md"
+    },
+    {
+      "symbol": "920123.BJ",
+      "report_period": "2025-09-30",
+      "snapshot_id": "CN_920123.BJ_2026-12-29_74a92e0075da",
+      "gate_action": "PASS",
+      "fqe_grade": "C",
+      "summary_path": "evr_state/earnings/reports/official/920123_2025-09-30_summary.md"
+    }
+  ],
+  "waiting_data": [],
+  "flash_markdown_path": "evr_state/earnings/reports/earnings_flash_2026-12-29.md",
+  "flash_json_path": "evr_state/earnings/reports/earnings_flash_2026-12-29.json"
+}

@@ -1,0 +1,22 @@
+{
+  "artifact_hashes": {
+    "changes.json": "a96fd42f823dae8d18dc216a40901120915d933600c3002c5e19b4dc9bc447d6",
+    "investigations.json": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "research.json": "34bb2ed30855adeb372f94ccfa1d184e8b6063513304ee4e4c9037927edb8ce0",
+    "summary.md": "793f470149b6a10742f75d221fe410910111b4f9f0341dd7d43d36b16f1d1682"
+  },
+  "assumptions_version": "v1",
+  "content_hash": "5397448ff121c44b132e4fb2c01d1da00f32a122e9ed6779f298c70135c303b9",
+  "decision_at": "2026-12-29",
+  "event_key": "evt_4795093065897f68b83dff61",
+  "input_digest": "9627ee46d3af2561d83a197ccc7eed65f64b710af6c39b40373f3ac8584f5681",
+  "instrument_id": "CN:920123",
+  "mode": "full",
+  "model_version": "1.0.0",
+  "previous_snapshot_id": null,
+  "rules_version": "v1.0.0",
+  "run_key": "b41c5971b9c17c894b79d8aa",
+  "schema_version": "research_snapshot/1.0",
+  "snapshot_id": "CN_920123.BJ_2026-12-29_b41c5971b9c1",
+  "status": "official"
+}

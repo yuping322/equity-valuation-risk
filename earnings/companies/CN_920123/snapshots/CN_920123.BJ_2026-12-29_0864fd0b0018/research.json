@@ -1,0 +1,582 @@
+{
+  "changes": {
+    "deltas": {},
+    "initial_archive": true,
+    "restatement_diff": {
+      "affected_periods": [
+        {
+          "equity_diff": -1479910.6600000262,
+          "net_profit_diff": -1479910.6599999964,
+          "reason": "tushare_update_flag_restatement",
+          "report_period": "2024FY"
+        },
+        {
+          "equity_diff": -2113413.219999969,
+          "net_profit_diff": -633502.5600000005,
+          "reason": "tushare_update_flag_restatement",
+          "report_period": "2025Q1"
+        },
+        {
+          "equity_diff": -2898246.620000005,
+          "net_profit_diff": -1418335.960000001,
+          "reason": "tushare_update_flag_restatement",
+          "report_period": "2025H1"
+        },
+        {
+          "equity_diff": -2962237.4599999785,
+          "net_profit_diff": -1482326.799999997,
+          "reason": "tushare_update_flag_restatement",
+          "report_period": "2025Q3"
+        },
+        {
+          "equity_diff": 0.0,
+          "net_profit_diff": 1479910.6599999964,
+          "reason": "tushare_update_flag_restatement",
+          "report_period": "2025FY"
+        }
+      ],
+      "clean_epv_delta": null,
+      "clean_nopat_delta": null,
+      "current_clean_epv_per_share": null,
+      "current_clean_nopat": null,
+      "prior_clean_epv_per_share": null,
+      "prior_clean_nopat": null
+    }
+  },
+  "content_hash": "da5bfd93be9372752158260a2d523fff150c032815dd183bfc48f49bb4058db3",
+  "decision_at": "2026-12-29",
+  "event_key": "evt_55d1be4cdc6b2160ac1e1a12",
+  "gaps": [],
+  "input_digest": "9627ee46d3af2561d83a197ccc7eed65f64b710af6c39b40373f3ac8584f5681",
+  "instrument_id": "CN:920123",
+  "investigations": [],
+  "mode": "full",
+  "modules": {
+    "expectations": {
+      "assumption_refs": [],
+      "evidence_refs": [],
+      "gaps": [],
+      "metrics": {
+        "clean_asset_floor_per_share": 3.6256420265599787,
+        "clean_epv_per_share": 1.8945390250713892,
+        "implied_5y_fcf_cagr": 0.29213470510439943,
+        "margin_of_safety_pct": -2.0,
+        "regime_label": "EXPECTATION_CROWDED",
+        "wacc_used": 0.07795168633136153
+      },
+      "model_version": "1.0.0",
+      "module": "expectations",
+      "status": "ok",
+      "warnings": [
+        "WACC=0.0780 (rf=0.0220, erp=0.0650, ke=0.0870, debt_weight=0.1630, kd_after_tax=0.0315)",
+        "Asset floor: tangible_equity=428122680.15 - 15% AR (23718568.51) - 20% excess_inv (0.00) = 404404111.64 -> 3.6256/sh",
+        "EPV margin of safety floored at -200.0% (raw=-369.2%) due to thin post-debt equity EPV.",
+        "Asset floor (3.63/sh) exceeds EPV (1.89/sh); asset-floor MOS=-145.2%."
+      ]
+    },
+    "gate": {
+      "assumption_refs": [],
+      "evidence_refs": [],
+      "gaps": [],
+      "metrics": {
+        "action": "PASS",
+        "band": "LOW",
+        "fragility_score": 0.0
+      },
+      "model_version": "1.0.0",
+      "module": "gate",
+      "status": "ok",
+      "warnings": []
+    },
+    "normalizer": {
+      "assumption_refs": [],
+      "evidence_refs": [],
+      "gaps": [],
+      "metrics": {
+        "clean_fcf": 21342212.921000004,
+        "clean_invested_capital": 556063461.76,
+        "clean_net_debt": 127940781.60999998,
+        "clean_nopat": 26445707.046,
+        "clean_roic": 0.04755879295197085,
+        "clean_roic_status": "ok"
+      },
+      "model_version": "1.0.0",
+      "module": "normalizer",
+      "status": "ok",
+      "warnings": [
+        "Separated FY normalization window (5 FY period(s)) from 14 interim YTD period(s) to prevent YTD/FY mixing.",
+        "Anomalous low cash yield (0.04% < 0.80%; annualized_interest_income=27688.83, avg_monetary_funds=70955976.38): verify group finance-company deposits, restricted/pledged cash, or idle cash governance risk."
+      ]
+    },
+    "quality_and_capital_allocation": {
+      "assumption_refs": [],
+      "evidence_refs": [],
+      "gaps": [],
+      "metrics": {
+        "annual_series": [
+          {
+            "avg_invested_capital": 323965369.95000005,
+            "capex": 138156907.44,
+            "cash_conversion_status": "ok",
+            "cash_shortfall": -133860944.84,
+            "fcf": -133860944.84,
+            "fcf_to_net_profit": -6.298952841726495,
+            "fiscal_year": 2021,
+            "goodwill": 0.0,
+            "goodwill_delta": 0.0,
+            "gross_margin": 0.29330189192391504,
+            "invested_capital_end": 323965369.95000005,
+            "ma_impact_flag": false,
+            "net_profit_parent": 21251301.32,
+            "nopat": 16071631.169999998,
+            "notes": [],
+            "ocf": 4295962.6,
+            "ocf_to_net_profit": 0.2021505664670515,
+            "operating_margin": 0.05156260395495234,
+            "operating_profit": 21428841.56,
+            "reinvestment_rate": 7.694241735762781,
+            "report_period": "2021FY",
+            "revenue": 415588816.63,
+            "roic": 0.04960910227065458,
+            "roic_status": "ok"
+          },
+          {
+            "avg_invested_capital": 344784111.31,
+            "capex": 70367844.95,
+            "cash_conversion_status": "ok",
+            "cash_shortfall": 0.0,
+            "fcf": 24383174.019999996,
+            "fcf_to_net_profit": 0.6409956221744176,
+            "fiscal_year": 2022,
+            "goodwill": 0.0,
+            "goodwill_delta": 0.0,
+            "gross_margin": 0.3047090196546137,
+            "invested_capital_end": 365602852.66999996,
+            "ma_impact_flag": false,
+            "net_profit_parent": 38039532.84,
+            "nopat": 29561253.112499997,
+            "notes": [],
+            "ocf": 94751018.97,
+            "ocf_to_net_profit": 2.49085653518767,
+            "operating_margin": 0.08580049495016549,
+            "operating_profit": 39415004.15,
+            "reinvestment_rate": 2.076077973976314,
+            "report_period": "2022FY",
+            "revenue": 459379682.75,
+            "roic": 0.08573844368924843,
+            "roic_status": "ok"
+          },
+          {
+            "avg_invested_capital": 397849520.53999996,
+            "capex": 45510470.93,
+            "cash_conversion_status": "ok",
+            "cash_shortfall": 0.0,
+            "fcf": 46053820.199999996,
+            "fcf_to_net_profit": 1.1189186954531734,
+            "fiscal_year": 2023,
+            "goodwill": 0.0,
+            "goodwill_delta": 0.0,
+            "gross_margin": 0.3319322896993755,
+            "invested_capital_end": 430096188.40999997,
+            "ma_impact_flag": false,
+            "net_profit_parent": 41159219.51,
+            "nopat": 33362127.2325,
+            "notes": [],
+            "ocf": 91564291.13,
+            "ocf_to_net_profit": 2.2246362350907467,
+            "operating_margin": 0.09491402363995312,
+            "operating_profit": 44482836.31,
+            "reinvestment_rate": 0.8035710442913229,
+            "report_period": "2023FY",
+            "revenue": 468664530.32,
+            "roic": 0.08385614537681907,
+            "roic_status": "ok"
+          },
+          {
+            "avg_invested_capital": 461010625.0,
+            "capex": 52018154.28,
+            "cash_conversion_status": "ok",
+            "cash_shortfall": -31895146.87,
+            "fcf": -31895146.87,
+            "fcf_to_net_profit": -0.7263776449250811,
+            "fiscal_year": 2024,
+            "goodwill": 0.0,
+            "goodwill_delta": 0.0,
+            "gross_margin": 0.26424535863089954,
+            "invested_capital_end": 491925061.59,
+            "ma_impact_flag": false,
+            "net_profit_parent": 43909868.5,
+            "nopat": 35247126.63,
+            "notes": [],
+            "ocf": 20123007.41,
+            "ocf_to_net_profit": 0.45827983770891956,
+            "operating_margin": 0.06763123841875023,
+            "operating_profit": 46996168.84,
+            "reinvestment_rate": 3.042589438445808,
+            "report_period": "2024FY",
+            "revenue": 694888485.54,
+            "roic": 0.07645621319465251,
+            "roic_status": "ok"
+          },
+          {
+            "avg_invested_capital": 514030267.605,
+            "capex": 71104859.07,
+            "cash_conversion_status": "ok",
+            "cash_shortfall": 0.0,
+            "fcf": 50323725.28,
+            "fcf_to_net_profit": 1.2537471585215405,
+            "fiscal_year": 2025,
+            "goodwill": 2361208.84,
+            "goodwill_delta": 2361208.84,
+            "gross_margin": 0.23091682423713789,
+            "invested_capital_end": 536135473.62000006,
+            "ma_impact_flag": false,
+            "net_profit_parent": 40138655.5,
+            "nopat": 32550563.055,
+            "notes": [],
+            "ocf": 121428584.35,
+            "ocf_to_net_profit": 3.0252279962391864,
+            "operating_margin": 0.05155524452242785,
+            "operating_profit": 43400750.74,
+            "reinvestment_rate": 1.6190891233110194,
+            "report_period": "2025FY",
+            "revenue": 841829985.33,
+            "roic": 0.06332421475229755,
+            "roic_status": "ok"
+          }
+        ],
+        "applicable": true,
+        "archetype": "CYCLICAL_COMMODITY",
+        "blocked_metrics": [
+          "roiic_5y"
+        ],
+        "cycle_coverage_years": 5,
+        "dividend_quality": null,
+        "ma_impacted_years": [],
+        "management_track_record": null,
+        "resilience": {
+          "cash_to_short_debt": 1.5646340100458982,
+          "clean_net_debt": 127940781.60999998,
+          "interest_coverage": 7.353636486554261,
+          "interest_coverage_status": "ok",
+          "interest_expense": 5901944.0,
+          "net_debt_to_ebitda": 1.8015637600693384,
+          "operating_profit": 43400750.74,
+          "short_term_debt_total": 41678073.48,
+          "unrestricted_cash": 65210931.24,
+          "warnings": []
+        },
+        "roiic_3y": {
+          "delta_invested_capital": 170532620.9500001,
+          "delta_nopat": 2989309.9425000027,
+          "end_year": 2025,
+          "ma_affected": false,
+          "notes": "3Y ROIIC = (2989309.94) / (170532620.95) = 1.75%.",
+          "roiic": 0.017529255844701195,
+          "start_year": 2022,
+          "status": "ok",
+          "window_years": 3
+        },
+        "roiic_5y": {
+          "delta_invested_capital": null,
+          "delta_nopat": null,
+          "end_year": 2025,
+          "ma_affected": false,
+          "notes": "Missing base FY 2020 required for 5Y ROIIC (available FYs: [2021, 2022, 2023, 2024, 2025]).",
+          "roiic": null,
+          "start_year": 2021,
+          "status": "insufficient_cycle_coverage",
+          "window_years": 5
+        },
+        "warnings": [],
+        "years_evaluated": [
+          2021,
+          2022,
+          2023,
+          2024,
+          2025
+        ]
+      },
+      "model_version": "1.0.0",
+      "module": "quality_and_capital_allocation",
+      "status": "partial",
+      "warnings": []
+    }
+  },
+  "name": "芭薇股份",
+  "previous_snapshot_id": null,
+  "run_key": "0864fd0b00189759a5f2e0fa",
+  "schema_version": "research_snapshot/1.0",
+  "snapshot_id": "CN_920123.BJ_2026-12-29_0864fd0b0018",
+  "status": "official",
+  "symbol": "920123.BJ",
+  "verdict": {
+    "archetype": "CYCLICAL_COMMODITY",
+    "as_of": "2026-12-29",
+    "augmented_gate": {
+      "action": "PASS",
+      "band": "LOW",
+      "combo_triggers": [],
+      "fragility_score": 0.0,
+      "max_weight_cap": 1.0,
+      "triggered_rules": [],
+      "veto_reasons": [],
+      "warnings": []
+    },
+    "data_lineage": {
+      "as_of": "2026-12-29",
+      "blocked_metrics": [],
+      "data_sources": [
+        "tushare:pro_api"
+      ],
+      "decision_at": "2026-12-29",
+      "has_qualitative_facts": false,
+      "latest_report_period": "2026Q3",
+      "normalization_window": {
+        "balance_sheet_period": "2026Q3",
+        "blocked_metrics": [],
+        "excluded_interim_periods": [
+          "2022Q1",
+          "2022Q3",
+          "2023Q1",
+          "2023H1",
+          "2023Q3",
+          "2024Q1",
+          "2024H1",
+          "2024Q3",
+          "2025Q1",
+          "2025H1",
+          "2025Q3",
+          "2026Q1",
+          "2026H1",
+          "2026Q3"
+        ],
+        "fy_count": 5,
+        "fy_periods": [
+          "2021FY",
+          "2022FY",
+          "2023FY",
+          "2024FY",
+          "2025FY"
+        ],
+        "latest_ttm_fcf": 46781548.989999995,
+        "latest_ttm_fcf_period_end": "2026-09-30",
+        "latest_ttm_operating_profit": 51256561.58,
+        "latest_ttm_period_end": "2026-09-30",
+        "warnings": []
+      },
+      "period_count": 19,
+      "warnings": []
+    },
+    "decision_at": "2026-12-29",
+    "deterministic_hash": "a82baf83e08feb3d6b633b5eb7a0c72654f9c2909f9fe6aa5c5ba32a642f78ed",
+    "expectations": {
+      "base_rate_probability": 0.07479941209811447,
+      "base_rate_sample_size": 440,
+      "clean_asset_floor_per_share": 3.6256420265599787,
+      "clean_epv_band": {
+        "wacc_base": 1.8945390250713892,
+        "wacc_high": 1.5487152422529271,
+        "wacc_low": 2.3421480030745823
+      },
+      "clean_epv_per_share": 1.8945390250713892,
+      "implied_5y_fcf_cagr": 0.29213470510439943,
+      "margin_of_safety_pct": -2.0,
+      "notes": [
+        "WACC=0.0780 (rf=0.0220, erp=0.0650, ke=0.0870, debt_weight=0.1630, kd_after_tax=0.0315)",
+        "Asset floor: tangible_equity=428122680.15 - 15% AR (23718568.51) - 20% excess_inv (0.00) = 404404111.64 -> 3.6256/sh",
+        "EPV margin of safety floored at -200.0% (raw=-369.2%) due to thin post-debt equity EPV.",
+        "Asset floor (3.63/sh) exceeds EPV (1.89/sh); asset-floor MOS=-145.2%."
+      ],
+      "regime_label": "EXPECTATION_CROWDED",
+      "wacc_used": 0.07795168633136153
+    },
+    "instrument_id": "CN:920123",
+    "name": "芭薇股份",
+    "normalized": {
+      "adjustments": [
+        {
+          "adjustment_amount": -165900.0,
+          "clean_value": 65210931.24,
+          "line_item": "Clean Unrestricted Cash",
+          "overridden_heuristic": false,
+          "rationale": "Cash-debt paradox detected (implied yield 0.04% < 1.2%, ST debt/cash 63.8%); capped unrestricted cash at min(monetary_funds, cash_and_equivalents_end).",
+          "raw_value": 65376831.24,
+          "slot": "cash_restriction",
+          "source": "heuristic"
+        },
+        {
+          "adjustment_amount": 0.0,
+          "clean_value": 193151712.85,
+          "line_item": "Clean Debt",
+          "overridden_heuristic": false,
+          "rationale": "Added lease liabilities to interest-bearing debt.",
+          "raw_value": 193151712.85,
+          "slot": "debt_lease_liabilities",
+          "source": "ledger"
+        },
+        {
+          "adjustment_amount": 0.0,
+          "clean_value": 193151712.85,
+          "line_item": "Clean Debt",
+          "overridden_heuristic": false,
+          "rationale": "Reclassified perpetual bonds as debt-like obligations.",
+          "raw_value": 193151712.85,
+          "slot": "debt_perpetual_bonds",
+          "source": "ledger"
+        },
+        {
+          "adjustment_amount": 0,
+          "clean_value": 193151712.85,
+          "line_item": "Clean Debt",
+          "overridden_heuristic": false,
+          "rationale": "No verified official-filing off-balance guarantees or debt.",
+          "raw_value": 193151712.85,
+          "slot": "debt_off_balance_guarantees",
+          "source": "ledger"
+        },
+        {
+          "adjustment_amount": -492400.0,
+          "clean_value": 38652320.32,
+          "line_item": "Clean Operating Profit",
+          "overridden_heuristic": false,
+          "rationale": "Stripped positive fair value change gains across 5 PIT period(s) as non-core.",
+          "raw_value": 39144720.32,
+          "slot": "op_fair_value_strip",
+          "source": "ledger"
+        },
+        {
+          "adjustment_amount": -3391377.592,
+          "clean_value": 35260942.728,
+          "line_item": "Clean Operating Profit",
+          "overridden_heuristic": false,
+          "rationale": "Stripped non-recurring gains (subsidies/disposals) across 5 PIT period(s).",
+          "raw_value": 38652320.32,
+          "slot": "op_non_recurring_strip",
+          "source": "ledger"
+        },
+        {
+          "adjustment_amount": -0.0,
+          "clean_value": 35260942.728,
+          "line_item": "Clean Operating Profit",
+          "overridden_heuristic": false,
+          "rationale": "Expensed excess R&D capitalization above industry median ratio (15.0%).",
+          "raw_value": 35260942.728,
+          "slot": "op_excess_rd_cap",
+          "source": "heuristic"
+        },
+        {
+          "adjustment_amount": -0.0,
+          "clean_value": 35260942.728,
+          "line_item": "Clean Operating Profit",
+          "overridden_heuristic": false,
+          "rationale": "No abnormal receivable deterioration bad-debt shortfall triggered.",
+          "raw_value": 35260942.728,
+          "slot": "op_ar_bad_debt_proxy",
+          "source": "heuristic"
+        },
+        {
+          "adjustment_amount": -44850374.325,
+          "clean_value": 25517470.625,
+          "line_item": "Maintenance Capex",
+          "overridden_heuristic": false,
+          "rationale": "Deterministic maintenance capex = min(median_capex=70367844.95, max(da=20413976.50, min(0.7*median_capex, 1.25*da)=25517470.62)).",
+          "raw_value": 70367844.95,
+          "slot": "maintenance_capex",
+          "source": "heuristic"
+        },
+        {
+          "adjustment_amount": -0.0,
+          "clean_value": 21342212.921000004,
+          "line_item": "Clean FCF",
+          "overridden_heuristic": false,
+          "rationale": "No recurring working capital cash drain detected.",
+          "raw_value": 21342212.921000004,
+          "slot": "working_capital_drain",
+          "source": "heuristic"
+        },
+        {
+          "adjustment_amount": -2361208.84,
+          "clean_value": 428122680.15000004,
+          "line_item": "Clean Tangible Equity",
+          "overridden_heuristic": false,
+          "rationale": "Deducted goodwill from parent equity.",
+          "raw_value": 430483888.99,
+          "slot": "tangible_equity_goodwill",
+          "source": "ledger"
+        },
+        {
+          "adjustment_amount": -0.0,
+          "clean_value": 428122680.15000004,
+          "line_item": "Clean Tangible Equity",
+          "overridden_heuristic": false,
+          "rationale": "No excess aging AR or inventory haircut required.",
+          "raw_value": 428122680.15000004,
+          "slot": "tangible_equity_asset_haircut",
+          "source": "heuristic"
+        }
+      ],
+      "archetype_supported": true,
+      "clean_debt": 193151712.85,
+      "clean_fcf": 21342212.921000004,
+      "clean_invested_capital": 556063461.76,
+      "clean_net_debt": 127940781.60999998,
+      "clean_nopat": 26445707.046,
+      "clean_roic": 0.04755879295197085,
+      "clean_roic_status": "ok",
+      "clean_tangible_equity": 428122680.15000004,
+      "clean_unrestricted_cash": 65210931.24,
+      "maintenance_capex": 25517470.625,
+      "normalization_window": {
+        "balance_sheet_period": "2026Q3",
+        "blocked_metrics": [],
+        "excluded_interim_periods": [
+          "2022Q1",
+          "2022Q3",
+          "2023Q1",
+          "2023H1",
+          "2023Q3",
+          "2024Q1",
+          "2024H1",
+          "2024Q3",
+          "2025Q1",
+          "2025H1",
+          "2025Q3",
+          "2026Q1",
+          "2026H1",
+          "2026Q3"
+        ],
+        "fy_count": 5,
+        "fy_periods": [
+          "2021FY",
+          "2022FY",
+          "2023FY",
+          "2024FY",
+          "2025FY"
+        ],
+        "latest_ttm_fcf": 46781548.989999995,
+        "latest_ttm_fcf_period_end": "2026-09-30",
+        "latest_ttm_operating_profit": 51256561.58,
+        "latest_ttm_period_end": "2026-09-30",
+        "warnings": []
+      },
+      "notes": [
+        "Separated FY normalization window (5 FY period(s)) from 14 interim YTD period(s) to prevent YTD/FY mixing.",
+        "Anomalous low cash yield (0.04% < 0.80%; annualized_interest_income=27688.83, avg_monetary_funds=70955976.38): verify group finance-company deposits, restricted/pledged cash, or idle cash governance risk."
+      ]
+    },
+    "quant_only_gate": {
+      "action": "PASS",
+      "band": "LOW",
+      "combo_triggers": [],
+      "fragility_score": 0.0,
+      "max_weight_cap": 1.0,
+      "triggered_rules": [],
+      "veto_reasons": [],
+      "warnings": []
+    },
+    "schema_version": "fundamental_verdict/1.0",
+    "symbol": "920123.BJ"
+  },
+  "warnings": []
+}

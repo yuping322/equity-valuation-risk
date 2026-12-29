@@ -1,0 +1,44 @@
+{
+  "deltas": {},
+  "initial_archive": true,
+  "restatement_diff": {
+    "affected_periods": [
+      {
+        "equity_diff": -1479910.6600000262,
+        "net_profit_diff": -1479910.6599999964,
+        "reason": "tushare_update_flag_restatement",
+        "report_period": "2024FY"
+      },
+      {
+        "equity_diff": -2113413.219999969,
+        "net_profit_diff": -633502.5600000005,
+        "reason": "tushare_update_flag_restatement",
+        "report_period": "2025Q1"
+      },
+      {
+        "equity_diff": -2898246.620000005,
+        "net_profit_diff": -1418335.960000001,
+        "reason": "tushare_update_flag_restatement",
+        "report_period": "2025H1"
+      },
+      {
+        "equity_diff": -2962237.4599999785,
+        "net_profit_diff": -1482326.799999997,
+        "reason": "tushare_update_flag_restatement",
+        "report_period": "2025Q3"
+      },
+      {
+        "equity_diff": 0.0,
+        "net_profit_diff": 1479910.6599999964,
+        "reason": "tushare_update_flag_restatement",
+        "report_period": "2025FY"
+      }
+    ],
+    "clean_epv_delta": null,
+    "clean_nopat_delta": null,
+    "current_clean_epv_per_share": null,
+    "current_clean_nopat": null,
+    "prior_clean_epv_per_share": null,
+    "prior_clean_nopat": null
+  }
+}
