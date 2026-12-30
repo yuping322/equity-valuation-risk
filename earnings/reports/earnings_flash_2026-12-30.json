@@ -2,42 +2,12 @@
   "schema_version": "evr.earnings_watcher.v1",
   "as_of": "2026-12-30",
   "stage": "fast",
-  "new_events_count": 1,
-  "skipped_duplicates": 2,
+  "new_events_count": 0,
+  "skipped_duplicates": 3,
   "official_summaries_count": 0,
   "waiting_data_count": 0,
   "warnings": [],
-  "new_events": [
-    {
-      "event_key": "ts:periodic:301179.SZ:2026-09-30:2026-12-30",
-      "symbol": "301179.SZ",
-      "name": "泽宇智能",
-      "report_period": "2026-09-30",
-      "event_type": "periodic_report",
-      "ann_date": "2026-12-30",
-      "tier": "TIER3_MARKET",
-      "headline": "2026-09-30 正式财报已披露",
-      "metrics": {
-        "revenue_yoy_pct": 21.4177,
-        "dedt_profit": 14161733.99,
-        "dedt_yoy_pct": 222.13,
-        "roe_pct": 2.5892,
-        "gross_margin_pct": 24.7779,
-        "ocfps": -0.2591,
-        "eps": 0.16
-      },
-      "price_context": {
-        "price": 15.88,
-        "pe_ttm": 41.06,
-        "pb": 2.56,
-        "dv_ttm_pct": 1.19,
-        "mv_yi": 64.2,
-        "price_position": "合理区",
-        "price_position_detail": "PE 41.1x / PB 2.56x"
-      },
-      "source": "tushare:fina_indicator"
-    }
-  ],
+  "new_events": [],
   "official_summaries": [],
   "waiting_data": [],
   "flash_markdown_path": "evr_state/earnings/reports/earnings_flash_2026-12-30.md",
