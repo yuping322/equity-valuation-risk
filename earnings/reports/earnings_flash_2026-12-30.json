@@ -1,0 +1,58 @@
+{
+  "schema_version": "evr.earnings_watcher.v1",
+  "as_of": "2026-12-30",
+  "stage": "full",
+  "new_events_count": 2,
+  "skipped_duplicates": 0,
+  "official_summaries_count": 0,
+  "waiting_data_count": 0,
+  "warnings": [],
+  "new_events": [
+    {
+      "event_key": "ts:periodic:301700.SZ:2024-12-31:2026-12-30",
+      "symbol": "301700.SZ",
+      "name": "301700.SZ",
+      "report_period": "2024-12-31",
+      "event_type": "periodic_report",
+      "ann_date": "2026-12-30",
+      "tier": "TIER3_MARKET",
+      "headline": "2024-12-31 正式财报已披露",
+      "metrics": {
+        "revenue_yoy_pct": 31.6028,
+        "dedt_profit": 38368570.61,
+        "dedt_yoy_pct": 111.6358,
+        "roe_pct": 7.1014,
+        "gross_margin_pct": 37.3654,
+        "ocfps": 1.57,
+        "eps": 0.47
+      },
+      "price_context": {},
+      "source": "tushare:fina_indicator"
+    },
+    {
+      "event_key": "ts:periodic:301700.SZ:2025-12-31:2026-12-30",
+      "symbol": "301700.SZ",
+      "name": "301700.SZ",
+      "report_period": "2025-12-31",
+      "event_type": "periodic_report",
+      "ann_date": "2026-12-30",
+      "tier": "TIER3_MARKET",
+      "headline": "2025-12-31 正式财报已披露",
+      "metrics": {
+        "revenue_yoy_pct": 14.7409,
+        "dedt_profit": 73568443.31,
+        "dedt_yoy_pct": 91.7414,
+        "roe_pct": 10.7916,
+        "gross_margin_pct": 35.6432,
+        "ocfps": 2.42,
+        "eps": 0.79
+      },
+      "price_context": {},
+      "source": "tushare:fina_indicator"
+    }
+  ],
+  "official_summaries": [],
+  "waiting_data": [],
+  "flash_markdown_path": "evr_state/earnings/reports/earnings_flash_2026-12-30.md",
+  "flash_json_path": "evr_state/earnings/reports/earnings_flash_2026-12-30.json"
+}
