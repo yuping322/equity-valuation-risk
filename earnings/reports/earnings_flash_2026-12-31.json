@@ -2,41 +2,12 @@
   "schema_version": "evr.earnings_watcher.v1",
   "as_of": "2026-12-31",
   "stage": "fast",
-  "new_events_count": 1,
-  "skipped_duplicates": 4,
+  "new_events_count": 0,
+  "skipped_duplicates": 5,
   "official_summaries_count": 0,
   "waiting_data_count": 0,
   "warnings": [],
-  "new_events": [
-    {
-      "event_key": "ts:forecast:300014.SZ:2026-12-31:2026-12-31",
-      "symbol": "300014.SZ",
-      "name": "亿纬锂能",
-      "report_period": "2026-12-31",
-      "event_type": "earnings_preannouncement",
-      "ann_date": "2026-12-31",
-      "tier": "TIER3_MARKET",
-      "headline": "2026-12-31 预增：预计2026年1-12月归属于上市公司股东的净利润盈利:603,608.34万元至644,951.37万元,同比上年增长",
-      "metrics": {
-        "forecast_type": "预增",
-        "net_profit_mid_wan": 624279.85,
-        "net_profit_yoy_pct": 51.0,
-        "last_parent_net_wan": 413430.37,
-        "expectation_gap_score": 48.72,
-        "gap_magnitude_pct": 51.0
-      },
-      "price_context": {
-        "price": 41.44,
-        "pe_ttm": 13.95,
-        "pb": 1.78,
-        "dv_ttm_pct": 1.1,
-        "mv_yi": 914.9,
-        "price_position": "合理区",
-        "price_position_detail": "PE 13.9x / PB 1.78x"
-      },
-      "source": "tushare:forecast"
-    }
-  ],
+  "new_events": [],
   "official_summaries": [],
   "waiting_data": [],
   "flash_markdown_path": "evr_state/earnings/reports/earnings_flash_2026-12-31.md",
