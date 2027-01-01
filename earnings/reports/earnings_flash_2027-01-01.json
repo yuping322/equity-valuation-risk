@@ -1,7 +1,7 @@
 {
   "schema_version": "evr.earnings_watcher.v1",
   "as_of": "2027-01-01",
-  "stage": "full",
+  "stage": "fast",
   "new_events_count": 0,
   "skipped_duplicates": 2,
   "official_summaries_count": 0,
