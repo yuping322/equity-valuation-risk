@@ -1,0 +1,15 @@
+{
+  "schema_version": "evr.earnings_watcher.v1",
+  "as_of": "2027-01-01",
+  "stage": "full",
+  "new_events_count": 0,
+  "skipped_duplicates": 2,
+  "official_summaries_count": 0,
+  "waiting_data_count": 0,
+  "warnings": [],
+  "new_events": [],
+  "official_summaries": [],
+  "waiting_data": [],
+  "flash_markdown_path": "evr_state/earnings/reports/earnings_flash_2027-01-01.md",
+  "flash_json_path": "evr_state/earnings/reports/earnings_flash_2027-01-01.json"
+}

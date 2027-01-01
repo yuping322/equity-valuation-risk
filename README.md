@@ -6,6 +6,7 @@
 
 | 日期 | 当日汇总 | 周度 8 轨初筛 | 财报时间窗快评 |
 |:---|:---|:---|:---|
+| `2027-01-01` | [daily/2027-01-01.md](https://github.com/yuping322/equity-valuation-risk/blob/evr-state/daily/2027-01-01.md) | - | [财报快评](https://github.com/yuping322/equity-valuation-risk/blob/evr-state/earnings/reports/earnings_flash_2027-01-01.md) |
 | `2026-12-31` | [daily/2026-12-31.md](https://github.com/yuping322/equity-valuation-risk/blob/evr-state/daily/2026-12-31.md) | - | [财报快评](https://github.com/yuping322/equity-valuation-risk/blob/evr-state/earnings/reports/earnings_flash_2026-12-31.md) |
 | `2026-12-30` | [daily/2026-12-30.md](https://github.com/yuping322/equity-valuation-risk/blob/evr-state/daily/2026-12-30.md) | - | [财报快评](https://github.com/yuping322/equity-valuation-risk/blob/evr-state/earnings/reports/earnings_flash_2026-12-30.md) |
 | `2026-12-29` | [daily/2026-12-29.md](https://github.com/yuping322/equity-valuation-risk/blob/evr-state/daily/2026-12-29.md) | - | [财报快评](https://github.com/yuping322/equity-valuation-risk/blob/evr-state/earnings/reports/earnings_flash_2026-12-29.md) |
